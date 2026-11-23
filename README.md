@@ -12,7 +12,7 @@
 
 ```bash
 cp .env.example .env        # вписати OPENROUTER_API_KEY
-make run                    # підняти контейнери і прогнати всі тексти
+make run-hw1                # підняти контейнери і прогнати всі тексти
 ```
 
 Результат — файл `results/<час>_<конфіг>_<версія промпту>.jsonl`.
@@ -21,7 +21,7 @@ make run                    # підняти контейнери і прогн�
 
 ```bash
 make run-sample             # швидка перевірка на 3 текстах
-make run ARGS="--run llama32_3b_t0 --prompt v2 --limit 10"
+make run-hw1 ARGS="--run llama32_3b_t0 --prompt v2 --limit 10"
 make eval                   # оцінити останні прогони на golden set -> results/metrics.md
 make compare                # прогнати всі конфіги і оцінити (локальна модель ~1 год на конфіг)
 make check                  # перевірити, що OpenRouter і Ollama відповідають
@@ -47,7 +47,7 @@ data/texts.jsonl      49 знеособлених текстів (Telegram + Red
 data/golden.json      15 текстів, розмічених вручну (правила — data/LABELING.md)
 results/              виходи моделей, metrics.md (таблиця), errors.md (розбіжності)
 REPORT_hw1.md         ДЗ1: звіт-порівняння і вибір моделі
-REPORT.md             ДЗ2: метрики retrieval і відповідей, калібрування judge, розбір помилок
+REPORT_hw2.md         ДЗ2: метрики retrieval і відповідей, калібрування judge, розбір помилок
 scripts/              збірка датасету, перевірка середовища
 ```
 
@@ -274,7 +274,7 @@ make answers-sample   # 20 питань -> evals/results/answers_sample_<prompt>
 Помилки v1, виправлені у v2: r03 (рядок розплющеної таблиці `CET1 Capital Ratios 3 Std. 13.9%` модель не впізнала як відповідь), r04 («$ 18,679 млн» замість $18.68 млрд: правило v1 «$50.2 billion → $50,2 млрд» змішало англійські й російські роздільники). Відповіді обох версій — `evals/results/answers_sample_answer_v1.md` і `..._v2.md`. Повна оцінка якості відповідей (тестсет ≥ 20, judge, faithfulness) — крок 4.
 
 **Відомі обмеження:**
-- **Формат чисел.** Джерела англійські (`$6,055` у таблиці «In millions»), відповідь російська: модель часом пише «$6,055 миллиарда» — по-російськи це 6.055 млрд (вірно), по-англійськи — у тисячу разів більше. Скорер чисел (`evals/scoring.py`) тому порівнює значення, а не рядки; розбір — `REPORT.md`, помилка 2.
+- **Формат чисел.** Джерела англійські (`$6,055` у таблиці «In millions»), відповідь російська: модель часом пише «$6,055 миллиарда» — по-російськи це 6.055 млрд (вірно), по-англійськи — у тисячу разів більше. Скорер чисел (`evals/scoring.py`) тому порівнює значення, а не рядки; розбір — `REPORT_hw2.md`, помилка 2.
 - **Одна мітка на кілька речень** (r16): gpt-4o-mini не завжди повторює мітку, хоч промпт цього вимагає. Код це ловить (`uncited_claims`), але не виправляє.
 
 ## Тестсет і evals у CI
@@ -291,4 +291,4 @@ make calibrate       # judge проти ручної розмітки evals/labe
 - **LLM-judge** (`evals/judge.py`, claude-haiku-5.5): `judge_correct` — відповідь проти еталону; `grounded` (faithfulness) — кожне твердження відповіді проти процитованих чанків. Відкалібровано на 18 ручних оцінках: згода 1.00 і 0.87–0.93, жодного false pass. Чому haiku, а не gpt-4o-mini, — `prompts/CHANGELOG.md`.
 - **CI** `.github/workflows/evals.yml`: на кожен push / PR, падає нижче порогів з `evals/baseline.json`. Потрібен секрет `OPENROUTER_API_KEY` (Settings → Secrets and variables → Actions). Моделі fastembed кешуються, вектори чанків і rewrite-кеш лежать у git, тож прогін ≈ 5 хв (з них ~3.5 хв — відповіді й judge, ~1 хв — pip) і ≈ $0.03. Перший зелений прогін: [actions/runs/42875127444](https://github.com/mshcherb/ai-engineering/actions/runs/42875127444).
 
-Результати, калібрування і розбір помилок — у [`REPORT.md`](REPORT.md).
+Результати, калібрування і розбір помилок — у [`REPORT_hw2.md`](REPORT_hw2.md).

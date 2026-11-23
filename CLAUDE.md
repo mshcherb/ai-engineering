@@ -1,0 +1,76 @@
+# CLAUDE.md
+
+Instructions for coding agents working in this repository.
+
+## What this is
+
+AI Engineering course project (robot_dreams): one product built in three homeworks.
+
+- **HW1 — Structured extraction** (`extractor/`, `main.py`): investor chat/forum posts (`data/texts.jsonl`)
+  -> Pydantic `PostCard` via OpenRouter or Ollama; scored against `data/golden.json`. Report: `REPORT_hw1.md`.
+- **HW2 — RAG over SEC filings** (`rag/`, `evals/`): ingest -> `data/corpus/chunks.jsonl`, hybrid search +
+  rerank (`rag/search.py`), grounded answers with citations (`rag/answer.py`), retrieval/answer evals,
+  LLM judge, CI gate (`.github/workflows/evals.yml`, `evals/baseline.json`). Report: `REPORT_hw2.md`.
+- **HW3 — Agent system** (planned, being built on branch `hw3`): `agent/` (tool-calling loop, guard,
+  faults, memory, feedback, CLI), `mcp_server/` (own read-only MCP server over HW1 opinions),
+  `evals/agent/` (task set, runner, scorer), `tests/` (pytest). These directories may not exist yet.
+
+User-facing docs (README, reports) are in Ukrainian; code, comments and prompts are in English.
+
+## Running things
+
+Everything runs in Docker (Python 3.12, `python:3.12-slim`); the repo is mounted at `/workspace`.
+
+```bash
+make up                                   # build and start containers (python + ollama)
+docker compose exec python python -m ...  # run any module inside the container
+make down
+```
+
+Make targets (all depend on `up`; pass extra flags via `ARGS="..."`):
+
+- HW3: `run` (agent CLI, `agent.cli`), `mcp` (`mcp_server.server`), `eval-agent` (`evals.agent.run`), `test` (pytest `tests/`)
+- HW2: `corpus`, `ingest`, `index`, `eval-retrieval`, `ask Q="..."`, `answers-sample`, `lint-testset`,
+  `eval-answers`, `eval-ci` (what CI runs), `calibrate`
+- HW1: `run-hw1`, `run-sample`, `eval`, `compare`, `data`, `check`
+
+## Conventions
+
+- Settings (models, sampling, timeouts, retries, prompt versions) live in `config.yaml`. Models are
+  referenced by run name (`runs:` section, e.g. `gpt4o_mini_t0`), not hard-coded.
+- Secrets only in `.env` (gitignored; template `.env.example`). Never in code, config or logs.
+- Prompts are versioned files in `prompts/` (`v3.md`, `answer_v2.md`, `judge_grounded_v3.md`, ...).
+  A new version is a new file, never an edit of an old one; every version gets an entry in
+  `prompts/CHANGELOG.md` with the reason and the eval result that motivated it.
+- LLM calls: temperature 0 for evals, explicit timeouts and retries with exponential backoff.
+- Evals must be deterministic and reproducible: deterministic checks first, LLM judge second;
+  caches (e.g. `evals/rewrite_cache.jsonl`) are committed so reruns are free and identical.
+  HW3 evals use a frozen `TODAY` date (TTL, "latest version") and clean SQLite per task.
+- Validate data with Pydantic; errors are surfaced, never silently turned into `None`.
+
+## Hard rules for HW3
+
+- **Side effects only behind a code guard** (`agent/guard.py`): human confirmation, re-ask on missing
+  params, taint check (the ticker must occur in the user's own messages; tool results and the assistant's
+  answers do not count), idempotency key. Never rely on a prompt rule to prevent an action.
+- **Tool descriptions live in `prompts/*.json`** (`tools-v1.json`, `mcp-tools-v1.json`, with fields
+  `when`, `when_not`, `args`, `returns`), not in code. The MCP server loads them from the file.
+- **Pydantic schemas with `extra="forbid"` on tool input AND output**, local and MCP tools alike.
+- **MCP server is read-only.** The client access group comes only from env (`MCP_CLIENT_GROUP`),
+  never from tool arguments. Restricted sources return 403 in every tool, with no workaround path.
+- **No arbitrary SQL, shell or file reads** exposed as tools. Parameterized queries, whitelist
+  validation of tickers/dates/ids, SQLite opened with `mode=ro`.
+- **Retries only for safe (side-effect-free) tools**; the write tool is retried only because it is idempotent.
+- **Keep HW2 artifacts untouched**: `data/corpus/chunks.jsonl`, HW2 metrics, `evals/baseline.json`,
+  CI workflow. HW3 synthetic documents go to a separate `data/corpus/synthetic/`.
+- Narrow tools, not a god-tool. Every limit (steps, tokens, $, timeouts, repeats) yields a stop reason in the trace.
+
+## Workflow rules
+
+- Never commit or push without the user's explicit OK. Do not switch branches unless asked.
+- `notes/` holds local working notes and is gitignored (only `notes/README.md` is tracked);
+  do not reference it from committed docs.
+- LLM eval runs: state the estimated cost before running; anything over $1 needs the user's approval.
+- The user reviews task sets and reference labels (`evals/agent/tasks.json`, testsets) by hand
+  before anything relies on them.
+- Do not invent facts or numbers in reports; take them from eval outputs.

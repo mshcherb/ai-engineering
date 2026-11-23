@@ -1,14 +1,34 @@
-.PHONY: up run run-sample eval compare data check down corpus ingest index eval-retrieval ask answers-sample lint-testset eval-answers eval-ci calibrate
+.PHONY: up run run-hw1 run-sample mcp eval-agent lint-agent test eval compare data check down corpus ingest index eval-retrieval ask answers-sample lint-testset eval-answers eval-ci calibrate
 
 # Start containers (python + ollama)
 up:
 	docker compose up -d --build
 
-# Run extraction over the whole dataset with the default config
+# HW3: agent CLI (local tools for now; MCP from step 2): make run ARGS="..."
 run: up
+	docker compose exec python python -m agent.cli $(ARGS)
+
+# HW3: own MCP server on its own (stdio); access group comes only from MCP_CLIENT_GROUP in env
+mcp: up
+	docker compose exec python python -m mcp_server.server
+
+# HW3: agent task set -> evals/agent/results/
+eval-agent: up
+	docker compose exec python python -m evals.agent.run $(ARGS)
+
+# HW3: lint of evals/agent/tasks.json and prompts/*tools-*.json (no model); ARGS=--md rewrites tasks.md
+lint-agent: up
+	docker compose exec python python -m evals.agent.lint $(ARGS)
+
+# HW3: unit tests (guard, idempotency, faults, MCP permissions, memory, feedback)
+test: up
+	docker compose exec python python -m pytest -q tests
+
+# HW1: run extraction over the whole dataset with the default config
+run-hw1: up
 	docker compose exec python python main.py $(ARGS)
 
-# Quick smoke test on the first 3 texts
+# HW1: quick smoke test on the first 3 texts
 run-sample: up
 	docker compose exec python python main.py --limit 3
 

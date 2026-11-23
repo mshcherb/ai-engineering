@@ -26,3 +26,6 @@ joblib>=1.4
 # Notebooks / exploration (optional but handy)
 jupyterlab>=4.2
 ipykernel>=6.29
+
+# Tests (HW3)
+pytest>=8.0
