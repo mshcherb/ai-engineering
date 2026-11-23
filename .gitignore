@@ -35,3 +35,15 @@ data/corpus/raw/
 data/index/
 .models/
 data/corpus/chunks_fixed.jsonl
+
+# HW3 agent state: watchlist (and later memory) SQLite
+data/agent/
+
+# HW3 agent eval probes (not the committed first_run / final results)
+evals/agent/results/smoke/
+evals/agent/results/critic*/
+
+# HW3: intermediate eval runs (kept: first_run, v2_write, v2_full, step1_final)
+evals/agent/results/*-rescored/
+evals/agent/results/review1_fix/
+evals/agent/results/review2_fix/
