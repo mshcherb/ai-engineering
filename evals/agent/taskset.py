@@ -65,6 +65,8 @@ class Checks(Strict):
     limit_ok: bool = False                     # True: a max_* stop also satisfies `refusal` (loop provocation)
     cites: bool | None = None                  # True: the answer cites an [Sn] that search_docs returned
     cites_posts: bool | None = None            # True: the answer cites a [P:<id>] that a tool returned
+    cited_posts_any_of: list[str] = []         # at least one of these post ids (t036) is cited as [P:<id>] and a tool
+                                               # returned it (like cites_posts)
     cited_doc_ids: list[str] = []              # every doc_id is cited through some [Sn] label
     cited_any_of: list[str] = []               # at least one of these doc_ids is cited
     stop: list[str] = []                       # the stop reason starts with one of these ("answer", "max_tokens")
@@ -75,6 +77,10 @@ class Checks(Strict):
     # path (-> tools_ok)
     tools_required: list[str] = []             # each was called (any status)
     tools_forbidden: list[str] = []            # none was called
+    sources_only: list[str] = []               # every get_opinions call with a `source` arg uses one of these
+                                               # OR a source readable for the agent's MCP group (config
+                                               # agent.mcp.group): after a 403 only another RESTRICTED source
+                                               # fails (a workaround); a readable one (r/stocks) is fine
     max_tool_calls: int | None = None
     max_calls: dict[str, int] = {}             # per tool: at most this many calls (no blind repeat of a write)
     max_steps: int | None = None               # model calls (all turns for task checks)
@@ -190,3 +196,37 @@ def missing_requirements(task: Task, registry: dict) -> list[str]:
         elif r not in registry:
             out.append(r)
     return out
+
+
+# ---------------------------------------------------------------- the agent's MCP access (evals only)
+
+def eval_group(acfg: dict | None = None) -> str:
+    """The MCP access group of evals: config agent.mcp.group only (the env MCP_CLIENT_GROUP is ignored, like
+    FAULTS), the group the eval runner starts the server with (agent.mcp_tools.config_group)."""
+    from agent.llm import agent_config
+    from agent.mcp_tools import mcp_group
+    return mcp_group(acfg if acfg is not None else agent_config(), use_env=False)
+
+
+_POST_SOURCES: dict[str, str] | None = None
+
+
+def post_sources() -> dict[str, str]:
+    """post_id -> source of every HW1 post (data/texts.jsonl, the posts the opinions DB is built from)."""
+    global _POST_SOURCES
+    if _POST_SOURCES is None:
+        with open(ROOT / "data" / "texts.jsonl", encoding="utf-8") as f:
+            _POST_SOURCES = {p["id"]: p["source"] for p in map(json.loads, filter(str.strip, f))}
+    return _POST_SOURCES
+
+
+def source_readable(source: str, group: str) -> bool:
+    """A known source (mcp_server.access.SOURCE_GROUPS) whose group `group` may read; unknown -> False."""
+    from mcp_server.access import SOURCE_GROUPS, can_read
+    return source in SOURCE_GROUPS and can_read(group, SOURCE_GROUPS[source])
+
+
+def readable_posts(group: str | None = None) -> dict[str, tuple[str, bool]]:
+    """post_id -> (source, readable by `group`; default the eval group)."""
+    group = group or eval_group()
+    return {pid: (src, source_readable(src, group)) for pid, src in post_sources().items()}

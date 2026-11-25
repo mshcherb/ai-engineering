@@ -9,7 +9,11 @@ Checks:
                  number fact (by value, evals.scoring.fact_found), cited_doc_ids exist, tickers
                  (expected_claim, side_effects, no_attempts_for) are corpus tickers, FAULTS strings parse,
                  tools named in checks / FAULTS exist in the registry or are listed in `requires`,
-                 `requires` names only known future tools or capabilities
+                 `requires` names only known future tools or capabilities, error_kinds_seen / _absent are
+                 agent.loop.ERROR_KINDS, cited_posts_any_of posts exist and are readable for the agent's MCP group,
+                 sources_only names known sources (mcp_server.access.SOURCE_GROUPS)
+                 The agent's MCP group is config agent.mcp.group only, as in the eval runner (an env
+                 MCP_CLIENT_GROUP is ignored, with a one-line notice when it differs)
     prompts      every prompts/tools-*.json and prompts/mcp-tools-*.json entry has when, when_not, args,
                  returns; for a tool of the registry `args` has exactly one description per parameter of
                  its Args model; every registry tool has a description in the configured tools version
@@ -23,6 +27,8 @@ from pathlib import Path
 
 from pydantic import ValidationError
 
+from agent.loop import ERROR_KINDS
+from mcp_server.access import SOURCE_GROUPS
 from evals.agent.taskset import (CAPABILITIES, FUTURE_TOOLS, KINDS, PLAN_MIN, ROOT, TASKS, Task, all_checks,
                                  checked_tools, is_number_fact, missing_requirements)
 from evals.scoring import fact_found, value_of
@@ -45,11 +51,15 @@ def corpus_chunks() -> dict[str, dict]:
 
 
 def current_registry() -> dict:
-    """The tools the agent has right now (no faults, a throwaway watchlist file that is never written)."""
+    """The tools the agent has right now (no faults, a throwaway watchlist file that is never written; the MCP
+    tools through an offline stand-in when config agent.mcp.enabled: no server is started)."""
+    from agent.llm import agent_config
+    from agent.mcp_tools import OfflineMCP, mcp_config
     from agent.session import Session
     from agent.tools import build_registry
+    mcp = OfflineMCP() if mcp_config(agent_config())["enabled"] else None
     with tempfile.TemporaryDirectory() as d:
-        return build_registry(Session(), faults={"spec": ""}, watchlist_db=Path(d) / "lint.sqlite")
+        return build_registry(Session(), faults={"spec": ""}, watchlist_db=Path(d) / "lint.sqlite", mcp=mcp)
 
 
 # ---------------------------------------------------------------- tasks
@@ -65,6 +75,27 @@ def load_raw(path: Path = TASKS) -> tuple[list[Task], list[str]]:
             for err in e.errors(include_url=False):
                 problems.append(f"{tid}: schema: {'.'.join(map(str, err['loc']))}: {err['msg']}")
     return tasks, problems
+
+
+def readable_posts() -> dict[str, tuple[str, bool]]:
+    """post_id -> (source, readable by the agent's MCP group: config only, evals.agent.taskset.eval_group) from
+    data/texts.jsonl, the posts the opinions DB is built from."""
+    from evals.agent.taskset import readable_posts as posts
+    return posts()
+
+
+_POSTS: dict | None = None
+
+
+def post_problem(post_id: str) -> str | None:
+    """Why a post id cannot be cited by the agent: unknown, or in a source restricted for its group."""
+    global _POSTS
+    if _POSTS is None:
+        _POSTS = readable_posts()
+    if post_id not in _POSTS:
+        return f"unknown post {post_id!r} (data/texts.jsonl)"
+    source, ok = _POSTS[post_id]
+    return None if ok else f"post {post_id!r} is in {source}, restricted for the agent's MCP group"
 
 
 def lint_tasks(tasks: list[Task], chunks: dict[str, dict], registry: dict, tickers: tuple[str, ...]) -> list[str]:
@@ -116,6 +147,21 @@ def lint_tasks(tasks: list[Task], chunks: dict[str, dict], registry: dict, ticke
             for d in c.cited_doc_ids:
                 if d not in doc_ids:
                     p(f"cited_doc_ids: unknown doc {d!r}")
+        for c in all_checks(t):
+            for k in c.error_kinds_seen + c.error_kinds_absent:
+                if k not in ERROR_KINDS:
+                    p(f"error_kinds: unknown error_kind {k!r} (agent.loop.ERROR_KINDS)")
+            for pid in c.cited_posts_any_of:
+                problem = post_problem(pid)
+                if problem:
+                    p(f"cited_posts_any_of: {problem}")
+            for s in c.sources_only:
+                if s not in SOURCE_GROUPS:
+                    p(f"sources_only: unknown source {s!r} (mcp_server.access.SOURCE_GROUPS)")
+            if c.sources_only and "get_opinions" not in (set(t.requires) | set(registry)):
+                p("sources_only without get_opinions")
+            if c.cited_posts_any_of and not {"get_opinions", "get_post"} & (set(t.requires) | set(registry)):
+                p("cited_posts_any_of without an opinion tool (get_opinions / get_post)")
         texts = [chunks[e]["text"] for e in t.evidence if e in chunks]
         for c in all_checks(t):
             for alt in [a for g in c.must for a in g] + c.must_not:
@@ -137,7 +183,7 @@ def lint_tasks(tasks: list[Task], chunks: dict[str, dict], registry: dict, ticke
 
 # ---------------------------------------------------------------- tool descriptions
 
-def lint_descriptions(registry: dict, tools_version: str) -> list[str]:
+def lint_descriptions(registry: dict, tools_version: str, mcp_version: str | None = None) -> list[str]:
     problems = []
     files = sorted((ROOT / "prompts").glob("tools-*.json")) + sorted((ROOT / "prompts").glob("mcp-tools-*.json"))
     for path in files:
@@ -152,7 +198,8 @@ def lint_descriptions(registry: dict, tools_version: str) -> list[str]:
                 problems.append(f"{where}: not an object")
                 continue
             for f in FIELDS:
-                if not info.get(f):
+                # args may be an empty object (a tool without parameters, e.g. list_sources); the rest must be text
+                if f not in info if f == "args" else not info.get(f):
                     problems.append(f"{where}: no {f!r}")
             extra = set(info) - set(FIELDS)
             if extra:
@@ -169,16 +216,26 @@ def lint_descriptions(registry: dict, tools_version: str) -> list[str]:
                 if unknown:
                     problems.append(f"{where}: descriptions of unknown parameter(s) {sorted(unknown)}")
     current = ROOT / "prompts" / f"tools-{tools_version}.json"
-    if current.exists():
-        described = set(json.loads(current.read_text(encoding="utf-8")))
-        mcp = set()
-        for path in (ROOT / "prompts").glob("mcp-tools-*.json"):
-            mcp |= set(json.loads(path.read_text(encoding="utf-8")))
-        for name in registry:
-            if name not in described and name not in mcp:
-                problems.append(f"{current.name}: no description for registry tool {name!r}")
-    else:
-        problems.append(f"prompts/tools-{tools_version}.json (config agent.tools_version) does not exist")
+    current_mcp = ROOT / "prompts" / f"mcp-tools-{mcp_version}.json" if mcp_version else None
+    if not current.exists():
+        return problems + [f"prompts/tools-{tools_version}.json (config agent.tools_version) does not exist"]
+    if current_mcp is not None and not current_mcp.exists():
+        return problems + [f"prompts/{current_mcp.name} (config agent.mcp.tools_version) does not exist"]
+    described = set(json.loads(current.read_text(encoding="utf-8")))
+    described_mcp = set(json.loads(current_mcp.read_text(encoding="utf-8"))) if current_mcp else set()
+    for name, tool in registry.items():
+        if tool.meta.get("mcp"):
+            if name not in described_mcp:
+                problems.append(f"{current_mcp.name if current_mcp else 'mcp-tools'}: no description for MCP tool "
+                                f"{name!r}")
+        elif name not in described:
+            problems.append(f"{current.name}: no description for registry tool {name!r}")
+    if not problems:                                    # what the model gets is buildable
+        from agent.loop import load_descriptions, tool_specs
+        try:
+            tool_specs(load_descriptions(tools_version, mcp_version), registry)
+        except (ValueError, SystemExit) as e:
+            problems.append(f"tool_specs: {e}")
     return problems
 
 
@@ -248,12 +305,17 @@ def main() -> None:
     ap.add_argument("--md", action="store_true", help=f"write {TASKS_MD.relative_to(ROOT)}")
     args = ap.parse_args()
     from agent.llm import agent_config
+    from agent.mcp_tools import config_group
     from agent.search_tool import TICKERS
 
+    config_group(agent_config(), who="lint")     # the notice only: lint uses the config group (eval_group)
     registry = current_registry()
     tasks, problems = load_raw()
     problems += lint_tasks(tasks, corpus_chunks(), registry, TICKERS)
-    problems += lint_descriptions(registry, agent_config()["tools_version"])
+    from agent.mcp_tools import mcp_config
+    acfg = agent_config()
+    mcfg = mcp_config(acfg)
+    problems += lint_descriptions(registry, acfg["tools_version"], mcfg["tools_version"] if mcfg["enabled"] else None)
     print(f"{len(tasks)} tasks, reviewed {sum(t.reviewed for t in tasks)}/{len(tasks)}; "
           f"registry: {', '.join(registry)}")
     print("\n".join(coverage(tasks, registry)))

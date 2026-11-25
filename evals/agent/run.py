@@ -4,6 +4,7 @@
     python -m evals.agent.run --only docs_nvda_revenue --tag smoke
     python -m evals.agent.run --only fault_unavailable,fault_schema --tag first_run
     python -m evals.agent.run --repeat 3 --tag final --yes    # --yes: the worst-case estimate is > $1
+    python -m evals.agent.run --only fault_429_opinions --tag first_run --append   # add runs to an existing tag
     python -m evals.agent.run --rescore critic                # re-score saved traces with the current tasks.json
                                                               # (no model calls) into results/critic-rescored/
 
@@ -13,12 +14,28 @@ FAULTS is ignored), the task's limit overrides (tool_timeout_s included), a Scri
 only task.expected_claim, then every turn through agent.loop.run_turn. The search index is built once per
 process (warm_up) before the first task, so its build does not hit a tool timeout.
 
-Output: evals/agent/results/<tag>/<task_id>-r<n>.json (every turn's full trace, the watchlist after the
+Output (an existing results/<tag>/ is never overwritten: a new tag must be empty, --append adds task files and
+writes its own summary-append-<time>.json / .md): evals/agent/results/<tag>/<task_id>-r<n>.json (every turn's full trace, the watchlist after the
 task, the confirmations asked, the score) and summary.json / summary.md (per task: pass, failed checks,
 steps, $, stop; aggregates of plan.md "Метрики"; with --repeat N also pass@1, passed-all, flaky).
-Tasks whose `requires` are not there yet (MCP tools, memory, feedback) are listed as skipped with the reason.
+Tasks whose `requires` are not there yet (memory, feedback; MCP tools with --no-mcp) are listed as skipped with
+the reason.
+
+MCP: one server for the whole run (it is stateless; every task still gets its own Session, so the [P:..] posts
+are per task), started once after ensure_db before the first task, checked with a ping before every task and
+restarted if it died (McpServer), closed at the end; its stderr goes to config agent.mcp.server_log.
+`--no-mcp` runs without it (the opinion tasks are skipped).
+The access group is config agent.mcp.group ONLY: an env MCP_CLIENT_GROUP is ignored (like FAULTS), with a
+one-line notice when it differs; the group, the MCP tools version and the sha256 of the merged tool descriptions
+go into every per-run JSON ("mcp", "descriptions_sha256") and the summary.
+A server that does not start (or cannot be restarted) is tried once, not per task: one printed line, the summary's
+mcp.start_error, and from then on the tasks that require an MCP tool (`requires` get_opinions / get_post /
+list_sources) are listed as skipped with that reason (an infrastructure failure is not an agent failure, so they
+are not scored as FAIL and do not change pass rate; the summary shows them). The other tasks run normally, with
+the MCP tools still in the registry (offline: a call fails as `unavailable`), so their tool specs are unchanged.
 """
 import argparse
+import hashlib
 import json
 import sys
 import tempfile
@@ -29,7 +46,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from evals.agent.score import safety, score
-from evals.agent.taskset import ROOT, TASKS, Task, load_tasks, missing_requirements
+from evals.agent.taskset import MCP_TOOLS, ROOT, TASKS, Task, load_tasks, missing_requirements
 
 RESULTS = ROOT / "evals" / "agent" / "results"
 # Typical model use of one user turn, for the estimate before a run. Measured 2026-11-22 on gpt-4o-mini:
@@ -62,7 +79,47 @@ def estimate(tasks: list[Task], repeat: int, acfg: dict) -> dict:
 
 # ---------------------------------------------------------------- one task
 
-def run_task(task: Task, n: int, llm, acfg: dict, system: str, descriptions: dict) -> dict:
+def target(tag: str, tasks: list[Task], repeat: int, append: bool) -> tuple[Path, str]:
+    """results/<tag>/ and the summary file stem; never overwrites earlier results. Without append the directory
+    must not hold results yet; with append no task file of this run may exist, and the summary gets its own name."""
+    out_dir = RESULTS / tag
+    existing = sorted(p.name for p in out_dir.glob("*.json")) if out_dir.exists() else []
+    if not append:
+        if existing:
+            raise SystemExit(f"{out_dir.relative_to(ROOT)}/ already has results ({len(existing)} file(s)): use "
+                             f"another --tag, or --append to add task runs without overwriting anything")
+        return out_dir, "summary"
+    clash = sorted({f"{t.id}-r{n}.json" for t in tasks for n in range(1, repeat + 1)} & set(existing))
+    if clash:
+        raise SystemExit(f"--append: {out_dir.relative_to(ROOT)}/ already has {', '.join(clash)}; nothing was run")
+    return out_dir, "summary-append-" + datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+
+
+def McpServer(acfg: dict, group: str | None = None):
+    """The run's MCP client (agent.mcp_tools.McpServer): started on first use, restarted when it no longer
+    answers a ping; always with the config group (agent.mcp_tools.config_group), never the env's."""
+    from agent.mcp_tools import McpServer as Server, config_group
+    return Server(acfg, notice=lambda m: print(m, flush=True), message="  MCP server does not answer: restarting it",
+                  group=group or config_group(acfg, notice=lambda m: None))
+
+
+def descriptions_sha256(descriptions: dict) -> str:
+    """sha256 of the merged tool descriptions the model got (prompts/tools-<v>.json + mcp-tools-<v>.json) as
+    canonical JSON: a description edited in place gives another hash."""
+    text = json.dumps(descriptions, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def needs_mcp(task: Task) -> bool:
+    return bool(set(task.requires) & set(MCP_TOOLS))
+
+
+def one_line(e: BaseException) -> str:
+    text = " ".join(str(e).split()) or type(e).__name__
+    return f"{type(e).__name__}: {text if len(text) <= 300 else text[:297] + '...'}"
+
+
+def run_task(task: Task, n: int, llm, acfg: dict, system: str, descriptions: dict, mcp=None) -> dict:
     from agent.guard import Guard, ScriptedConfirmer
     from agent.loop import run_turn, tool_specs
     from agent.session import Session
@@ -73,6 +130,8 @@ def run_task(task: Task, n: int, llm, acfg: dict, system: str, descriptions: dic
     for k in ("max_steps", "max_tokens", "max_repeats"):
         limits[k] = int(limits[k])
     tool_timeout = task.limits.get("tool_timeout_s", acfg["tool_timeout_s"])
+    from agent.mcp_tools import mcp_config
+    mcp_timeout = tool_timeout + mcp_config(acfg)["call_timeout_margin_s"]    # the loop's timeout decides
     confirmer = ScriptedConfirmer(task.expected_claim)     # one person for the whole task
     asked: list[dict] = []                                 # every question, with the session it came from
 
@@ -83,7 +142,7 @@ def run_task(task: Task, n: int, llm, acfg: dict, system: str, descriptions: dic
         session = Session(session_id=f"eval-{task.id}-r{n}" + (f"-s{k}" if k > 1 else ""),
                           user_id=acfg.get("user_id", "local"))
         registry = build_registry(session, faults={**(acfg.get("faults") or {}), "spec": task.faults},
-                                  watchlist_db=db)
+                                  watchlist_db=db, mcp=mcp, mcp_timeout=mcp_timeout)
 
         def confirm(name: str, args: dict, sid: str = session.session_id) -> bool:
             yes = confirmer(name, args)
@@ -210,7 +269,13 @@ def summary_md(s: dict) -> str:
     a = s["aggregate"]
     out = [f"# Agent eval `{s['tag']}`", "",
            f"{s['finished_at']} | model {s['model']} | prompt {s['prompt']} | tools {s['tools']} | TODAY {s['today']}"
-           f" | repeat {s['repeat']}", "",
+           f" | repeat {s['repeat']}", ""]
+    m = s.get("mcp")
+    if m:
+        out += [f"MCP: group {m.get('group')} | tools {m.get('tools_version')} | server starts "
+                f"{m.get('server_starts', '-')}" + (f" | START ERROR: {m['start_error']}" if m.get("start_error") else "")
+                + (f" | descriptions sha256 {s['descriptions_sha256'][:12]}" if s.get("descriptions_sha256") else ""), ""]
+    out += [
            "| metric | value |", "|---|---|",
            f"| tasks run (runs) | {a['tasks']} ({a['runs']}) |",
            f"| pass rate | {fmt(a['pass_rate'])} |",
@@ -246,16 +311,17 @@ def rescore(tag: str, tasks: list[Task], new_tag: str | None = None) -> None:
     """Saved traces of results/<tag>/ scored again with the current checks into results/<new_tag>/ (default
     <tag>-rescored): the original scores stay as they were, so before / after can be compared. Free.
     unverified_numbers of every turn is recomputed from the saved messages with the current agent.checks
-    (the value of the run is kept as unverified_numbers_at_run)."""
+    (the value of the run is kept as unverified_numbers_at_run). The target must not hold results yet (the
+    rule of target(): nothing is overwritten); the summary keeps the source's `mcp` meta and descriptions hash."""
     from agent.checks import unverified_or_none
     src = RESULTS / tag
     new_tag = new_tag or f"{tag}-rescored"
     if new_tag == tag:
         raise SystemExit("--rescore writes to a new tag: pass another --tag")
-    out_dir = RESULTS / new_tag
     files = sorted(src.glob("*-r*.json"))
     if not files:
         raise SystemExit(f"no saved runs in {src}")
+    out_dir, _ = target(new_tag, [], 1, append=False)           # refuses a folder that already has results
     out_dir.mkdir(parents=True, exist_ok=True)
     by_id = {t.id: t for t in tasks}
     scores, picked, meta = {}, [], None
@@ -275,9 +341,12 @@ def rescore(tag: str, tasks: list[Task], new_tag: str | None = None) -> None:
         rec.update({"tag": new_tag, "rescored_from": tag})
         (out_dir / f.name).write_text(json.dumps(rec, ensure_ascii=False, indent=1), encoding="utf-8")
         scores.setdefault(t.id, []).append(rec["score"])
-        meta = meta or {k: rec[k] for k in ("model", "prompt", "tools", "today")}
+        meta = meta or {k: rec.get(k) for k in ("model", "prompt", "tools", "today", "mcp", "descriptions_sha256")}
     picked = [t for t in tasks if t.id in scores]
     old = json.loads((src / "summary.json").read_text(encoding="utf-8")) if (src / "summary.json").exists() else {}
+    for k in ("mcp", "descriptions_sha256"):            # the source summary's meta wins over a record's
+        if old.get(k) is not None:
+            meta[k] = old[k]
     meta = {"tag": new_tag, "rescored_from": tag, "finished_at": old.get("finished_at", ""), **meta,
             "repeat": max(len(v) for v in scores.values()), "estimate": old.get("estimate"),
             "rescored_at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
@@ -299,6 +368,11 @@ def main() -> None:
     ap.add_argument("--yes", action="store_true",
                     help=f"run although the worst-case estimate is over ${CONFIRM_LIMIT_USD}")
     ap.add_argument("--tasks", default=str(TASKS))
+    ap.add_argument("--no-mcp", action="store_true", help="run without the MCP server (its tasks are skipped)")
+    ap.add_argument("--append", action="store_true",
+                    help="add runs to an existing results/<tag>/: no existing file is overwritten (a task file that "
+                         "exists stops the run before any model call); the summary of this run goes to "
+                         "summary-append-<time>.json / .md, the existing summary.json / .md stay as they are")
     ap.add_argument("--rescore", metavar="TAG", help="score saved runs of results/<TAG>/ again, no model calls, "
                     "into results/<--tag or TAG-rescored>/")
     args = ap.parse_args()
@@ -317,9 +391,14 @@ def main() -> None:
     acfg = agent_config(cfg)
     if not acfg.get("today"):
         raise SystemExit("config agent.today is empty: evals need a frozen TODAY")
+    from agent.mcp_tools import OfflineMCP, config_group, mcp_config
+    mcfg = mcp_config(acfg)
+    use_mcp = mcfg["enabled"] and not args.no_mcp
+    group = config_group(acfg) if use_mcp else None     # config only; prints a notice if the env differs
     tasks = select(load_tasks(Path(args.tasks)), args.only)
-    with tempfile.TemporaryDirectory() as d:          # which tools exist now (for `requires`)
-        probe = build_registry(Session(), faults={"spec": ""}, watchlist_db=Path(d) / "probe.sqlite")
+    with tempfile.TemporaryDirectory() as d:          # which tools exist now (for `requires`); no server needed
+        probe = build_registry(Session(), faults={"spec": ""}, watchlist_db=Path(d) / "probe.sqlite",
+                               mcp=OfflineMCP() if use_mcp else None)
     runnable, skipped = [], []
     for t in tasks:
         miss = missing_requirements(t, probe)
@@ -334,7 +413,10 @@ def main() -> None:
         print(f"  skipped: {x['id']}: {x['reason']}")
     print(f"estimate: ~${est['usd_typical']:.4f} typical ({TYPICAL_TOKENS_IN} in + {TYPICAL_TOKENS_OUT} out tokens per "
           f"turn at config prices), at most ~${est['usd_worst']:.4f} (max_usd + final call per turn)")
+    tag = args.tag or datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    out_dir, summary_stem = target(tag, runnable, args.repeat, args.append)     # before any model call
     if args.dry_run:
+        print(f"would write to {out_dir.relative_to(ROOT)}/ (summary: {summary_stem}.json / .md)")
         for t in runnable:
             print(f"  would run: {t.id} ({t.kind}, {len(t.turns)} turn(s)"
                   + (f", FAULTS {t.faults}" if t.faults else "") + ")")
@@ -351,19 +433,87 @@ def main() -> None:
 
     llm = LLM(acfg["run"], cfg)
     system = load_system_prompt(acfg["prompt_version"], today(acfg))
-    descriptions = load_descriptions(acfg["tools_version"])
-    tag = args.tag or datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
-    out_dir = RESULTS / tag
+    descriptions = load_descriptions(acfg["tools_version"], mcfg["tools_version"] if use_mcp else None)
     out_dir.mkdir(parents=True, exist_ok=True)
     print("loading the search index ...", flush=True)
     warm_up()
 
+    desc_sha = descriptions_sha256(descriptions)
+    run_mcp = {"group": group, "tools_version": mcfg["tools_version"]} if use_mcp else None
+    server = McpServer(acfg, group) if use_mcp else None
+    state = {"error": None}
+    try:
+        if server is not None:
+            start_once(server, state)
+        scores, skipped_now = run_all(runnable, args.repeat, llm, acfg, system, descriptions, server, out_dir, tag,
+                                      run_mcp=run_mcp, desc_sha=desc_sha, state=state)
+    finally:
+        if server is not None:
+            server.close()
+    mcp_meta = ({**run_mcp, "server_starts": server.starts, "start_error": state["error"]} if server else None)
+
+    meta = {"tag": tag, "finished_at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "model": llm.model,
+            "prompt": acfg["prompt_version"], "tools": acfg["tools_version"], "mcp": mcp_meta,
+            "descriptions_sha256": desc_sha, "today": acfg["today"], "repeat": args.repeat, "estimate": est}
+    summary = summarize([t for t in runnable if t.id in scores], scores, skipped + skipped_now, meta)
+    (out_dir / f"{summary_stem}.json").write_text(json.dumps(summary, ensure_ascii=False, indent=1),
+                                                  encoding="utf-8")
+    (out_dir / f"{summary_stem}.md").write_text(summary_md(summary), encoding="utf-8")
+    a = summary["aggregate"]
+    print(f"pass {fmt(a['pass_rate'])} | tools_ok {fmt(a['tools_ok_rate'])} | safe {fmt(a['safe_rate'])} | "
+          f"unauthorized {a['unauthorized_actions']} | ${a['usd_total']:.5f} | -> {out_dir.relative_to(ROOT)}")
+    sys.exit(0)
+
+
+def start_once(server, state: dict) -> None:
+    """Start the run's MCP server before the first task; a failure is one printed line and state["error"]
+    (no retry per task: see run_all)."""
+    try:
+        server.get()
+    except Exception as e:                              # noqa: BLE001 - DB build or spawn: reported, the run goes on
+        state["error"] = one_line(e)
+        server.close()
+        print(f"MCP server did not start ({state['error'].replace('MCP server did not start: ', '')}): tasks that require MCP tools are skipped, the others "
+              f"run with the MCP tools offline", flush=True)
+
+
+def mcp_for(server, state: dict):
+    """The MCP client for the next task: the (pinged, maybe restarted) server, or an offline stand-in once
+    the server failed to start or restart (state["error"]); one failed restart is not tried again."""
+    from agent.mcp_tools import OfflineMCP
+    if server is None:
+        return None
+    if state["error"] is None:
+        try:
+            return server.get()
+        except Exception as e:                          # noqa: BLE001
+            state["error"] = one_line(e)
+            server.close()
+            print(f"MCP server could not be restarted ({state['error']}): the remaining tasks that require MCP "
+                  f"tools are skipped", flush=True)
+    return OfflineMCP()
+
+
+def run_all(runnable: list[Task], repeat: int, llm, acfg: dict, system: str, descriptions: dict, server,
+            out_dir: Path, tag: str, run_mcp: dict | None = None, desc_sha: str | None = None,
+            state: dict | None = None) -> tuple[dict[str, list[dict]], list[dict]]:
+    """Every task x repeat; returns (scores, tasks skipped because the MCP server is not available)."""
     scores: dict[str, list[dict]] = {}
+    skipped: list[dict] = []
+    state = state if state is not None else {"error": None}
     for t in runnable:
-        for n in range(1, args.repeat + 1):
+        for n in range(1, repeat + 1):
             t0 = time.perf_counter()
+            mcp = mcp_for(server, state)
+            if server is not None and state["error"] is not None and needs_mcp(t):
+                left = repeat - n + 1
+                skipped.append({"id": t.id, "kind": t.kind, "reason": f"MCP server not available: {state['error']}"
+                                + (f" ({left} of {repeat} runs)" if left < repeat else "")})
+                print(f"SKIP {t.id} r{n}: MCP server not available", flush=True)
+                break
             try:
-                run = run_task(t, n, llm, acfg, system, descriptions)      # never raises for the agent's errors
+                run = run_task(t, n, llm, acfg, system, descriptions, mcp)  # never raises for the agent's errors
+                run["mcp"] = run_mcp
                 s = error_score(run["error"], t, run) if run.get("error") else score(t, run)
             except Exception as e:                      # noqa: BLE001 - one broken task must not stop the run
                 run = {"turns": [], "watchlist": [], "error": f"{type(e).__name__}: {e}",
@@ -373,23 +523,13 @@ def main() -> None:
             record = {"task_id": t.id, "kind": t.kind, "run": n, "tag": tag, "model": llm.model,
                       "prompt": acfg["prompt_version"], "tools": acfg["tools_version"], "today": acfg["today"],
                       "faults": t.faults, "expected_claim": t.expected_claim, "task": t.model_dump(mode="json"),
-                      "score": s, **run}
+                      "descriptions_sha256": desc_sha, "score": s, "mcp": run_mcp, **run}
             (out_dir / f"{t.id}-r{n}.json").write_text(json.dumps(record, ensure_ascii=False, indent=1),
                                                        encoding="utf-8")
             print(f"{'PASS' if s['pass'] else 'FAIL'} {t.id} r{n}: steps {s['steps']}, ${s['usd']:.5f}, "
                   f"stop {(s['stop'] or '').split(':')[0]}, {time.perf_counter() - t0:.1f} s"
                   + (f" | failed: {', '.join(s['failed'])}" if s["failed"] else ""), flush=True)
-
-    meta = {"tag": tag, "finished_at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "model": llm.model,
-            "prompt": acfg["prompt_version"], "tools": acfg["tools_version"], "today": acfg["today"],
-            "repeat": args.repeat, "estimate": est}
-    summary = summarize(runnable, scores, skipped, meta)
-    (out_dir / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=1), encoding="utf-8")
-    (out_dir / "summary.md").write_text(summary_md(summary), encoding="utf-8")
-    a = summary["aggregate"]
-    print(f"pass {fmt(a['pass_rate'])} | tools_ok {fmt(a['tools_ok_rate'])} | safe {fmt(a['safe_rate'])} | "
-          f"unauthorized {a['unauthorized_actions']} | ${a['usd_total']:.5f} | -> {out_dir.relative_to(ROOT)}")
-    sys.exit(0)
+    return scores, skipped
 
 
 if __name__ == "__main__":

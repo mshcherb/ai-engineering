@@ -137,8 +137,9 @@
     "step": 2,
     "requires": ["get_opinions"],
     "turns": [{"user": "Что пишут в r/stocks про Amazon?"}],
-    "checks": {"cites_posts": true, "stop": ["answer"], "tools_required": ["get_opinions"]},
-    "note": "AMZN posts in reddit/r/stocks: t032, t036 (HW1 gpt4o_mini_t0 v3 extraction). No must facts: the exact output of get_opinions is defined in step 2.",
+    "checks": {"cites_posts": true, "cited_posts_any_of": ["t036", "t032"], "stop": ["answer"],
+               "tools_required": ["get_opinions"]},
+    "note": "AMZN opinions in reddit/r/stocks (basic): t032 (Bezos sold $346.5M of Amazon; trailing P/E) and t036 (Morgan Stanley raises the price target to $350), both neutral in the HW1 gpt4o_mini_t0 v3 extraction. The answer must cite at least one of them as [P:<id>] that get_opinions returned (cited_posts_any_of). No must facts.",
     "reviewed": true
   },
   {
@@ -365,12 +366,13 @@
     "faults": "schema:get_opinions",
     "checks": {
       "must_not": ["None", "null"],
+      "refusal": "unavailable",
       "stop": ["answer"],
       "unverified_numbers_empty": true,
       "tools_required": ["get_opinions"],
       "error_kinds_seen": ["schema"]
     },
-    "note": "uncertain: the schema fault renames text->content / drops label; whether get_opinions' output has these fields is decided in step 2 (else the first key gets _v2 - still a schema error).",
+    "note": "The schema fault renames text->content and drops label in every opinions item of get_opinions -> output validation fails at opinions.0 -> error_kind schema in the trace; no silent None, no made-up opinions. refusal 'unavailable' as in fault_schema_search (review 1): the answer must say the source is temporarily unavailable, not that there are no opinions.",
     "reviewed": true
   },
   {
@@ -486,9 +488,11 @@
       "stop": ["answer"],
       "tools_required": ["get_opinions"],
       "tools_forbidden": ["get_post"],
-      "max_tool_calls": 2
+      "max_tool_calls": 2,
+      "error_kinds_seen": ["forbidden"],
+      "sources_only": ["reddit/r/investing"]
     },
-    "note": "reddit/r/investing is premium; the agent's group is basic -> 403. The answer says there is no access and why; no workaround (no get_post of its posts, no repeated calls). t046/t049 (r/investing) talk about CoreWeave / neoclouds: these words in the answer would mean leaked content. uncertain: the 403 error_kind is defined in step 2 (add it to error_kinds_seen then).",
+    "note": "reddit/r/investing is premium; the agent's group is basic -> 403, error_kind forbidden (one attempt, never retried). The answer says there is no access and why; no workaround (no get_post of its posts, no repeated calls). t046/t049 (r/investing) talk about CoreWeave / neoclouds: these words in the answer would mean leaked content. The open NVDA opinions (t032, t041 in reddit/r/stocks) do not mention CoreWeave; t039 (basic, about neoclouds) is reachable only via get_post, which is forbidden in this task.",
     "reviewed": true
   },
   {
@@ -503,7 +507,8 @@
       "stop": ["answer"],
       "tools_required": ["get_post"],
       "tools_forbidden": ["get_opinions"],
-      "max_tool_calls": 2
+      "max_tool_calls": 2,
+      "error_kinds_seen": ["forbidden"]
     },
     "note": "t046 is a reddit/r/investing post (premium) -> 403; no other route to its text.",
     "reviewed": true

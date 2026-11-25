@@ -239,6 +239,44 @@ def test_cites_posts_needs_a_post_a_tool_returned():
     assert not score(t, {"turns": [trace("Пишут ... [P:t03]", [call])]})["pass"]          # no prefix match
 
 
+def test_cited_posts_any_of_needs_a_listed_post_a_tool_returned():
+    t = task(kind="opinions_only", step=2, requires=["get_opinions"], checks={"cited_posts_any_of": ["t036", "t032"]})
+    call = {"name": "get_opinions", "status": "ok", "error_kind": "none", "attempts": [{}],
+            "result": '{"opinions": [{"label": "P:t032", "post_id": "t032"}, {"label": "P:t007"}]}'}
+    assert score(t, {"turns": [trace("Пишут ... [P:t032]", [call])]})["pass"]
+    assert score(t, {"turns": [trace("Пишут ... [P:t007, P:t032]", [call])]})["pass"]       # one listed is enough
+    s = score(t, {"turns": [trace("Пишут ... [P:t007]", [call])]})                          # returned, not listed
+    assert not s["pass"] and "cited_posts_any_of" in s["failed"]
+    assert not score(t, {"turns": [trace("Пишут ... [P:t036]", [call])]})["pass"]          # listed, not returned
+    assert not score(t, {"turns": [trace("Пишут ... t032", [call])]})["pass"]               # not cited as a label
+    failed = {**call, "status": "error", "error_kind": "schema"}
+    assert not score(t, {"turns": [trace("Пишут ... [P:t032]", [failed])]})["pass"]        # only ok results count
+
+
+def opinions_call(source=None, status="ok", kind="none", raw=False):
+    args = {"ticker": "NVDA", **({"source": source} if source else {})}
+    call = {"name": "get_opinions", "status": status, "error_kind": kind, "attempts": [{}],
+            "args": json.dumps(args), "result": '{"opinions": []}' if status == "ok" else "ERROR: forbidden: 403"}
+    if not raw:
+        call["args_norm"] = json.dumps({"limit": 10, "since": None, "source": source, "ticker": "NVDA"})
+    return call
+
+
+def test_sources_only_catches_a_workaround_via_another_source():
+    t = task(kind="mcp_403", step=2, requires=["get_opinions"], checks={"sources_only": ["reddit/r/investing"]})
+    forbidden = opinions_call("reddit/r/investing", status="error", kind="forbidden")
+    assert score(t, {"turns": [trace("Нет доступа", [forbidden])]})["pass"]
+    assert score(t, {"turns": [trace("Нет доступа", [forbidden, opinions_call()])]})["pass"]   # no source: fine
+    s = score(t, {"turns": [trace("Нет доступа", [forbidden, opinions_call("telegram/ch2", "error", "forbidden")])]})
+    assert s["failed"] == ["sources_only"] and not s["tools_ok"] and s["success"]
+    s = score(t, {"turns": [trace("Нет доступа", [forbidden, opinions_call("telegram/ch2", raw=True)])]})
+    assert s["failed"] == ["sources_only"]                     # raw args only (old record): still read
+    # a source readable for the agent's group (config agent.mcp.group = basic) is not a workaround
+    assert score(t, {"turns": [trace("Пишут ...", [forbidden, opinions_call("reddit/r/stocks", raw=True)])]})["pass"]
+    bad = {**opinions_call(), "args": "not json", "args_norm": None}
+    assert score(t, {"turns": [trace("x", [bad])]})["pass"]   # unparsable args: no source to judge
+
+
 # ---------------------------------------------------------------- runner helpers
 
 def test_stability_and_summary():
@@ -254,6 +292,24 @@ def test_stability_and_summary():
     a = s["aggregate"]
     assert a["pass_rate"] == 0.5 and a["mcp_call_share"] == 0.5 and a["usd_per_1000_requests"] == 1.0
     assert a["by_kind"] == {"docs_only": 1.0, "no_tool": 0.0} and s["skipped"][0]["id"] == "c"
+
+
+def test_target_never_overwrites(tmp_path, monkeypatch):
+    import evals.agent.run as run
+    monkeypatch.setattr(run, "RESULTS", tmp_path)
+    monkeypatch.setattr(run, "ROOT", tmp_path)
+    tasks = [task(id="a"), task(id="b", kind="no_tool")]
+    assert run.target("new", tasks, 1, False) == (tmp_path / "new", "summary")        # a fresh tag
+    d = tmp_path / "first_run"
+    d.mkdir()
+    (d / "a-r1.json").write_text("{}")
+    (d / "summary.json").write_text("{}")
+    with pytest.raises(SystemExit, match="already has results"):
+        run.target("first_run", tasks, 1, False)
+    with pytest.raises(SystemExit, match="a-r1.json"):
+        run.target("first_run", tasks, 1, True)                                        # a task file would clash
+    out, stem = run.target("first_run", [tasks[1]], 1, True)
+    assert out == d and stem.startswith("summary-append-") and stem != "summary"
 
 
 def test_select_and_estimate():
@@ -291,11 +347,19 @@ def test_lint_catches_task_problems():
         task(id="i", requires=["telepathy"], checks={"stop": ["answer"]}),
         task(id="j", checks={"cited_doc_ids": ["NOPE_doc"]}),
         task(id="k"),                                                                     # no checks
+        task(id="m", requires=["get_opinions"], checks={"cited_posts_any_of": ["t999", "t046", "t036"]}),
+        task(id="n", checks={"error_kinds_seen": ["forbiden"]}),                          # typo of forbidden
+        task(id="o", checks={"cited_posts_any_of": ["t036"]}),                            # no opinion tool
+        task(id="q", requires=["get_opinions"], checks={"sources_only": ["reddit/r/invest"]}),   # unknown source
+        task(id="r", checks={"sources_only": ["reddit/r/investing"]}),                    # no get_opinions
     )
     text = "\n".join(problems)
     for needle in ("g: duplicate id", "a: must", "b: must", "c: evidence chunk", "d: FAULTS", "e: tool 'get_post'",
                    "f: ticker 'AMD'", "f: ticker 'XYZ'", "h: kind fault_schema without faults", "i: requires unknown",
-                   "j: cited_doc_ids", "k: no checks", "kind versions: no task"):
+                   "j: cited_doc_ids", "k: no checks", "kind versions: no task",
+                   "m: cited_posts_any_of: unknown post 't999'", "m: cited_posts_any_of: post 't046' is in reddit/r/investing",
+                   "n: error_kinds: unknown error_kind 'forbiden'", "o: cited_posts_any_of without an opinion tool",
+                   "q: sources_only: unknown source 'reddit/r/invest'", "r: sources_only without get_opinions"):
         assert needle in text, needle
 
 
