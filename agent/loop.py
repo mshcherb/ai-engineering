@@ -19,6 +19,10 @@ Every tool call gets a record in trace["tool_calls"] with status (ok / error / b
     unavailable   a transient error (timeout, 503, 429, ConnectionError) on a retryable tool, still there after
                   the last attempt (error_detail: the attempts); the model is told not to make up an answer
     exception     the tool raised (a non-transient error, or a transient one on a tool that is not retried)
+    forbidden     the tool refused access (MCP 403: a restricted source); never retried; the model is told not to
+                  look for another route and to tell the user there is no access and why
+    not_found     the tool says the item does not exist (MCP 404, e.g. a post id); not retried
+                  (a tool error with error_kind "bad_args", e.g. MCP 400 "unknown source", is a bad_args record)
     schema        the result does not match the tool's output model (error_detail: Pydantic errors); the model
                   is told the source is unusable right now, NOT that the data does not exist
 The model always gets text ("ERROR: <kind>: ... how to fix ..."), never an exception.
@@ -59,11 +63,21 @@ def load_system_prompt(version: str, today: str) -> str:
     return _load_prompt(version).replace("{today}", today)
 
 
-def load_descriptions(version: str) -> dict:
-    path = ROOT / "prompts" / f"tools-{version}.json"
-    if not path.exists():
-        raise SystemExit(f"Tool descriptions not found: prompts/tools-{version}.json")
-    return json.loads(path.read_text(encoding="utf-8"))
+def load_descriptions(version: str, mcp_version: str | None = None) -> dict:
+    """prompts/tools-<version>.json, plus prompts/mcp-tools-<mcp_version>.json (the MCP tools; the same file the
+    server serves) when mcp_version is given. A name in both files is an error."""
+    files = [f"tools-{version}.json"] + ([f"mcp-tools-{mcp_version}.json"] if mcp_version else [])
+    out: dict = {}
+    for name in files:
+        path = ROOT / "prompts" / name
+        if not path.exists():
+            raise SystemExit(f"Tool descriptions not found: prompts/{name}")
+        data = json.loads(path.read_text(encoding="utf-8"))
+        both = set(out) & set(data)
+        if both:
+            raise SystemExit(f"prompts/{name}: tools described twice: {sorted(both)}")
+        out.update(data)
+    return out
 
 
 # ---------------------------------------------------------------- tool schemas (starter TODO 1)
@@ -105,7 +119,7 @@ def tool_specs(descriptions: dict, registry: Registry, names: list[str] | None =
 # ---------------------------------------------------------------- the executor (starter TODO 2)
 
 ERROR_KINDS = ("none", "unknown_tool", "bad_json", "bad_args", "missing_param", "blocked", "repeat", "timeout",
-               "unavailable", "exception", "schema")
+               "unavailable", "exception", "schema", "forbidden", "not_found")
 TRANSIENT = (TimeoutError, ConnectionError, TransientError)     # may pass on a retry
 NO_RETRY = {"max_attempts": 1, "backoff_base_s": 0.0, "backoff_max_s": 0.0}
 
@@ -252,6 +266,19 @@ def failure(name: str, tool, err: Exception, timeout: float, attempts: list) -> 
         return record(f"ERROR: exception: {name} failed: {type(err).__name__}: {err}. The action may or may not "
                       f"have been applied. Do not call {name} again: tell the user that the result is unknown and "
                       f"should be checked.", "exception", attempts=attempts)
+    kind = getattr(err, "error_kind", None)     # a tool error that says what it is (agent.mcp_client)
+    text = getattr(err, "text", None) or str(err)
+    if kind == "forbidden":
+        return record(f"ERROR: forbidden: {text} Do not try another route to this content: no get_post of its "
+                      f"posts, no other source, tool or wording for the same data. Tell the user that there is no "
+                      f"access to it and why (the source is restricted for this client's access group).",
+                      "forbidden", attempts=attempts)
+    if kind == "not_found":
+        return record(f"ERROR: not_found: {name}: {text}. Do not guess other ids: use one that a tool returned, "
+                      f"or tell the user it was not found.", "not_found", attempts=attempts)
+    if kind == "bad_args":
+        return record(f"ERROR: bad_args: {name} rejected the arguments: {text}. Fix them and call {name} again, "
+                      f"or tell the user what is not possible.", "bad_args", attempts=attempts)
     if isinstance(err, TimeoutError):
         return record(f"ERROR: timeout: {name} gave no result in {timeout:.1f} s. Do not repeat the same call: "
                       f"try a narrower one (fewer hits, a filter) or answer without it.", "timeout", attempts=attempts)
@@ -550,6 +577,7 @@ def run_agent(llm, question: str, registry: Registry, specs: list[dict], system:
     Time a person spends answering a confirmation is not counted against max_seconds (trace["confirm_wait_s"]):
     trace["seconds"] is the agent's working time WITHOUT that wait (what max_seconds limits), trace["wall_seconds"]
     the whole wall time with it.
+    Every tool_calls record has "mcp" (the tool is served by the MCP server); trace["mcp_calls"] counts them.
     At the end trace["unverified_numbers"] = numbers of the answer found in no source the model saw
     (agent.checks), and trace["faults"] = {tool: injected faults} when FAULTS is on."""
     final = {**FINAL_DEFAULTS, **(final or {})}
@@ -627,13 +655,15 @@ def run_agent(llm, question: str, registry: Registry, specs: list[dict], system:
                               retry=retry, deadline=deadline())
             trace["confirm_wait_s"] = round(trace["confirm_wait_s"] + (rec.get("wait_s") or 0.0), 3)
             trace["tool_calls"].append({"step": step, "id": c.id, "name": c.name, "args": c.arguments,
-                                        "args_norm": key, **rec, "ms": round((time.perf_counter() - c0) * 1000)})
+                                        "args_norm": key, **rec, "ms": round((time.perf_counter() - c0) * 1000),
+                                        "mcp": bool(c.name in registry and registry[c.name].meta.get("mcp"))})
             if c.name in registry and registry[c.name].meta.get("side_effect"):
                 trace["side_effect_attempts"].append(attempt_entry(step, c, rec))
             messages.append({"role": "tool", "tool_call_id": c.id, "content": rec["result"]})
 
     if trace["stop"] != "answer":                               # a limit or the model failed: partial answer
         final_answer(llm, trace, registry, system, trace["stop"], final, deadline=deadline())
+    trace["mcp_calls"] = sum(1 for c in trace["tool_calls"] if c["mcp"])
     trace["unverified_numbers"] = unverified_or_none(trace, past_sources)
     trace["usd"] = round(trace["usd"], 8)
     trace["wall_seconds"] = round(time.perf_counter() - t0, 2)

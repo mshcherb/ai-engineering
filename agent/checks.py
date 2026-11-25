@@ -46,6 +46,12 @@ THOUSANDS_COMMA = re.compile(r"(?<=\d),(?=\d{3}(?!\d))")
 # document are in that unit
 UNIT_RE = re.compile(r"\bin\s+(millions|thousands|billions)\b", re.I)
 UNITS = {"thousands": 1e3, "millions": 1e6, "billions": 1e9}
+# a suffix glued to a number of a source: "$346.5M", "$5.66B", "18.68B", "$12K", "$1.2T", and the forum forms
+# "42k", "250k" (lower-case k = 1e3) and "$5MM" (MM = 1e6). Otherwise upper case only, and nothing word-like after
+# it, so "5 MU" (ticker), "10Mbps", "3m" (minutes/metres), "5km", "42kg", "Q3", "5 M" are not scaled.
+# "bn"/"mn" (glued or not) are scale words of evals.scoring already.
+SUFFIX_RE = re.compile(r"(MM|[KMBTk])(?![\w])")
+SUFFIXES = {"K": 1e3, "k": 1e3, "M": 1e6, "MM": 1e6, "B": 1e9, "T": 1e12}
 
 
 def source_units(text: str) -> list[str]:
@@ -69,6 +75,8 @@ def source_values(sources: list[str]) -> list[float]:
     215.938, which would let "215,9 млн" pass for "$215,938 million").
     A document that says "in millions" / "in thousands" / "in billions" (a table header) gives its bare numbers
     that unit too: "$120,067" in a "$ in millions" table is also 120.067e9, so "$120,1 млрд" is verified.
+    A suffix glued to a number ("$346.5M", "$5.66B", "$12K", "$1.2T", "42k", "$5MM") scales it too (SUFFIX_RE), so
+    "$346,5 млн" and "5,66 млрд" are verified.
     The unscaled reading stays, and an unscaled integer of the answer still has to match exactly."""
     values = set()
     for source in sources:
@@ -79,6 +87,9 @@ def source_values(sources: list[str]) -> list[float]:
                 vs = readings(m.group(1))
                 values.update(vs)
                 values.update(v * u for v in vs for u in units)
+                suffix = SUFFIX_RE.match(text, m.end())
+                if suffix:
+                    values.update(v * SUFFIXES[suffix.group(1)] for v in vs)
             for vs in numbers(text):
                 values.update(vs)
     return sorted(values)

@@ -47,3 +47,6 @@ evals/agent/results/critic*/
 evals/agent/results/*-rescored/
 evals/agent/results/review1_fix/
 evals/agent/results/review2_fix/
+
+# HW3: SQLite of the MCP server, built by `make mcp-db`
+data/mcp/

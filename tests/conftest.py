@@ -80,3 +80,12 @@ LIMITS = {"max_steps": 6, "max_tokens": 100000, "max_usd": 1.0, "max_seconds": 6
 @pytest.fixture
 def limits():
     return dict(LIMITS)
+
+
+@pytest.fixture(scope="session")
+def opinions_db(tmp_path_factory):
+    """The MCP server's DB built from the real HW1 data into a temp dir (the repo's data/mcp is not touched)."""
+    from mcp_server.build_db import build
+    path = tmp_path_factory.mktemp("mcp") / "opinions.sqlite"
+    build(path)
+    return path

@@ -77,7 +77,7 @@ judge:
 # HW3 agent (agent/): own tool-calling loop ported from the lesson 11 starter
 agent:
   run: gpt4o_mini_t0            # model + sampling from `runs:`; native tool calling
-  prompt_version: agent_v2      # system prompt prompts/agent_v2.md (agent_v1 kept for comparison)
+  prompt_version: agent_v3      # system prompt prompts/agent_v3.md = agent_v2 + MCP rules (v1, v2 kept)
   tools_version: v2             # tool descriptions prompts/tools-v2.json (v1 kept for comparison)
   today: "2026-11-22"           # frozen date for evals (TTL, "latest version"); null = the real date
   autonomy: confirm             # read_only: no side effects; confirm: a person says yes in code; auto: no questions
@@ -85,6 +85,17 @@ agent:
   watchlist_db: data/agent/watchlist.sqlite   # add_to_watchlist (gitignored); evals and tests use a temp file
   max_output_tokens: 600        # cap on one model reply (starter value)
   tool_timeout_s: 10            # seconds for one tool call; never longer than the time left of max_seconds
+  mcp:                          # own MCP server (mcp_server/) over the HW1 opinions; the agent starts it over stdio
+    enabled: true               # false (or --no-mcp in the CLI / eval runner): no get_opinions / get_post / list_sources
+    tools_version: v1           # prompts/mcp-tools-v1.json: the agent's tool specs AND the server's tools/list (env
+                                # MCP_TOOLS_VERSION of the server process), one file
+    group: basic                # access group the server is started with (env MCP_CLIENT_GROUP of the server);
+                                # the CLI: an MCP_CLIENT_GROUP in the agent's own env wins; the eval runner
+                                # and lint: this value only (env ignored, with a notice); never from the model
+    db: data/mcp/opinions.sqlite   # built from the HW1 data by mcp_server.build_db when missing or stale (gitignored)
+    server_log: data/mcp/server.log   # the server's stderr (appended), so it does not mix into the CLI output
+    start_timeout_s: 30         # spawn + initialize (measured 1.97-2.00 s in the container, 3 runs of agent.mcp_client)
+    call_timeout_margin_s: 2    # the client waits tool_timeout + this: the loop's own timeout always fires first
   retries:                      # tool retries in agent.loop.execute: transient errors only (timeout, 503, 429,
                                 # ConnectionError) and only tools with safe or idempotent in meta; no attempt or
                                 # sleep goes past max_seconds; a 429's retry_after wins over the backoff

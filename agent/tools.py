@@ -23,7 +23,9 @@ A registry maps a tool name to Tool(args, out, fn, meta):
            check(result) (the output contract); search_docs gives its [Sn] labels here.
            agent.faults.wrap_registry adds meta["faults"] (the injected faults) when FAULTS is set.
 
-Tool descriptions the model sees are NOT here: they live in prompts/tools-<version>.json.
+Tool descriptions the model sees are NOT here: they live in prompts/tools-<version>.json (local tools) and
+prompts/mcp-tools-<version>.json (MCP tools; the same file the server serves).
+meta["mcp"] = True marks the tools served by the MCP server (agent.mcp_tools); the trace copies it per call.
 """
 from typing import Callable, NamedTuple
 
@@ -69,14 +71,20 @@ def side_effects(registry: Registry) -> set[str]:
     return {name for name, t in registry.items() if t.meta.get("side_effect")}
 
 
-def build_registry(session=None, faults: dict | None = None, watchlist_db=None) -> Registry:
+def build_registry(session=None, faults: dict | None = None, watchlist_db=None, mcp=None,
+                   mcp_timeout: float | None = None) -> Registry:
     """Tools of one conversation (agent.session.Session). State that must not leak between sessions (eval
     tasks), such as the [Sn] labels and the idempotency key's session_id / user_turn_id, lives in `session`;
     heavy shared state (the search index) is per process.
 
     watchlist_db: SQLite file of add_to_watchlist; None = config agent.watchlist_db (evals pass a temp file).
     Every tool goes through agent.faults.wrap_registry (env FAULTS; `faults` = config agent.faults settings
-    hang_s / retry_after_s), so tools added here later (MCP) get the same fault injection."""
+    hang_s / retry_after_s), so the MCP tools get the same fault injection.
+
+    mcp: a started agent.mcp_client.MCPClient (or agent.mcp_tools.OfflineMCP for a registry that is only
+    inspected): adds list_sources, get_opinions, get_post (agent.mcp_tools); None = no MCP tools.
+    mcp_timeout: how long one MCP call waits; None = config tool_timeout_s + agent.mcp.call_timeout_margin_s.
+    Pass the tool timeout you give the loop + the margin when it differs (an eval task's tool_timeout_s)."""
     from agent.faults import wrap_registry
     from agent.search_tool import SearchArgs, SearchResult, brief_hits, label_hits, search_docs
     from agent.session import Session
@@ -96,4 +104,11 @@ def build_registry(session=None, faults: dict | None = None, watchlist_db=None) 
                                       safe=False, side_effect=True, idempotent=True, brief=brief_watchlist,
                                       ask_user=("ticker",), taint_fields=("ticker",), key_fields=KEY_FIELDS),
     }
+    if mcp is not None:
+        from agent.llm import agent_config
+        from agent.mcp_tools import mcp_config, mcp_registry
+        if mcp_timeout is None:
+            acfg = agent_config()
+            mcp_timeout = acfg["tool_timeout_s"] + mcp_config(acfg)["call_timeout_margin_s"]
+        registry.update(mcp_registry(mcp, session, mcp_timeout))
     return wrap_registry(registry, **(faults or {}))

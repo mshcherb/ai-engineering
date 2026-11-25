@@ -136,4 +136,4 @@ def test_search_docs_output_goes_through_execute():
 
 def test_error_kinds_are_listed():
     assert set(ERROR_KINDS) == {"none", "unknown_tool", "bad_json", "bad_args", "missing_param", "blocked", "repeat",
-                                "timeout", "unavailable", "exception", "schema"}
+                                "timeout", "unavailable", "exception", "schema", "forbidden", "not_found"}

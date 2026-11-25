@@ -92,3 +92,34 @@ def test_unit_header_of_one_hit_does_not_scale_another():
                                   {"label": "S2", "text": "Employees: 36,000"}]})
     assert unverified_numbers("Выручка $215,9 млрд.", [result]) == []
     assert unverified_numbers("Сотрудников 36 млрд.", [result]) == ["36 млрд"]
+
+
+SUFFIXED = ('{"opinions": [{"text": "AMZN ad revenue $346.5M last quarter, cloud backlog $5.66B, '
+            'AWS op income $947.6M; total 18.68B. Buyback $12K? no, $1.2T market cap."}]}')
+
+
+@pytest.mark.parametrize("answer", [
+    "Рекламная выручка $346,5 млн [P:t001].",
+    "Бэклог 5,66 млрд [P:t001], операционная прибыль 947,6 млн.",
+    "Итого $18,68 млрд.",
+    "Капитализация $1,2 трлн, $12 тыс.",
+    "Рекламная выручка 346,5 [P:t001].",                 # the unscaled reading stays
+])
+def test_glued_suffix_in_source_scales_the_number(answer):
+    assert unverified_numbers(answer, [SUFFIXED]) == []
+
+
+def test_glued_suffix_wrong_scale_still_caught():
+    assert unverified_numbers("Рекламная выручка $346,5 млрд.", [SUFFIXED]) == ["346,5 млрд"]
+    assert unverified_numbers("Бэклог 5,66 млн.", [SUFFIXED]) == ["5,66 млн"]
+
+
+@pytest.mark.parametrize("source", [
+    "Bought 50 MU shares at 120",      # a ticker after a space is not a suffix
+    "Bought 50 M shares",               # a separated letter is not a suffix
+    "Speed 50Mbps",                     # a unit word, not a suffix
+    "Held for 50m",                     # lower case: minutes / metres
+    "Flagged 50MU",                     # letters after the suffix: a word
+])
+def test_letters_that_are_not_a_suffix(source):
+    assert unverified_numbers("Позиция 50 млн.", [source]) == ["50 млн"]

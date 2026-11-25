@@ -1,4 +1,4 @@
-.PHONY: up run run-hw1 run-sample mcp eval-agent lint-agent test eval compare data check down corpus ingest index eval-retrieval ask answers-sample lint-testset eval-answers eval-ci calibrate
+.PHONY: up run run-hw1 run-sample mcp mcp-db eval-agent lint-agent test eval compare data check down corpus ingest index eval-retrieval ask answers-sample lint-testset eval-answers eval-ci calibrate
 
 # Start containers (python + ollama)
 up:
@@ -8,9 +8,13 @@ up:
 run: up
 	docker compose exec python python -m agent.cli $(ARGS)
 
-# HW3: own MCP server on its own (stdio); access group comes only from MCP_CLIENT_GROUP in env
-mcp: up
-	docker compose exec python python -m mcp_server.server
+# HW3: SQLite of the MCP server from the HW1 data (rebuilt only when the inputs changed): data/mcp/opinions.sqlite
+mcp-db: up
+	docker compose exec -T python python -m mcp_server.build_db $(ARGS)
+
+# HW3: own read-only MCP server over stdio; the agent starts it by itself. make mcp MCP_CLIENT_GROUP=premium
+mcp: mcp-db
+	docker compose exec -e MCP_CLIENT_GROUP=$(or $(MCP_CLIENT_GROUP),basic) python python -m mcp_server.server
 
 # HW3: agent task set -> evals/agent/results/
 eval-agent: up
