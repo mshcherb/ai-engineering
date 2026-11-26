@@ -52,14 +52,18 @@ def corpus_chunks() -> dict[str, dict]:
 
 def current_registry() -> dict:
     """The tools the agent has right now (no faults, a throwaway watchlist file that is never written; the MCP
-    tools through an offline stand-in when config agent.mcp.enabled: no server is started)."""
+    tools through an offline stand-in when config agent.mcp.enabled: no server is started; a throwaway memory
+    store, so remember_fact is in it)."""
     from agent.llm import agent_config
     from agent.mcp_tools import OfflineMCP, mcp_config
     from agent.session import Session
     from agent.tools import build_registry
+    from agent.memory import MemoryStore
     mcp = OfflineMCP() if mcp_config(agent_config())["enabled"] else None
-    with tempfile.TemporaryDirectory() as d:
-        return build_registry(Session(), faults={"spec": ""}, watchlist_db=Path(d) / "lint.sqlite", mcp=mcp)
+    with tempfile.TemporaryDirectory() as d:                    # memory: remember_fact is in the registry
+        memory = MemoryStore(Path(d) / "lint-memory.sqlite", "2000-01-01")
+        return build_registry(Session(memory=memory), faults={"spec": ""}, watchlist_db=Path(d) / "lint.sqlite",
+                              mcp=mcp)
 
 
 # ---------------------------------------------------------------- tasks
@@ -79,7 +83,7 @@ def load_raw(path: Path = TASKS) -> tuple[list[Task], list[str]]:
 
 def readable_posts() -> dict[str, tuple[str, bool]]:
     """post_id -> (source, readable by the agent's MCP group: config only, evals.agent.taskset.eval_group) from
-    data/texts.jsonl, the posts the opinions DB is built from."""
+    data/texts.jsonl + the synthetic posts, the posts the opinions DB is built from."""
     from evals.agent.taskset import readable_posts as posts
     return posts()
 
@@ -93,7 +97,7 @@ def post_problem(post_id: str) -> str | None:
     if _POSTS is None:
         _POSTS = readable_posts()
     if post_id not in _POSTS:
-        return f"unknown post {post_id!r} (data/texts.jsonl)"
+        return f"unknown post {post_id!r} (data/texts.jsonl, synthetic posts)"
     source, ok = _POSTS[post_id]
     return None if ok else f"post {post_id!r} is in {source}, restricted for the agent's MCP group"
 

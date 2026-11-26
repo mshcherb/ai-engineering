@@ -89,7 +89,7 @@ class Fake:
 
 
 def fake_run_task(seen):
-    def run_task(t, n, llm, acfg, system, descriptions, mcp=None):
+    def run_task(t, n, llm, acfg, system, descriptions, mcp=None, feedback_log=None):
         seen.append((t.id, type(mcp).__name__))
         return {"turns": [trace("ok", question="q")], "watchlist": [], "confirm_asked": []}
     return run_task

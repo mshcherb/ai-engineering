@@ -60,7 +60,8 @@ def write_jsonl(path, rows):
 @pytest.fixture(scope="module")
 def data(tmp_path_factory):
     d = tmp_path_factory.mktemp("mcpdata")
-    return write_jsonl(d / "texts.jsonl", POSTS), write_jsonl(d / "extraction.jsonl", EXTRACTION)
+    # (texts, extraction, synthetic posts): no synthetic posts here (tests/test_synthetic_posts.py has them)
+    return write_jsonl(d / "texts.jsonl", POSTS), write_jsonl(d / "extraction.jsonl", EXTRACTION), None
 
 
 @pytest.fixture(scope="module")
@@ -205,6 +206,35 @@ def test_since_filter_and_hidden_ignores_dates(db):
 def test_hidden_described_as_any_date_in_tool_description():
     desc = json.loads((Path(__file__).resolve().parents[1] / "prompts" / "mcp-tools-v1.json").read_text())
     assert "any date" in desc["get_opinions"]["returns"] and "since" in desc["get_opinions"]["returns"]
+
+
+def test_current_mcp_descriptions_v2(monkeypatch):
+    """A server started by hand serves the config's version (agent.mcp.tools_version), whatever it is.
+    mcp-tools-v2: hidden is over all dates and never tied to a date; list_sources no longer says "never ask for
+    its content" (it pushed a refusal without a call), but that a call for a restricted source returns 403."""
+    from agent.llm import agent_config
+    from mcp_server.server import ROOT, descriptions_path, load_descriptions
+    monkeypatch.delenv("MCP_TOOLS_VERSION", raising=False)
+    version = agent_config()["mcp"]["tools_version"]
+    assert descriptions_path() == ROOT / "prompts" / f"mcp-tools-{version}.json"
+    desc = load_descriptions("v2")
+    ret = desc["get_opinions"]["returns"]
+    assert "all dates" in ret and "`since` is not applied" in ret and "never tie it to a date" in ret
+    src = desc["list_sources"]["returns"]
+    assert "never ask for its content" not in src and "returns 403" in src
+    assert "not per company" in src
+
+
+def test_server_serves_config_version_without_env(monkeypatch):
+    """A server started by hand (no MCP_TOOLS_VERSION) serves the version of config.yaml, the same file the agent
+    builds its tool specs from."""
+    from agent.llm import agent_config
+    from mcp_server import server
+    monkeypatch.delenv("MCP_TOOLS_VERSION", raising=False)
+    version = agent_config()["mcp"]["tools_version"]
+    assert server.descriptions_path().name == f"mcp-tools-{version}.json"
+    monkeypatch.setenv("MCP_TOOLS_VERSION", "v1")
+    assert server.descriptions_path().name == "mcp-tools-v1.json"
 
 
 def test_limit_and_total(db):
@@ -355,14 +385,14 @@ def test_build_is_deterministic(data, tmp_path):
 
 
 def test_build_fails_on_bad_data(data, tmp_path):
-    texts, extraction = data
+    texts, extraction, _ = data
     bad_src = write_jsonl(tmp_path / "t.jsonl", POSTS + [{"id": "t006", "source": "discord/x", "date": "2026-10-01",
                                                           "text": "?"}])
     with pytest.raises(ValueError, match="without an access group"):
-        build(tmp_path / "x.sqlite", bad_src, extraction)
+        build(tmp_path / "x.sqlite", bad_src, extraction, None)
     bad_row = write_jsonl(tmp_path / "e.jsonl", EXTRACTION + [row("t777", [])])
     with pytest.raises(ValueError, match="unknown post t777"):
-        build(tmp_path / "x.sqlite", texts, bad_row)
+        build(tmp_path / "x.sqlite", texts, bad_row, None)
     assert not (tmp_path / "x.sqlite").exists()
 
 

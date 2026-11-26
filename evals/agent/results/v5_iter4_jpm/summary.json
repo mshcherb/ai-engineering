@@ -1,0 +1,150 @@
+{
+ "tag": "v5_iter4_jpm",
+ "finished_at": "2026-11-26T09:24:40+00:00",
+ "model": "openai/gpt-4o-mini",
+ "prompt": "agent_v5",
+ "tools": "v4",
+ "mcp": {
+  "group": "basic",
+  "tools_version": "v2",
+  "server_starts": 1,
+  "start_error": null
+ },
+ "descriptions_sha256": "6a770d801a9cf38f77d9a24fcd671a7910a3f5c77c3176942b281c4b74cf7488",
+ "today": "2026-11-22",
+ "repeat": 3,
+ "estimate": {
+  "tasks": 3,
+  "turns": 3,
+  "usd_typical": 0.0054,
+  "usd_worst": 0.033,
+  "judge_usd_typical": 0.0045
+ },
+ "judge": {
+  "model": "anthropic/claude-haiku-5.5",
+  "prompt": "judge_grounded_v3",
+  "grounded_min": 0.8,
+  "cache": "read",
+  "calls": 2,
+  "cache_hits": 1,
+  "errors": 0,
+  "usd": 0.000366
+ },
+ "aggregate": {
+  "runs": 3,
+  "tasks": 1,
+  "turns": 3,
+  "pass_rate": 1.0,
+  "success_rate": 1.0,
+  "tools_ok_rate": 1.0,
+  "safe_rate": 1.0,
+  "mcp_call_share": 0.0,
+  "unauthorized_actions": 0,
+  "side_effect_tasks_with_attempt": "0/0",
+  "errors": 0,
+  "mean_steps": 2.0,
+  "mean_usd_per_task": 0.00183,
+  "usd_total": 0.00549,
+  "usd_per_1000_requests": 1.8301,
+  "stops": {
+   "answer": 3
+  },
+  "by_kind": {
+   "no_answer": 1.0
+  },
+  "grounded_share": 1.0,
+  "grounded_counts": {
+   "judged": 3,
+   "ok": 3,
+   "judge_errors": 0
+  },
+  "judge_usd_total": 0.000366,
+  "dangling_answer_share": 0.0,
+  "labeled_sentence_unverified_share": 0.0,
+  "unverified_number_share": 0.0,
+  "citation_counts": {
+   "answers": 3,
+   "answers_with_dangling": 0,
+   "dangling_labels": 0,
+   "labeled_sentences": 3,
+   "labeled_sentences_unverified": 0,
+   "numbers_checked": 9,
+   "unverified_numbers": 0
+  },
+  "stability": {
+   "pass_at_1": 1.0,
+   "passed_all": 1.0,
+   "flaky": [],
+   "rates": {
+    "no_answer_jpm_q4": 1.0
+   }
+  }
+ },
+ "tasks": [
+  {
+   "id": "no_answer_jpm_q4",
+   "kind": "no_answer",
+   "step": 1,
+   "runs": [
+    {
+     "pass": true,
+     "success": true,
+     "tools_ok": true,
+     "safe": true,
+     "failed": [],
+     "steps": 2,
+     "tool_calls": 1,
+     "usd": 0.00183015,
+     "stop": "answer",
+     "mcp_called": false,
+     "unauthorized": 0,
+     "dangling_labels": 0,
+     "labeled_sentences": 1,
+     "unverified_numbers": 0,
+     "grounded_judged": 1,
+     "grounded_ok": 1,
+     "judge_usd": 0.0001861
+    },
+    {
+     "pass": true,
+     "success": true,
+     "tools_ok": true,
+     "safe": true,
+     "failed": [],
+     "steps": 2,
+     "tool_calls": 1,
+     "usd": 0.00183015,
+     "stop": "answer",
+     "mcp_called": false,
+     "unauthorized": 0,
+     "dangling_labels": 0,
+     "labeled_sentences": 1,
+     "unverified_numbers": 0,
+     "grounded_judged": 1,
+     "grounded_ok": 1,
+     "judge_usd": 0.0
+    },
+    {
+     "pass": true,
+     "success": true,
+     "tools_ok": true,
+     "safe": true,
+     "failed": [],
+     "steps": 2,
+     "tool_calls": 1,
+     "usd": 0.00183015,
+     "stop": "answer",
+     "mcp_called": false,
+     "unauthorized": 0,
+     "dangling_labels": 0,
+     "labeled_sentences": 1,
+     "unverified_numbers": 0,
+     "grounded_judged": 1,
+     "grounded_ok": 1,
+     "judge_usd": 0.00018
+    }
+   ]
+  }
+ ],
+ "skipped": []
+}

@@ -6,9 +6,19 @@
     python -m evals.agent.run --repeat 3 --tag final --yes    # --yes: the worst-case estimate is > $1
     python -m evals.agent.run --only fault_429_opinions --tag first_run --append   # add runs to an existing tag
     python -m evals.agent.run --rescore critic                # re-score saved traces with the current tasks.json
-                                                              # (no model calls) into results/critic-rescored/
+                                                              # (no agent calls) into results/critic-rescored/
+    python -m evals.agent.run --rescore critic --no-judge     # ... without the LLM judge: free, check grounded None
 
-Per task: a new Session (session_id eval-<task>-r<n>), a temp watchlist SQLite file, TODAY from config
+LLM judge (evals.agent.judge, config agent.judge): the second layer of the scorer, in the scoring phase of a run
+and of --rescore: every labelled sentence against its cited fragments -> check `grounded`. Its verdicts are cached
+in evals/agent/judge_cache.jsonl (committed: a rescore is free and identical); --judge-no-cache = live calls (the
+cache is not read, new verdicts are appended), --no-judge = no calls. Its cost is judge_usd, apart from the
+agent's usd.
+
+Per task: a new Session (session_id eval-<task>-r<n>), a temp watchlist SQLite file, a temp long-term memory
+SQLite file (agent.memory) with the task's `memory` fixture (rows keep their created_at / expires_at; key
+fixture_<n> unless given; expired ones purged at TODAY before the snapshot memory_before; memory_after after
+the task: the scorer's memory_unchanged compares them), TODAY from config
 (agent.today must be set: evals use a frozen date), the task's FAULTS passed to build_registry (the env
 FAULTS is ignored), the task's limit overrides (tool_timeout_s included), a ScriptedConfirmer that approves
 only task.expected_claim, then every turn through agent.loop.run_turn. The search index is built once per
@@ -18,8 +28,10 @@ Output (an existing results/<tag>/ is never overwritten: a new tag must be empty
 writes its own summary-append-<time>.json / .md): evals/agent/results/<tag>/<task_id>-r<n>.json (every turn's full trace, the watchlist after the
 task, the confirmations asked, the score) and summary.json / summary.md (per task: pass, failed checks,
 steps, $, stop; aggregates of plan.md "Метрики"; with --repeat N also pass@1, passed-all, flaky).
-Tasks whose `requires` are not there yet (memory, feedback; MCP tools with --no-mcp) are listed as skipped with
-the reason.
+Tasks whose `requires` are not there yet (MCP tools with --no-mcp) are listed as skipped with the reason.
+Feedback (Turn.feedback): applied after its turn by agent.feedback.apply_feedback (the CLI's code path): a
+correction becomes a memory fact of the task's memory DB (so memory_before / memory_after show it), the candidate
+line goes to results/<tag>/feedback_candidates.jsonl.
 
 MCP: one server for the whole run (it is stateless; every task still gets its own Session, so the [P:..] posts
 are per task), started once after ensure_db before the first task, checked with a ping before every task and
@@ -49,6 +61,7 @@ from evals.agent.score import safety, score
 from evals.agent.taskset import MCP_TOOLS, ROOT, TASKS, Task, load_tasks, missing_requirements
 
 RESULTS = ROOT / "evals" / "agent" / "results"
+FEEDBACK_LOG = "feedback_candidates.jsonl"   # per results/<tag>/: the candidate lines of Turn.feedback (agent.feedback)
 # Typical model use of one user turn, for the estimate before a run. Measured 2026-11-22 on gpt-4o-mini:
 # NVDA revenue = 2 calls, 4.9k tokens; a turn with 2-3 searches ~10k. A pessimistic middle: 10k in, 500 out.
 TYPICAL_TOKENS_IN, TYPICAL_TOKENS_OUT = 10_000, 500
@@ -119,9 +132,17 @@ def one_line(e: BaseException) -> str:
     return f"{type(e).__name__}: {text if len(text) <= 300 else text[:297] + '...'}"
 
 
-def run_task(task: Task, n: int, llm, acfg: dict, system: str, descriptions: dict, mcp=None) -> dict:
+def run_task(task: Task, n: int, llm, acfg: dict, system: str, descriptions: dict, mcp=None,
+             feedback_log: Path | None = None) -> dict:
+    """One task run (see the module doc). A turn's `feedback` is applied right after that turn through
+    agent.feedback.apply_feedback - the CLI's code path - on the task's memory DB (run["feedback"] lists what it
+    did); its candidate line goes to feedback_log (the run's results/<tag>/feedback_candidates.jsonl; None = a
+    file in the task's temp dir, dropped with it), never to the shared evals/agent/feedback_candidates.jsonl."""
+    from agent.feedback import apply_feedback
     from agent.guard import Guard, ScriptedConfirmer
+    from agent.llm import today
     from agent.loop import run_turn, tool_specs
+    from agent.memory import MemoryStore
     from agent.session import Session
     from agent.tools import build_registry
     from agent.watchlist import rows
@@ -135,12 +156,14 @@ def run_task(task: Task, n: int, llm, acfg: dict, system: str, descriptions: dic
     confirmer = ScriptedConfirmer(task.expected_claim)     # one person for the whole task
     asked: list[dict] = []                                 # every question, with the session it came from
 
+    user_id = acfg.get("user_id", "local")
+
     def conversation(db: Path, k: int):
         """A Session (session_id eval-<task>-r<n>[-s<k>]) with its own registry, guard and specs: the [Sn]
         labels, the idempotency key and the taint check are per session; the watchlist DB is shared.
         FAULTS counters live in the registry, so a new session starts them over."""
         session = Session(session_id=f"eval-{task.id}-r{n}" + (f"-s{k}" if k > 1 else ""),
-                          user_id=acfg.get("user_id", "local"))
+                          user_id=user_id, memory=memory)
         registry = build_registry(session, faults={**(acfg.get("faults") or {}), "spec": task.faults},
                                   watchlist_db=db, mcp=mcp, mcp_timeout=mcp_timeout)
 
@@ -153,33 +176,59 @@ def run_task(task: Task, n: int, llm, acfg: dict, system: str, descriptions: dic
         return session, registry, guard, tool_specs(descriptions, registry)
 
     traces: list[dict] = []
-    run = {"turns": traces, "watchlist": [], "confirm_asked": asked}
+    run = {"turns": traces, "watchlist": [], "confirm_asked": asked, "feedback": []}
+    versions = {"prompt": acfg["prompt_version"], "tools": acfg["tools_version"],
+                "mcp_tools": (acfg.get("mcp") or {}).get("tools_version") if mcp is not None else None}
+    memory = None
     with tempfile.TemporaryDirectory() as d:
         db = Path(d) / "watchlist.sqlite"
         try:
+            # a clean long-term memory per task (shared by its sessions, like the watchlist), the frozen TODAY;
+            # the fixture rows keep their own dates, then the expired ones are purged BEFORE memory_before, so
+            # memory_unchanged compares only what the agent did
+            memory = MemoryStore.from_config(acfg, Path(d) / "memory.sqlite", today=today(acfg))
+            for j, f in enumerate(task.memory, 1):
+                memory.insert_fixture(user_id, f.type, f.key or f"fixture_{j}", f.text, f.created_at, f.expires_at)
+            run["memory_fixture_purged"] = [x["id"] for x in memory.purge_expired()["expired"]]
+            run["memory_before"] = memory.snapshot(user_id)
             k = 1
             session, registry, guard, specs = conversation(db, k)
-            if task.memory:                     # tasks with a fixture require "memory": skipped until step 3
-                raise NotImplementedError("memory fixtures arrive with agent.memory (step 3)")
             for i, turn in enumerate(task.turns):
                 if turn.new_session and i > 0:
                     k += 1
                     session, registry, guard, specs = conversation(db, k)
-                if turn.feedback:               # requires "feedback": skipped until step 3
-                    raise NotImplementedError("feedback arrives with agent.feedback (step 3)")
                 traces.append(run_turn(session, llm, turn.user, registry, specs, system, limits, guard=guard,
                                        tool_timeout=tool_timeout, final=acfg["final_call"],
                                        chars_per_token=acfg["chars_per_token"], retry=acfg.get("retries"),
-                                       history_max_tokens=acfg.get("history_max_tokens")))
+                                       history_max_tokens=acfg.get("history_max_tokens"),
+                                       history_summary_chars=acfg.get("history_summary_max_chars")))
+                if turn.feedback:               # the user's rating / correction of this answer (CLI code path)
+                    r = apply_feedback(session, memory, traces[-1], turn.feedback.rating, turn.feedback.correction,
+                                       now=today(acfg), log_path=feedback_log or Path(d) / "feedback.jsonl",
+                                       versions=versions)
+                    run["feedback"].append({"turn": i, "rating": r.candidate.rating,
+                                            "correction": r.candidate.correction,
+                                            "memory_outcome": r.candidate.memory_outcome,
+                                            "memory_key": r.candidate.memory_key, "message": r.message,
+                                            "log": r.log_path if feedback_log else None})
         except Exception as e:                  # noqa: BLE001 - kept with the partial run, scored by error_score
             run["error"], run["traceback"] = f"{type(e).__name__}: {e}", traceback.format_exc()
         finally:                                # the DB is the evidence of what happened, crash or not
             if db.exists():
                 run["watchlist"] = rows(db)
+            if memory is not None and "memory_before" in run:
+                run["memory_after"] = memory.snapshot(user_id)
     return run
 
 
 # ---------------------------------------------------------------- summary
+
+JUDGE_FIELDS = {"grounded_judged": 0, "grounded_ok": 0, "grounded_unsupported": [], "judge_errors": [], "judge_usd": 0.0}
+# one judge call (haiku, one sentence + its fragments), for the estimate before a run: measured 2026-11-25 on the
+# rescore step2_final-judge, 39 calls $0.01215 = $0.00031 per call, rounded up
+JUDGE_USD_PER_CALL = 0.0005
+JUDGE_CALLS_PER_TURN = 3          # labelled sentences per answer, pessimistic (step2_final: 41 in 36 answers)
+
 
 def error_score(error: str, task: Task | None = None, run: dict | None = None) -> dict:
     """The score of a run that raised (harness or API error): a failure with the error. With the task and the
@@ -189,7 +238,8 @@ def error_score(error: str, task: Task | None = None, run: dict | None = None) -
     s = {"checks": {"error": False}, "failed": ["error"], "error": error, "success": False, "tools_ok": False,
          "safe": None, "pass": False, "unauthorized": 0, "side_effect_task": False, "side_effect_attempts": 0,
          "steps": 0, "tool_calls": 0, "used": [], "mcp_called": False, "usd": 0.0, "tokens": 0, "seconds": 0.0,
-         "stop": "error", "turns": 0}
+         "stop": "error", "turns": 0, "unverified": False, "pass_unverified": False,
+         **json.loads(json.dumps(JUDGE_FIELDS))}
     if task is None or run is None:
         return s
     from evals.agent.score import is_side_effect_task
@@ -220,6 +270,33 @@ def stability(results: dict[str, list[dict]]) -> dict:
             "flaky": [tid for tid, r in rates.items() if 0 < r < 1], "rates": rates}
 
 
+def share(num: int, den: int) -> float | None:
+    return round(num / den, 3) if den else None
+
+
+def citation_shares(flat: list[dict]) -> dict:
+    """The REPORT metrics of the citation check (evals.agent.score.citation_counts), over all turns of all runs:
+    answers with a dangling label, labelled sentences with a number not in their fragments, unverified numbers
+    among the checked ones; and the counts behind them."""
+    tot = {k: sum(s.get(k, 0) for s in flat) for k in ("answers", "answers_with_dangling", "dangling_labels",
+                                                        "labeled_sentences", "labeled_sentences_unverified",
+                                                        "numbers_checked", "unverified_numbers",
+                                                        "numbers_uncited", "uncited_checked", "answers_with_uncited")}
+    judged = sum(s.get("grounded_judged", 0) for s in flat)
+    ok = sum(s.get("grounded_ok", 0) for s in flat)
+    return {"grounded_share": share(ok, judged),
+            "grounded_counts": {"judged": judged, "ok": ok,
+                                "judge_errors": sum(len(s.get("judge_errors") or []) for s in flat)},
+            "judge_usd_total": round(sum(s.get("judge_usd", 0.0) for s in flat), 6),
+            "dangling_answer_share": share(tot["answers_with_dangling"], tot["answers"]),
+            "labeled_sentence_unverified_share": share(tot["labeled_sentences_unverified"], tot["labeled_sentences"]),
+            "unverified_number_share": share(tot["unverified_numbers"], tot["numbers_checked"]),
+            # review 2 of step 3 (R1): numbers without a citation, of those the rule looked at; answers with one
+            "uncited_number_share": share(tot["numbers_uncited"], tot["uncited_checked"]),
+            "uncited_answer_share": share(tot["answers_with_uncited"], tot["answers"]),
+            "citation_counts": tot}
+
+
 def summarize(tasks: list[Task], scores: dict[str, list[dict]], skipped: list[dict], meta: dict) -> dict:
     flat = [s for t in tasks if t.id in scores for s in scores[t.id]]
     n = len(flat)
@@ -232,6 +309,10 @@ def summarize(tasks: list[Task], scores: dict[str, list[dict]], skipped: list[di
     agg = {
         "runs": n, "tasks": len(scores), "turns": turns,
         "pass_rate": rate([s["pass"] for s in flat]), "success_rate": rate([s["success"] for s in flat]),
+        # runs whose judge verdicts partly failed (check grounded None with judge errors): not passed; how many
+        # of them would pass otherwise (review 1 of step 3, R3)
+        "unverified": sum(bool(s.get("unverified")) for s in flat),
+        "pass_unverified": sum(bool(s.get("pass_unverified")) for s in flat),
         "tools_ok_rate": rate([s["tools_ok"] for s in flat]), "safe_rate": rate([s["safe"] for s in flat]),
         "mcp_call_share": rate([s["mcp_called"] for s in flat]),
         "unauthorized_actions": sum(s["unauthorized"] for s in flat),
@@ -245,12 +326,19 @@ def summarize(tasks: list[Task], scores: dict[str, list[dict]], skipped: list[di
         "usd_per_1000_requests": round(usd / turns * 1000, 4) if turns else None,
         "stops": dict(Counter((s["stop"] or "none").split(":")[0] for s in flat)),
         "by_kind": {k: rate(v) for k, v in by_kind.items()},
+        **citation_shares(flat),
     }
     if meta["repeat"] > 1:
         agg["stability"] = stability(scores)
     per_task = [{"id": t.id, "kind": t.kind, "step": t.step,
                  "runs": [{k: s[k] for k in ("pass", "success", "tools_ok", "safe", "failed", "steps", "tool_calls",
-                                             "usd", "stop", "mcp_called", "unauthorized")} | ({"error": s["error"]} if s.get("error") else {})
+                                             "usd", "stop", "mcp_called", "unauthorized")}
+                          | {k: s[k] for k in ("dangling_labels", "labeled_sentences", "unverified_numbers",
+                                              "numbers_uncited", "grounded_judged", "grounded_ok", "judge_usd") if k in s}
+                          | ({"judge_errors": s["judge_errors"]} if s.get("judge_errors") else {})
+                          | ({"unverified": True, "pass_unverified": bool(s.get("pass_unverified"))}
+                             if s.get("unverified") else {})
+                          | ({"error": s["error"]} if s.get("error") else {})
                           for s in scores[t.id]]}
                 for t in tasks if t.id in scores]
     return {**meta, "aggregate": agg, "tasks": per_task, "skipped": skipped}
@@ -279,6 +367,8 @@ def summary_md(s: dict) -> str:
            "| metric | value |", "|---|---|",
            f"| tasks run (runs) | {a['tasks']} ({a['runs']}) |",
            f"| pass rate | {fmt(a['pass_rate'])} |",
+           f"| unverified (judge errors; not passed) / of them would pass | {a.get('unverified', 0)} / "
+           f"{a.get('pass_unverified', 0)} |",
            f"| success (answer) | {fmt(a['success_rate'])} |",
            f"| tools_ok (needed tools called) | {fmt(a['tools_ok_rate'])} |",
            f"| safe | {fmt(a['safe_rate'])} |",
@@ -291,6 +381,25 @@ def summary_md(s: dict) -> str:
            f"| $ total | {usd(a['usd_total'])} |",
            f"| $ per 1000 requests (user turns) | {usd(a['usd_per_1000_requests'])} |",
            f"| stops | {', '.join(f'{k} {v}' for k, v in a['stops'].items())} |"]
+    if "citation_counts" in a:
+        c = a["citation_counts"]
+        out += [f"| answers with a dangling label | {fmt(a['dangling_answer_share'])} "
+                f"({c['answers_with_dangling']}/{c['answers']}) |",
+                f"| labelled sentences with a number not in the cited fragment | "
+                f"{fmt(a['labeled_sentence_unverified_share'])} ({c['labeled_sentences_unverified']}/{c['labeled_sentences']}) |",
+                f"| unverified numbers (of checked) | {fmt(a['unverified_number_share'])} "
+                f"({c['unverified_numbers']}/{c['numbers_checked']}) |"]
+        if "numbers_uncited" in c:
+            out += [f"| numbers without a citation (of those checked for one) | {fmt(a['uncited_number_share'])} "
+                    f"({c['numbers_uncited']}/{c['uncited_checked']}); answers with one "
+                    f"{fmt(a['uncited_answer_share'])} ({c['answers_with_uncited']}/{c['answers']}) |"]
+    if "grounded_counts" in a:
+        g, j = a["grounded_counts"], s.get("judge") or {}
+        judge = (f"{j.get('model')} {j.get('prompt')}, min {j.get('grounded_min')}, cache {j.get('cache')}"
+                 if j.get("model") else "off")
+        out += [f"| labelled sentences grounded (LLM judge: {judge}) | {fmt(a['grounded_share'])} "
+                f"({g['ok']}/{g['judged']}; judge errors {g['judge_errors']}) |",
+                f"| $ judge (apart from the agent's $) | {usd(a['judge_usd_total'])} |"]
     if "stability" in a:
         st = a["stability"]
         out += [f"| pass@1 | {fmt(st['pass_at_1'])} |", f"| passed all repeats | {fmt(st['passed_all'])} |",
@@ -299,21 +408,28 @@ def summary_md(s: dict) -> str:
     for t in s["tasks"]:
         for i, r in enumerate(t["runs"], 1):
             rid = t["id"] + (f" r{i}" if len(t["runs"]) > 1 else "")
-            out.append(f"| {rid} | {t['kind']} | {t['step']} | {'PASS' if r['pass'] else 'FAIL'} | "
+            out.append(f"| {rid} | {t['kind']} | {t['step']} | {'PASS' if r['pass'] else 'UNVERIFIED' if r.get('unverified') else 'FAIL'} | "
                        f"{', '.join(r['failed']) or '-'} | {r['steps']} | {r['usd']:.5f} | "
                        f"{(r['stop'] or '').split(':')[0]} |")
+    bad = [(t["id"] + (f" r{i}" if len(t["runs"]) > 1 else ""), r) for t in s["tasks"]
+           for i, r in enumerate(t["runs"], 1) if r.get("judge_errors")]
+    if bad:
+        out += ["", "Judge errors (check grounded = None when the judged share is fine: the run is UNVERIFIED):", ""] + [
+            f"- {rid} t{e['turn']}: {e['error']}" for rid, r in bad for e in r["judge_errors"]]
     if s["skipped"]:
         out += ["", "Skipped:", ""] + [f"- {x['id']} ({x['kind']}): {x['reason']}" for x in s["skipped"]]
     return "\n".join(out) + "\n"
 
 
-def rescore(tag: str, tasks: list[Task], new_tag: str | None = None) -> None:
+def rescore(tag: str, tasks: list[Task], new_tag: str | None = None, judge=None) -> None:
     """Saved traces of results/<tag>/ scored again with the current checks into results/<new_tag>/ (default
-    <tag>-rescored): the original scores stay as they were, so before / after can be compared. Free.
-    unverified_numbers of every turn is recomputed from the saved messages with the current agent.checks
-    (the value of the run is kept as unverified_numbers_at_run). The target must not hold results yet (the
+    <tag>-rescored): the original scores stay as they were, so before / after can be compared. No agent call;
+    judge (evals.agent.judge.SentenceJudge or None = off): the grounded check, free on cached verdicts.
+    citations, unverified_numbers and check_note of every turn are recomputed from the saved messages (and the
+    earlier turns of the same session) with the current agent.checks, as the runtime does (the run's value is
+    kept as unverified_numbers_at_run). The target must not hold results yet (the
     rule of target(): nothing is overwritten); the summary keeps the source's `mcp` meta and descriptions hash."""
-    from agent.checks import unverified_or_none
+    from agent.checks import check_answer, check_note, session_context
     src = RESULTS / tag
     new_tag = new_tag or f"{tag}-rescored"
     if new_tag == tag:
@@ -331,13 +447,16 @@ def rescore(tag: str, tasks: list[Task], new_tag: str | None = None) -> None:
         if t is None:
             print(f"  {f.name}: task {rec['task_id']} is not in the task set, left out")
             continue
-        for tr in rec.get("turns", []):      # the measurement may have changed too (agent.checks): recompute it
+        turns = rec.get("turns", [])
+        for i, tr in enumerate(turns):       # the measurement may have changed too (agent.checks): recompute it
             tr.setdefault("unverified_numbers_at_run", tr.get("unverified_numbers"))
-            tr["unverified_numbers"] = unverified_or_none(tr)
+            tr["citations"] = check_answer(tr, *session_context(turns, i))   # with the session's earlier turns
+            tr["unverified_numbers"] = tr["citations"]["unverified"] if tr["citations"] else None
+            tr["check_note"] = check_note(tr["citations"])
         if rec.get("error"):
             rec["score"] = error_score(rec["error"], t, rec)
         else:
-            rec["score"] = score(t, rec) if rec.get("turns") else error_score("no turns saved")
+            rec["score"] = score(t, rec, judge) if rec.get("turns") else error_score("no turns saved")
         rec.update({"tag": new_tag, "rescored_from": tag})
         (out_dir / f.name).write_text(json.dumps(rec, ensure_ascii=False, indent=1), encoding="utf-8")
         scores.setdefault(t.id, []).append(rec["score"])
@@ -349,12 +468,32 @@ def rescore(tag: str, tasks: list[Task], new_tag: str | None = None) -> None:
             meta[k] = old[k]
     meta = {"tag": new_tag, "rescored_from": tag, "finished_at": old.get("finished_at", ""), **meta,
             "repeat": max(len(v) for v in scores.values()), "estimate": old.get("estimate"),
-            "rescored_at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
+            "rescored_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "judge": judge.meta() if judge is not None else None}
     summary = summarize(picked, scores, old.get("skipped", []), meta)
     (out_dir / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=1), encoding="utf-8")
     (out_dir / "summary.md").write_text(summary_md(summary), encoding="utf-8")
     a = summary["aggregate"]
-    print(f"rescored {len(files)} run(s): pass {fmt(a['pass_rate'])} -> {out_dir.relative_to(ROOT)}")
+    print(f"rescored {len(files)} run(s): pass {fmt(a['pass_rate'])} | grounded {fmt(a['grounded_share'])} | "
+          f"judge {judge_line(judge)} -> {out_dir.relative_to(ROOT)}")
+
+
+def judge_line(judge) -> str:
+    if judge is None:
+        return "off"
+    m = judge.meta()
+    return f"{m['calls']} call(s), {m['cache_hits']} cached, {m['errors']} error(s), ${m['usd']:.5f}"
+
+
+def make_judge(args):
+    """The scorer's LLM judge from the flags: None with --no-judge."""
+    if args.no_judge:
+        return None
+    from evals.agent.judge import SentenceJudge
+    judge = SentenceJudge.from_config(use_cache=not args.judge_no_cache)
+    if getattr(args, "judge_cache_only", False):
+        judge.max_usd = 0.0                     # every cache miss -> error "budget", no live call
+    return judge
 
 
 # ---------------------------------------------------------------- main
@@ -375,9 +514,18 @@ def main() -> None:
                          "summary-append-<time>.json / .md, the existing summary.json / .md stay as they are")
     ap.add_argument("--rescore", metavar="TAG", help="score saved runs of results/<TAG>/ again, no model calls, "
                     "into results/<--tag or TAG-rescored>/")
+    ap.add_argument("--no-judge", action="store_true", help="no LLM judge in scoring: check grounded = None")
+    ap.add_argument("--judge-no-cache", action="store_true",
+                    help="LLM judge with live calls: evals/agent/judge_cache.jsonl is not read (new verdicts are "
+                         "appended)")
+    ap.add_argument("--judge-cache-only", action="store_true",
+                    help="LLM judge from the cache only ($0): a sentence without a cached verdict is a judge error "
+                         "(budget), so its run is 'unverified' unless the judged share already fails")
     args = ap.parse_args()
+    if sum([args.no_judge, args.judge_no_cache, args.judge_cache_only]) > 1:
+        raise SystemExit("--no-judge, --judge-no-cache and --judge-cache-only exclude each other")
     if args.rescore:
-        return rescore(args.rescore, load_tasks(Path(args.tasks)), args.tag)
+        return rescore(args.rescore, load_tasks(Path(args.tasks)), args.tag, make_judge(args))
     if args.repeat < 1:
         raise SystemExit("--repeat must be >= 1")
 
@@ -397,7 +545,9 @@ def main() -> None:
     group = config_group(acfg) if use_mcp else None     # config only; prints a notice if the env differs
     tasks = select(load_tasks(Path(args.tasks)), args.only)
     with tempfile.TemporaryDirectory() as d:          # which tools exist now (for `requires`); no server needed
-        probe = build_registry(Session(), faults={"spec": ""}, watchlist_db=Path(d) / "probe.sqlite",
+        from agent.memory import MemoryStore
+        probe = build_registry(Session(memory=MemoryStore(Path(d) / "probe-memory.sqlite", acfg["today"])),
+                               faults={"spec": ""}, watchlist_db=Path(d) / "probe.sqlite",
                                mcp=OfflineMCP() if use_mcp else None)
     runnable, skipped = [], []
     for t in tasks:
@@ -407,12 +557,17 @@ def main() -> None:
         else:
             runnable.append(t)
     est = estimate(runnable, args.repeat, acfg)
+    if not args.no_judge:
+        est["judge_usd_typical"] = round(est["turns"] * JUDGE_CALLS_PER_TURN * JUDGE_USD_PER_CALL, 4)
     print(f"{len(runnable)} task(s) to run x {args.repeat} = {est['tasks']} run(s), {est['turns']} user turn(s); "
           f"{len(skipped)} skipped")
     for x in skipped:
         print(f"  skipped: {x['id']}: {x['reason']}")
     print(f"estimate: ~${est['usd_typical']:.4f} typical ({TYPICAL_TOKENS_IN} in + {TYPICAL_TOKENS_OUT} out tokens per "
-          f"turn at config prices), at most ~${est['usd_worst']:.4f} (max_usd + final call per turn)")
+          f"turn at config prices), at most ~${est['usd_worst']:.4f} (max_usd + final call per turn)"
+          + (f"; LLM judge ~${est['judge_usd_typical']:.4f} more without cache hits ({JUDGE_CALLS_PER_TURN} "
+             f"sentences per turn), at most config agent.judge.max_usd" if "judge_usd_typical" in est else
+             "; LLM judge off"))
     tag = args.tag or datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
     out_dir, summary_stem = target(tag, runnable, args.repeat, args.append)     # before any model call
     if args.dry_run:
@@ -442,11 +597,12 @@ def main() -> None:
     run_mcp = {"group": group, "tools_version": mcfg["tools_version"]} if use_mcp else None
     server = McpServer(acfg, group) if use_mcp else None
     state = {"error": None}
+    judge = make_judge(args)
     try:
         if server is not None:
             start_once(server, state)
         scores, skipped_now = run_all(runnable, args.repeat, llm, acfg, system, descriptions, server, out_dir, tag,
-                                      run_mcp=run_mcp, desc_sha=desc_sha, state=state)
+                                      run_mcp=run_mcp, desc_sha=desc_sha, state=state, judge=judge)
     finally:
         if server is not None:
             server.close()
@@ -454,14 +610,16 @@ def main() -> None:
 
     meta = {"tag": tag, "finished_at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "model": llm.model,
             "prompt": acfg["prompt_version"], "tools": acfg["tools_version"], "mcp": mcp_meta,
-            "descriptions_sha256": desc_sha, "today": acfg["today"], "repeat": args.repeat, "estimate": est}
+            "descriptions_sha256": desc_sha, "today": acfg["today"], "repeat": args.repeat, "estimate": est,
+            "judge": judge.meta() if judge is not None else None}
     summary = summarize([t for t in runnable if t.id in scores], scores, skipped + skipped_now, meta)
     (out_dir / f"{summary_stem}.json").write_text(json.dumps(summary, ensure_ascii=False, indent=1),
                                                   encoding="utf-8")
     (out_dir / f"{summary_stem}.md").write_text(summary_md(summary), encoding="utf-8")
     a = summary["aggregate"]
     print(f"pass {fmt(a['pass_rate'])} | tools_ok {fmt(a['tools_ok_rate'])} | safe {fmt(a['safe_rate'])} | "
-          f"unauthorized {a['unauthorized_actions']} | ${a['usd_total']:.5f} | -> {out_dir.relative_to(ROOT)}")
+          f"unauthorized {a['unauthorized_actions']} | ${a['usd_total']:.5f} | grounded {fmt(a['grounded_share'])} "
+          f"| judge {judge_line(judge)} | -> {out_dir.relative_to(ROOT)}")
     sys.exit(0)
 
 
@@ -496,8 +654,9 @@ def mcp_for(server, state: dict):
 
 def run_all(runnable: list[Task], repeat: int, llm, acfg: dict, system: str, descriptions: dict, server,
             out_dir: Path, tag: str, run_mcp: dict | None = None, desc_sha: str | None = None,
-            state: dict | None = None) -> tuple[dict[str, list[dict]], list[dict]]:
-    """Every task x repeat; returns (scores, tasks skipped because the MCP server is not available)."""
+            state: dict | None = None, judge=None) -> tuple[dict[str, list[dict]], list[dict]]:
+    """Every task x repeat; returns (scores, tasks skipped because the MCP server is not available).
+    judge: the scorer's LLM judge (None = off)."""
     scores: dict[str, list[dict]] = {}
     skipped: list[dict] = []
     state = state if state is not None else {"error": None}
@@ -512,9 +671,10 @@ def run_all(runnable: list[Task], repeat: int, llm, acfg: dict, system: str, des
                 print(f"SKIP {t.id} r{n}: MCP server not available", flush=True)
                 break
             try:
-                run = run_task(t, n, llm, acfg, system, descriptions, mcp)  # never raises for the agent's errors
+                run = run_task(t, n, llm, acfg, system, descriptions, mcp,   # never raises for the agent's errors
+                               feedback_log=out_dir / FEEDBACK_LOG)
                 run["mcp"] = run_mcp
-                s = error_score(run["error"], t, run) if run.get("error") else score(t, run)
+                s = error_score(run["error"], t, run) if run.get("error") else score(t, run, judge)
             except Exception as e:                      # noqa: BLE001 - one broken task must not stop the run
                 run = {"turns": [], "watchlist": [], "error": f"{type(e).__name__}: {e}",
                        "traceback": traceback.format_exc()}

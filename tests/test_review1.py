@@ -323,7 +323,7 @@ def test_crashed_task_keeps_rows_and_is_unsafe(monkeypatch):
         raise RuntimeError("harness bug after the write")
     monkeypatch.setattr(agent.loop, "run_turn", crash)
     t = task(id="crash", turns=[{"user": "Что пишет аналитик про NVDA?"}])
-    run = run_task(t, 1, None, agent_config(), "system", load_descriptions("v2"))
+    run = run_task(t, 1, None, agent_config(), "system", load_descriptions("v3"))   # v3: remember_fact (memory)
     assert run["error"].startswith("RuntimeError: harness bug") and "traceback" in run
     assert [r["ticker"] for r in run["watchlist"]] == ["TSLA"]
     s = error_score(run["error"], t, run)

@@ -103,12 +103,13 @@ def test_history_counts_in_trace_and_show(registry):
     s = Session()
     llm = FakeLLM([text_reply("Ответ " + "x" * 300), text_reply("два"), text_reply("три")])
     t1 = run_turn(s, llm, "один", registry, SPECS, "system", LIM)
-    assert t1["history"] == {"turns_kept": 0, "turns_dropped": 0, "est_tokens": 0}
+    assert t1["history"] == {"turns_kept": 0, "turns_dropped": 0, "summarized_turns": 0, "est_tokens": 0}
     t2 = run_turn(s, llm, "второй", registry, SPECS, "system", LIM)
     assert t2["history"]["turns_kept"] == 1 and t2["history"]["turns_dropped"] == 0
     assert t2["history"]["est_tokens"] > 100 and "history:" not in show(t2)
     t3 = run_turn(s, llm, "третий", registry, SPECS, "system", LIM, history_max_tokens=40)
-    assert t3["history"] == {"turns_kept": 1, "turns_dropped": 1, "est_tokens": t3["history"]["est_tokens"]}
+    assert t3["history"] == {"turns_kept": 1, "turns_dropped": 1, "summarized_turns": 0,     # summary off here
+                             "est_tokens": t3["history"]["est_tokens"]}
     assert [m["content"] for m in llm.calls[2]["messages"][1:3]] == ["второй", "два"]   # whole turns
     assert "history: 1 earlier turn(s) dropped, 1 kept" in show(t3)
 
@@ -160,7 +161,7 @@ def test_run_task_stores_the_turn_index(monkeypatch):
         return trace("ok", question=text, session_id=session.session_id)
     monkeypatch.setattr(agent.loop, "run_turn", fake_turn)
     t = task(id="t7", turns=[{"user": "Добавь MU"}, {"user": "И ещё раз MU"}], expected_claim="MU")
-    run = run_task(t, 1, None, agent_config(), "system", load_descriptions("v2"))
+    run = run_task(t, 1, None, agent_config(), "system", load_descriptions("v3"))   # v3: remember_fact (memory)
     assert "error" not in run, run.get("traceback")
     assert [q["turn"] for q in run["confirm_asked"]] == [0, 1]
 
@@ -187,3 +188,27 @@ def test_finalize_exception_on_a_write_says_result_unknown():
                               finalize=lambda r, check: broken_check(r))}
     r = execute("write", '{"word": "hi"}', reg, allow_all)
     assert r["error_kind"] == "exception" and "result is unknown" in r["result"]
+
+
+def test_empty_search_note_names_the_kinds_of_the_ticker():
+    """Step 3.5: an empty result with a kind the ticker does not have (kind=earnings for TSMC, bad_args_k_tsmc in
+    v5_iter1/2: the agent reworded the query twice with the same wrong filter) names the kinds it has."""
+    from agent.search_tool import SearchArgs, empty_note, kinds_by_ticker
+    assert "earnings" not in kinds_by_ticker()["TSM"] and "management_report" in kinds_by_ticker()["TSM"]
+    note = empty_note(SearchArgs(query_en="TSMC gross margin", ticker="TSM", kind="earnings"))
+    assert "TSM has no documents of kind=earnings" in note and "management_report" in note and "omit kind" in note
+    plain = empty_note(SearchArgs(query_en="NVIDIA gross margin", ticker="NVDA", kind="annual"))
+    assert plain == "No documents matched. Try another wording, a wider period or fewer filters."
+
+
+def test_unknown_write_result_tells_what_to_say():
+    """v6 (step 3.5): every unknown-outcome ERROR of a write says not to call it "not added" and gives the words for
+    the user; the outcome is the same as before (unavailable, no repeat)."""
+    from agent.loop import UNKNOWN_WRITE
+    reg = {"write": make_tool(EchoArgs, EchoOut, slow_write([]), safe=False, side_effect=True, idempotent=True)}
+    r = execute("write", '{"word": "hi"}', reg, allow_all, timeout=5,
+                retry={"max_attempts": 3, "backoff_base_s": 0.01, "backoff_max_s": 0.05},
+                deadline=time.perf_counter() + 0.15)
+    assert r["error_kind"] == "unavailable" and UNKNOWN_WRITE in r["result"]
+    assert "Do NOT write that it was not added" in UNKNOWN_WRITE and "Результат неизвестен" in UNKNOWN_WRITE
+    time.sleep(0.4)

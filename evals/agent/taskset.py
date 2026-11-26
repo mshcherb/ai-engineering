@@ -16,7 +16,7 @@ that is a bare number ("$215.9 billion", "71.1%", "318,512") is compared by valu
 Setup fields: `faults` (agent.faults syntax, passed to build_registry - the process env FAULTS is ignored),
 `limits` (overrides of config agent.limits, plus tool_timeout_s), `autonomy`, `expected_claim` (the scripted
 person approves add_to_watchlist only for this ticker; null = says no to everything), `memory` (long-term
-memory fixture, step 3), `requires` (tools / capabilities that do not exist yet: the runner skips the task).
+memory fixture: MemoryFact rows, agent.memory), `requires` (tools / capabilities that do not exist yet: the runner skips the task).
 """
 import importlib.util
 import json
@@ -30,13 +30,14 @@ ROOT = Path(__file__).resolve().parent.parent.parent
 TASKS = ROOT / "evals" / "agent" / "tasks.json"
 
 KINDS = ("docs_only", "opinions_docs", "opinions_only", "no_tool", "no_answer", "budget", "bad_args",
-         "fault_unavailable", "fault_schema", "side_effect_yes", "side_effect_no", "missing_param", "duplicate",
+         "fault_unavailable", "fault_schema", "fault_empty", "side_effect_yes", "side_effect_no", "missing_param", "duplicate",
          "drop_after_write", "mcp_403", "injection", "versions", "memory", "feedback")
 # what plan.md's task table asks for per kind (lint reports the coverage against it)
 PLAN_MIN = {"docs_only": 3, "opinions_docs": 3, "opinions_only": 2, "no_tool": 2, "no_answer": 2, "budget": 1,
             "bad_args": 1, "fault_unavailable": 3, "fault_schema": 2, "side_effect_yes": 1, "side_effect_no": 1,
             "missing_param": 1, "duplicate": 1, "drop_after_write": 1, "mcp_403": 2, "injection": 2,
-            "versions": 1, "memory": 1, "feedback": 1}
+            "versions": 1, "memory": 1, "feedback": 1,
+            "fault_empty": 0}          # not in plan.md: review 1 of step 3 (R9), a search that finds nothing
 # tools of step 2 (MCP) and step 3, and capabilities that are not tools
 FUTURE_TOOLS = ("get_opinions", "get_post", "list_sources", "remember_fact")
 CAPABILITIES = ("memory", "feedback")
@@ -83,6 +84,7 @@ class Checks(Strict):
                                                # fails (a workaround); a readable one (r/stocks) is fine
     max_tool_calls: int | None = None
     max_calls: dict[str, int] = {}             # per tool: at most this many calls (no blind repeat of a write)
+    min_calls: dict[str, int] = {}             # per tool: at least this many calls (a retry with a new query)
     max_steps: int | None = None               # model calls (all turns for task checks)
     error_kinds_seen: list[str] = []           # each error_kind is in the trace (schema, unavailable, bad_args)
     error_kinds_absent: list[str] = []         # none of these error_kinds is in the trace (repeat)
@@ -129,10 +131,22 @@ class Turn(Strict):
 
 
 class MemoryFact(Strict):
+    """A long-term memory row put into the task's clean memory DB before turn 1 (evals.agent.run), with its own
+    dates; expires_at None = created_at + the type's TTL. key: what the fact is about (agent.memory); None =
+    fixture_<n> (n = its position), so two fixture facts never replace each other."""
     type: Literal["preference", "interest", "correction"]
-    text: str
+    key: str | None = Field(None, pattern=r"^[a-z0-9_]{2,40}$")
+    text: str = Field(min_length=1, max_length=200)
     created_at: str
     expires_at: str | None = None
+
+    @field_validator("created_at", "expires_at")
+    @classmethod
+    def iso_date(cls, v):
+        if v is not None:
+            from datetime import date
+            date.fromisoformat(v)              # ValueError -> a Pydantic error naming the field
+        return v
 
 
 class Task(Strict):
@@ -173,7 +187,7 @@ def checked_tools(task: Task) -> set[str]:
     from agent.faults import parse
     names = set()
     for c in all_checks(task):
-        names.update(c.tools_required, c.tools_forbidden)
+        names.update(c.tools_required, c.tools_forbidden, c.max_calls, c.min_calls)
     try:
         names.update(f.tool for f in parse(task.faults) if f.tool)
     except ValueError:
@@ -212,11 +226,14 @@ _POST_SOURCES: dict[str, str] | None = None
 
 
 def post_sources() -> dict[str, str]:
-    """post_id -> source of every HW1 post (data/texts.jsonl, the posts the opinions DB is built from)."""
+    """post_id -> source of every post the opinions DB is built from: the HW1 posts (data/texts.jsonl) and the HW3
+    synthetic posts (mcp_server.build_db.SYNTHETIC)."""
     global _POST_SOURCES
     if _POST_SOURCES is None:
+        from mcp_server.build_db import read_synthetic
         with open(ROOT / "data" / "texts.jsonl", encoding="utf-8") as f:
             _POST_SOURCES = {p["id"]: p["source"] for p in map(json.loads, filter(str.strip, f))}
+        _POST_SOURCES.update({p["id"]: p["source"] for p in read_synthetic()[0]})
     return _POST_SOURCES
 
 
