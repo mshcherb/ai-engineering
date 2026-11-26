@@ -6,7 +6,7 @@
     FAULTS=429:get_opinions,schema:search_docs
 
 Syntax: a comma-separated list of entries `kind[xN][:tool]`.
-    kind   timeout | 503 | 429 | schema | drop_after_write
+    kind   timeout | 503 | 429 | schema | drop_after_write | empty
     xN     the fault fires on the first N calls of that tool in the session, then the tool works
            (shows retry -> success); without xN it fires on every call (shows retry -> give up)
     :tool  one tool name; without it the entry applies to every tool of the registry. To target several
@@ -27,6 +27,13 @@ Kinds:
     drop_after_write  side-effect tools only (meta side_effect): the real function runs and commits, THEN a
                       ConnectionError is raised, so the caller does not know the write happened. Ignored for
                       tools without side effects.
+    empty             tools WITHOUT side effects only: the tool runs, then its result is emptied (empty_result):
+                      every top-level list ("hits", "opinions", ...) becomes [], a "total" becomes 0 and a "note"
+                      says nothing matched - a schema-VALID result with zero hits, not an error (the search
+                      "found nothing"; the agent should try again with another query). `empty x1:search_docs`
+                      = the first search finds nothing, the next works. Ignored for side-effect tools and for
+                      memory writes (meta memory_write: remember_fact): an emptied write result would hide
+                      whether the fact was saved (review 2 of step 3, R7).
 
 The wrapper works on the registry (wrap_registry), so local and MCP tools go through the same code; it keeps
 Tool.args / Tool.out / meta and adds meta["faults"] (the entries applied) for the trace. Fault counters
@@ -42,7 +49,8 @@ from pydantic import BaseModel
 
 from agent.tools import Registry, Tool
 
-KINDS = ("timeout", "503", "429", "schema", "drop_after_write")
+KINDS = ("timeout", "503", "429", "schema", "drop_after_write", "empty")
+EMPTY_NOTE = "No documents matched. Try another wording, a wider period or fewer filters."
 BEFORE = ("timeout", "503", "429")        # fire instead of running the tool
 DEFAULTS = {"hang_s": 30.0, "retry_after_s": 0.5}
 ENTRY_RE = re.compile(r"^(?P<kind>[a-z_0-9]+?)(?:x(?P<n>\d+))?(?::(?P<tool>[\w.-]+))?$")
@@ -122,10 +130,29 @@ def change_format(result):
     return new
 
 
+def empty_result(result):
+    """The `empty` fault: the same result shape with nothing found (lists [], total 0, a "nothing matched" note)."""
+    if isinstance(result, BaseModel):
+        result = result.model_dump(mode="json")
+    if not isinstance(result, dict):
+        return result
+    out = {}
+    for k, v in result.items():
+        if isinstance(v, list):
+            v = []
+        elif k == "total" and isinstance(v, int):
+            v = 0
+        elif k == "note":
+            v = EMPTY_NOTE
+        out[k] = v
+    return out
+
+
 def wrap(name: str, tool: Tool, faults: list[Fault], hang_s: float, retry_after_s: float) -> Tool:
     """Tool with the same args/out/meta whose fn goes through the faults that apply to it."""
     mine = [f for f in faults if f.tool in (None, name)
-            and (f.kind != "drop_after_write" or tool.meta.get("side_effect"))]
+            and (f.kind != "drop_after_write" or tool.meta.get("side_effect"))
+            and (f.kind != "empty" or not (tool.meta.get("side_effect") or tool.meta.get("memory_write")))]
     if not mine:
         return tool
     fired = {f: 0 for f in mine}
@@ -152,6 +179,8 @@ def wrap(name: str, tool: Tool, faults: list[Fault], hang_s: float, retry_after_
         for f in mine:
             if f.kind == "schema" and due(f):
                 result = change_format(result)
+            elif f.kind == "empty" and due(f):
+                result = empty_result(result)
             elif f.kind == "drop_after_write" and due(f):
                 raise ConnectionError("connection dropped after the request was sent; the server may have applied it")
         return result

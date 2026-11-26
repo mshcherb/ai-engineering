@@ -62,8 +62,8 @@ def check_db(path: Path) -> None:
 
 
 def input_warnings(meta: dict, fingerprint=None) -> list[str]:
-    """The DB was built from other data files than the current ones (sha256 in meta vs data/texts.jsonl and the
-    HW1 extraction): a warning, not a stop. The server never writes the DB, and the access map is checked
+    """The DB was built from other data files than the current ones (sha256 in meta vs data/texts.jsonl, the
+    HW1 extraction and the synthetic posts): a warning, not a stop. The server never writes the DB, and the access map is checked
     strictly above; stale opinions are served until `make mcp-db` (the agent / eval runner rebuild it before they
     start the server, so this matters for a server started directly, e.g. by Claude Desktop)."""
     from mcp_server.build_db import fingerprint as current
@@ -71,7 +71,7 @@ def input_warnings(meta: dict, fingerprint=None) -> list[str]:
         now = (fingerprint or current)()
     except OSError as e:
         return [f"cannot check the DB's input files ({e}); serving the DB as built"]
-    keys = ("texts_sha256", "extraction", "extraction_sha256")
+    keys = ("texts_sha256", "extraction", "extraction_sha256", "synthetic_sha256")
     diff = [k for k in keys if meta.get(k) != now.get(k)]
     if not diff:
         return []

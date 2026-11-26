@@ -22,6 +22,10 @@ A registry maps a tool name to Tool(args, out, fn, meta):
            the attempt that is returned to the model (never on an abandoned, timed-out one) and must call
            check(result) (the output contract); search_docs gives its [Sn] labels here.
            agent.faults.wrap_registry adds meta["faults"] (the injected faults) when FAULTS is set.
+           guarded: the tool is not a side effect (nobody confirms it) but still goes through the guard, and does
+           not run without one (remember_fact: agent.guard.Guard.memory_check); memory_write: its calls go to
+           trace["memory_writes"]; taint_text_fields: free-text arguments in which every named ticker / company
+           must come from the user's own messages.
 
 Tool descriptions the model sees are NOT here: they live in prompts/tools-<version>.json (local tools) and
 prompts/mcp-tools-<version>.json (MCP tools; the same file the server serves).
@@ -78,6 +82,8 @@ def build_registry(session=None, faults: dict | None = None, watchlist_db=None, 
     heavy shared state (the search index) is per process.
 
     watchlist_db: SQLite file of add_to_watchlist; None = config agent.watchlist_db (evals pass a temp file).
+    remember_fact is added when session.memory holds an agent.memory.MemoryStore (the CLI: config agent.memory.db;
+    evals: a temp file per task); a session without memory has no such tool (older prompt/tool versions).
     Every tool goes through agent.faults.wrap_registry (env FAULTS; `faults` = config agent.faults settings
     hang_s / retry_after_s), so the MCP tools get the same fault injection.
 
@@ -104,6 +110,11 @@ def build_registry(session=None, faults: dict | None = None, watchlist_db=None, 
                                       safe=False, side_effect=True, idempotent=True, brief=brief_watchlist,
                                       ask_user=("ticker",), taint_fields=("ticker",), key_fields=KEY_FIELDS),
     }
+    if session.memory is not None:              # long-term memory (agent.memory): a write, guarded, not confirmed
+        from agent.memory_tool import RememberArgs, RememberResult, brief_memory, remember_fact
+        registry["remember_fact"] = make_tool(RememberArgs, RememberResult, lambda a: remember_fact(a, session),
+                                              safe=False, side_effect=False, idempotent=False, brief=brief_memory,
+                                              guarded=True, memory_write=True, taint_text_fields=("text", "key"))
     if mcp is not None:
         from agent.llm import agent_config
         from agent.mcp_tools import mcp_config, mcp_registry

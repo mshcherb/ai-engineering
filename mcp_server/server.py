@@ -13,8 +13,8 @@ Rules (CLAUDE.md, hard rules for HW3):
     argument that could change it;
   - every tool has a Pydantic input model AND output model with extra="forbid"; the server validates both;
   - tool descriptions are not in code: they are loaded from prompts/mcp-tools-<version>.json (env
-    MCP_TOOLS_VERSION, default v1; the agent builds its tool specs from the same file; fields when,
-    when_not, args, returns); a tool without a description, or with a description of a parameter it does not
+    MCP_TOOLS_VERSION, else config.yaml agent.mcp.tools_version; the agent builds its tool specs from the same
+    file; fields when, when_not, args, returns); a tool without a description, or with a description of a parameter it does not
     have, stops the server at startup.
 
 Design: the low-level mcp.server.lowlevel.Server, not FastMCP. FastMCP derives the input schema from the
@@ -47,15 +47,39 @@ from mcp_server.tools import TOOLS, BadRequest, Context, Model, NotFound, Server
 
 ROOT = Path(__file__).resolve().parent.parent
 SERVER_NAME = "hw1-opinions"
-SERVER_VERSION = "0.2.0"
-TOOLS_VERSION = "v1"            # prompts/mcp-tools-<version>.json; env MCP_TOOLS_VERSION (the agent passes its config)
+SERVER_VERSION = "0.3.0"         # 0.3.0: tools version from config.yaml (errors surface), t902
+TOOLS_VERSION = "v1"            # last resort only: env MCP_TOOLS_VERSION, else config.yaml agent.mcp.tools_version, else this
 
 
 # ---------------------------------------------------------------- descriptions -> MCP tool list
 
+def config_tools_version() -> str | None:
+    """agent.mcp.tools_version of config.yaml: a server started by hand (make mcp, Claude Desktop) serves the same
+    descriptions as the one the agent starts (the agent passes MCP_TOOLS_VERSION from the same setting).
+    No config.yaml at all -> None (the TOOLS_VERSION fallback). A config that exists but cannot be read (PyYAML
+    missing, a YAML error, a wrong structure, a non-string version) stops the start with the reason on stderr:
+    a silent fallback to v1 would serve other descriptions than the agent's (review 1 of step 3)."""
+    path = ROOT / "config.yaml"
+    if not path.is_file():
+        return None
+    try:
+        import yaml
+        cfg = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        version = ((cfg.get("agent") or {}).get("mcp") or {}).get("tools_version")
+    except Exception as e:                                       # noqa: BLE001 - ImportError, YAMLError, OSError, ...
+        print(f"mcp_server: cannot read agent.mcp.tools_version from {path.name}: {type(e).__name__}: {e}",
+              file=sys.stderr)
+        raise SystemExit(f"mcp_server: {path.name} unreadable ({type(e).__name__}); fix it or set MCP_TOOLS_VERSION")
+    if version is not None and not isinstance(version, str):
+        print(f"mcp_server: agent.mcp.tools_version in {path.name} is not a string: {version!r}", file=sys.stderr)
+        raise SystemExit(f"mcp_server: bad agent.mcp.tools_version {version!r}")
+    return version
+
+
 def descriptions_path(version: str | None = None) -> Path:
-    """prompts/mcp-tools-<version>.json; version from the argument, else env MCP_TOOLS_VERSION, else v1."""
-    version = version or os.environ.get("MCP_TOOLS_VERSION") or TOOLS_VERSION
+    """prompts/mcp-tools-<version>.json; version from the argument, else env MCP_TOOLS_VERSION, else config.yaml
+    agent.mcp.tools_version, else TOOLS_VERSION."""
+    version = version or os.environ.get("MCP_TOOLS_VERSION") or config_tools_version() or TOOLS_VERSION
     if not re.fullmatch(r"v\d+", version):
         raise SystemExit(f"mcp_server: MCP_TOOLS_VERSION={version!r} is not like v1")
     path = ROOT / "prompts" / f"mcp-tools-{version}.json"

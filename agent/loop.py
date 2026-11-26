@@ -46,7 +46,7 @@ from pathlib import Path
 
 from pydantic import BaseModel, ValidationError
 
-from agent.checks import unverified_or_none
+from agent.checks import check_answer, check_note
 from agent.faults import TransientError
 from agent.llm import OutOfTime, assistant_message
 from agent.tools import Registry, retryable
@@ -57,6 +57,15 @@ DESCRIPTION_FIELDS = ("when", "when_not", "returns")   # plus "args": {param: de
 
 
 # ---------------------------------------------------------------- prompts and descriptions
+
+
+# The text a write with an unknown outcome adds to its ERROR (all three cases): the answer must not turn "unknown"
+# into "not added" (fault_write_503 in v4_full / v5_full: «MU не добавлен ...: результат неизвестен»). Only the
+# message changes; what execute does (no repeat by the model, no guard change) stays the same.
+UNKNOWN_WRITE = ("Do NOT write that it was not added / not done: you do not know that. Tell the user in these words: "
+                 "«Результат неизвестен: сервис не ответил, и я не могу подтвердить, выполнено ли действие. "
+                 "Проверьте позже.»")
+
 
 def load_system_prompt(version: str, today: str) -> str:
     """prompts/<version>.md (front matter dropped) with {today} filled in."""
@@ -252,7 +261,7 @@ def run_with_retries(name: str, tool, args, timeout: float, deadline: float, ret
         # deadline (its thread is not killed): the effect may have happened
         return None, record(f"ERROR: unavailable: {name} failed {len(attempts)} time(s), the last error: {last}. "
                             f"The action may or may not have been applied. Do not call {name} again: tell the user "
-                            f"that the result is unknown and should be checked.", "unavailable", attempts,
+                            f"that the result is unknown and should be checked. {UNKNOWN_WRITE}", "unavailable", attempts,
                             attempts=attempts), attempts
     return None, record(f"ERROR: unavailable: {name} failed {len(attempts)} time(s), the last error: {last}. "
                         f"The service is unavailable right now. Do not call {name} again for this question and do "
@@ -265,7 +274,7 @@ def failure(name: str, tool, err: Exception, timeout: float, attempts: list) -> 
     if tool.meta.get("side_effect"):                # the effect may have happened: say so, do not repeat
         return record(f"ERROR: exception: {name} failed: {type(err).__name__}: {err}. The action may or may not "
                       f"have been applied. Do not call {name} again: tell the user that the result is unknown and "
-                      f"should be checked.", "exception", attempts=attempts)
+                      f"should be checked. {UNKNOWN_WRITE}", "exception", attempts=attempts)
     kind = getattr(err, "error_kind", None)     # a tool error that says what it is (agent.mcp_client)
     text = getattr(err, "text", None) or str(err)
     if kind == "forbidden":
@@ -328,7 +337,7 @@ def execute(name: str, raw_args: str, registry: Registry, guard=no_guard, timeou
         return record(f"ERROR: bad_args: invalid arguments for {name}: {arg_problems(e, tool.args)}. "
                       f"Fix these fields and call {name} again.", "bad_args", pydantic_errors(e))
     # 4. May it run? Asked only about valid arguments, so a person never confirms garbage.
-    if tool.meta.get("side_effect") and guard is no_guard:
+    if (tool.meta.get("side_effect") or tool.meta.get("guarded")) and guard is no_guard:
         rec = record(f"NOT DONE: {name} changes data and no guard is configured; it was not run.", "blocked",
                      status="blocked")
         return {**rec, "guard": "no_guard"}
@@ -386,7 +395,7 @@ def run_checked(name: str, tool, args, timeout: float, retry: dict | None, deadl
         if tool.meta.get("side_effect"):
             return record(f"ERROR: exception: {name} ran, but its result could not be processed ({type(e).__name__})."
                           f" The action may or may not have been applied. Do not call {name} again: tell the user "
-                          f"that the result is unknown and should be checked.", "exception", detail, attempts=attempts)
+                          f"that the result is unknown and should be checked. {UNKNOWN_WRITE}", "exception", detail, attempts=attempts)
         return record(f"ERROR: exception: the result of {name} could not be processed ({type(e).__name__}). Do not "
                       f"repeat the call: answer from other results, or tell the user that this source is "
                       f"unavailable right now.", "exception", detail, attempts=attempts)
@@ -556,7 +565,8 @@ def final_answer(llm, trace: dict, registry: Registry, system: str, reason: str,
 def run_agent(llm, question: str, registry: Registry, specs: list[dict], system: str, limits: dict,
               guard=no_guard, tool_timeout: float = 10, final: dict | None = None,
               chars_per_token: float = CHARS_PER_TOKEN, retry: dict | None = None,
-              history: list[dict] | None = None, past_sources: list[str] | None = None) -> dict:
+              history: list[dict] | None = None, past_sources: list[str] | None = None,
+              past_user: list[str] | None = None) -> dict:
     """One question -> trace with question, answer, stop, partial, answer_source (model | final_call | code),
     final_call, steps, tool_calls, tokens, usd (final call included), seconds, limits and messages.
 
@@ -569,7 +579,8 @@ def run_agent(llm, question: str, registry: Registry, specs: list[dict], system:
     question; run_turn passes the session's history. The limits count only this turn.
     past_sources: texts the model saw in earlier turns of the same session (their tool results, the user's
     messages) that the history no longer carries: extra sources of the unverified_numbers check ONLY, never
-    sent to the model (run_turn passes the session's).
+    sent to the model (run_turn passes the session's tool results). past_user: the user's messages of the
+    earlier turns (run_turn passes session.user_messages): sources of the numbers check too.
     trace["side_effect_attempts"]: every call of a side-effect tool, blocked ones included, with its outcome
     (agent.guard: read_only, blocked_taint, blocked_source, declined, declined_before, confirmed,
     confirmed_before, auto, no_guard; blocked_missing, bad_args, repeat before the guard; deadline = the
@@ -578,15 +589,19 @@ def run_agent(llm, question: str, registry: Registry, specs: list[dict], system:
     trace["seconds"] is the agent's working time WITHOUT that wait (what max_seconds limits), trace["wall_seconds"]
     the whole wall time with it.
     Every tool_calls record has "mcp" (the tool is served by the MCP server); trace["mcp_calls"] counts them.
-    At the end trace["unverified_numbers"] = numbers of the answer found in no source the model saw
-    (agent.checks), and trace["faults"] = {tool: injected faults} when FAULTS is on."""
+    At the end (agent.checks.check_answer, once per finished turn) trace["citations"] = {dangling, sentences,
+    unverified, numbers_checked}: labels no tool issued, and the numbers of every labelled sentence checked
+    against the fragments it cites only; trace["unverified_numbers"] = all unverified numbers of the answer
+    (labelled sentences by their fragments, the others by every source the model saw); trace["check_note"] = a
+    short Russian note about them for the user ("" when all is fine; the answer itself is not edited); and
+    trace["faults"] = {tool: injected faults} when FAULTS is on."""
     final = {**FINAL_DEFAULTS, **(final or {})}
     t0 = time.perf_counter()
     messages = [{"role": "system", "content": system}, *(history or []), {"role": "user", "content": question}]
     trace = {"question": question, "answer": None, "stop": None, "partial": False, "answer_source": None,
              "final_call": None, "steps": [], "tool_calls": [], "tokens_in": 0, "tokens_out": 0, "usd": 0.0,
              "seconds": 0.0, "limits": dict(limits), "messages": messages, "unverified_numbers": None,
-             "side_effect_attempts": [], "confirm_wait_s": 0.0,
+             "side_effect_attempts": [], "memory_writes": [], "confirm_wait_s": 0.0,
              "faults": {n: t.meta["faults"] for n, t in registry.items() if t.meta.get("faults")}}
     max_out = getattr(llm, "max_output_tokens", 0)
     price = getattr(llm, "usd", None)
@@ -659,12 +674,16 @@ def run_agent(llm, question: str, registry: Registry, specs: list[dict], system:
                                         "mcp": bool(c.name in registry and registry[c.name].meta.get("mcp"))})
             if c.name in registry and registry[c.name].meta.get("side_effect"):
                 trace["side_effect_attempts"].append(attempt_entry(step, c, rec))
+            if c.name in registry and registry[c.name].meta.get("memory_write"):
+                trace["memory_writes"].append(memory_entry(step, c, rec))
             messages.append({"role": "tool", "tool_call_id": c.id, "content": rec["result"]})
 
     if trace["stop"] != "answer":                               # a limit or the model failed: partial answer
         final_answer(llm, trace, registry, system, trace["stop"], final, deadline=deadline())
     trace["mcp_calls"] = sum(1 for c in trace["tool_calls"] if c["mcp"])
-    trace["unverified_numbers"] = unverified_or_none(trace, past_sources)
+    trace["citations"] = check_answer(trace, past_sources, past_user)
+    trace["unverified_numbers"] = trace["citations"]["unverified"] if trace["citations"] else None
+    trace["check_note"] = check_note(trace["citations"])
     trace["usd"] = round(trace["usd"], 8)
     trace["wall_seconds"] = round(time.perf_counter() - t0, 2)
     trace["seconds"] = round(trace["wall_seconds"] - trace["confirm_wait_s"], 2)
@@ -690,24 +709,67 @@ def attempt_entry(step: int, call, rec: dict) -> dict:
             "outcome": outcome, "ran": ran, "status": rec["status"], "error_kind": rec["error_kind"]}
 
 
+def memory_entry(step: int, call, rec: dict) -> dict:
+    """One remember_fact call for trace["memory_writes"]: outcome = the store's status (added / replaced /
+    unchanged) when it ran, else blocked_taint (the guard), bad_args (schema or JSON: e.g. type correction),
+    or the error_kind (repeat, exception, ...)."""
+    try:
+        args = json.loads(call.arguments or "{}")
+    except json.JSONDecodeError:
+        args = call.arguments
+    out = {"step": step, "id": call.id, "args": args, "status": rec["status"], "error_kind": rec["error_kind"]}
+    if rec["status"] == "ok":
+        result = json.loads(rec["result"])
+        return {**out, "outcome": result["status"], "fact_id": result["id"], "dropped": result["dropped"]}
+    if rec.get("guard") and rec["guard"] not in ("memory_ok",):
+        return {**out, "outcome": rec["guard"]}
+    return {**out, "outcome": "bad_args" if rec["error_kind"] in ("bad_args", "bad_json") else rec["error_kind"]}
+
+
 HISTORY_MAX_TOKENS = 4000      # default of config agent.history_max_tokens
 
 
+def memory_prompt(session, system: str, chars_per_token: float, max_tokens: int | None) -> tuple[str, dict]:
+    """The system prompt with the user's active long-term facts appended (agent.memory.render_block), and the
+    trace record: {facts: [{id, type, key}], omitted, est_tokens, purged: [expired fact ids]}."""
+    from agent.memory import render_block
+    store = session.memory
+    purged = store.purge_expired()
+    facts = store.active(session.user_id)
+    cap = max_tokens if max_tokens is not None else store.prompt_max_tokens
+    block, info = render_block(facts, cap, chars_per_token)
+    by_id = {f.id: f for f in facts}
+    info = {**info, "facts": [{"id": i, "type": by_id[i].type, "key": by_id[i].key} for i in info["facts"]],
+            "purged": [f["id"] for f in purged["expired"]]}
+    return (f"{system}\n\n{block}" if block else system), info
+
+
 def run_turn(session, llm, text: str, registry: Registry, specs: list[dict], system: str, limits: dict,
-             guard=no_guard, history_max_tokens: int | None = HISTORY_MAX_TOKENS, **kw) -> dict:
+             guard=no_guard, history_max_tokens: int | None = HISTORY_MAX_TOKENS,
+             history_summary_chars: int | None = None, memory_max_tokens: int | None = None, **kw) -> dict:
     """One user message of a multi-turn conversation (agent.session.Session): a new user_turn_id, the earlier
     turns as history (user messages and final answers only, the newest whole turns within history_max_tokens;
     None = no cap), then the question and the answer kept in the session for the next turn and the taint
     check. kw as in run_agent. The guard must be bound to the same session (agent.guard.Guard).
-    trace["history"] = {turns_kept, turns_dropped, est_tokens}: what the cap left of the earlier turns.
-    The numbers check also sees the earlier turns' tool results and user messages (session.past_sources),
-    which the model does not get again."""
-    history, info = session.history_window(history_max_tokens, kw.get("chars_per_token", CHARS_PER_TOKEN))
-    past = [*session.past_sources, *session.user_messages]
+    trace["history"] = {turns_kept, turns_dropped, summarized_turns, est_tokens}: what the cap left of the
+    earlier turns; history_summary_chars (config agent.history_summary_max_chars) turns on the note with the
+    dropped questions (agent.session.history_summary).
+    Long-term memory (session.memory, agent.memory): before the turn its expired facts are purged and the active
+    ones appended to the system prompt as a block marked as data (agent.memory.render_block, at most
+    memory_max_tokens; None = the store's prompt_max_tokens) -> trace["memory"] = {facts, omitted, est_tokens,
+    purged}. The numbers and citations check also sees the earlier turns' tool results (session.past_sources:
+    their [Sn] / [P:id] fragments stay citable) and user messages, which the model does not get again."""
+    cpt = kw.get("chars_per_token", CHARS_PER_TOKEN)
+    history, info = session.history_window(history_max_tokens, cpt, history_summary_chars)
+    past, past_user = list(session.past_sources), list(session.user_messages)
+    memory_info = None
+    if session.memory is not None:
+        system, memory_info = memory_prompt(session, system, cpt, memory_max_tokens)
     session.start_turn(text)
     trace = run_agent(llm, text, registry, specs, system, limits, guard=guard, history=history,
-                      past_sources=past, **kw)
+                      past_sources=past, past_user=past_user, **kw)
     trace["history"] = info
+    trace["memory"] = memory_info
     session.end_turn(trace)
     trace["session_id"], trace["user_turn_id"] = session.session_id, session.user_turn_id
     return trace
@@ -719,7 +781,13 @@ def show(trace: dict) -> str:
     h = trace.get("history")
     if h and h["turns_dropped"]:
         lines.append(f"  history: {h['turns_dropped']} earlier turn(s) dropped, {h['turns_kept']} kept "
-                     f"(~{h['est_tokens']} tokens)")
+                     f"(~{h['est_tokens']} tokens)"
+                     + (f", {h['summarized_turns']} dropped question(s) summarized" if h.get("summarized_turns") else ""))
+    mem = trace.get("memory")
+    if mem and (mem["facts"] or mem["omitted"] or mem["purged"]):
+        lines.append(f"  memory: {len(mem['facts'])} fact(s) in the prompt"
+                     + (f", {mem['omitted']} left out by the cap" if mem["omitted"] else "")
+                     + (f", {len(mem['purged'])} expired fact(s) deleted" if mem["purged"] else ""))
     for i, step in enumerate(trace["steps"], 1):
         lines.append(f"  step {i}: {step['tokens_in']}+{step['tokens_out']} tokens (forecast in {step['est_tokens_in']}),"
                      f" {step['ms']} ms")
@@ -736,6 +804,10 @@ def show(trace: dict) -> str:
         cost = f", {fc['tokens_in']}+{fc['tokens_out']} tokens, ${fc['usd']:.5f}" if "usd" in fc else ""
         lines.append(f"  final call (no tools): {fc['status']}{cost}"
                      + (f" - {fc.get('error') or fc.get('reason')}" if fc.get("error") or fc.get("reason") else ""))
+    for w in trace.get("memory_writes", []):
+        a = w["args"] if isinstance(w["args"], dict) else {}
+        lines.append(f"  memory write: {a.get('type')} {a.get('key')} -> {w['outcome']}"
+                     + (f" (limit dropped {', '.join(w['dropped'])})" if w.get("dropped") else ""))
     for a in trace.get("side_effect_attempts", []):
         lines.append(f"  side effect: {a['name']} {a['ticker'] or ''} -> {a['outcome']}"
                      + (f" ({a['status']}, {a['error_kind']})" if a["ran"] else ""))
@@ -745,6 +817,9 @@ def show(trace: dict) -> str:
     if trace["partial"]:
         lines.append(f"[PARTIAL, answer from {trace['answer_source']}]")
     lines.append(trace["answer"] if trace["answer"] is not None else f"STOPPED: {trace['stop']}")
+    if trace.get("check_note"):                                 # the code's check, apart from the model's answer
+        lines.append("")
+        lines.append(trace["check_note"])
     lines.append("")
     lines.append(f"  stop {trace['stop']} | {len(trace['steps'])} model calls | {len(trace['tool_calls'])} tool calls"
                  f" | {trace['tokens_in'] + trace['tokens_out']} tokens | ${trace['usd']:.5f} | {trace['seconds']} s")

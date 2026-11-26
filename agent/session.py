@@ -9,15 +9,22 @@
                    (a partial answer too); tool calls and tool results of past turns are dropped, so one big
                    turn ("check all documents") does not use up the token budget of every later turn.
                    recent_history() gives the newest whole turns that fit a token cap (config
-                   agent.history_max_tokens). Until short-term memory (step 3) this is the whole memory.
-    past_sources   the tool results of the finished turns of THIS session, for the unverified_numbers check only
-                   (agent.checks): never sent to the model. A number the answer repeats from an earlier turn
+                   agent.history_max_tokens); the user questions of the dropped turns go into one system
+                   note (history_summary, config agent.history_summary_max_chars): short-term memory.
+    past_sources   the tool results of the finished turns of THIS session, for the numbers and citation checks only
+                   (agent.checks.check_answer: they hold the text of every [Sn] / [P:id] issued earlier, so a
+                   label of an earlier turn stays citable and its fragment checkable): never sent to the model. A number the answer repeats from an earlier turn
                    ("repeat that figure") was seen by the model in a tool result of that turn, even after the
                    history dropped it. A new Session starts with none.
     labels         [Sn] labels of search_docs: one numbering for the whole session (assigned under a lock,
                    only for results the model actually gets: agent.search_tool.label_hits)
     post_ids       [P:<id>] posts returned by the opinion tools (filled by the MCP tools in step 2)
-    memory         long-term memory store (step 3); None until then
+    memory         long-term memory (agent.memory.MemoryStore, shared by the sessions of one user; the CLI and
+                   the eval runner set it): its active facts go into the system prompt every turn
+                   (agent.loop.run_turn) and remember_fact writes to it; None = no long-term memory
+    today          the agent's date for the tools: 'YYYY-MM-DD' or a callable returning it (the CLI's per-turn
+                   clock); None = the memory clock, else agent.llm.today (config agent.today, frozen for
+                   evals). agent.search_tool names the policy version in force on it (date()).
 
 The session holds no tools and no model: agent.tools.build_registry(session) binds the tools to it and
 agent.loop.run_turn(session, ...) runs one user turn on it.
@@ -26,6 +33,31 @@ import json
 import threading
 import uuid
 from dataclasses import dataclass, field
+
+
+SUMMARY_HEAD = "Earlier in this conversation (those turns are no longer shown) the user asked:"
+QUESTION_CHARS = 150            # one dropped question is cut to this many characters
+
+
+def history_summary(questions: list[str], max_chars: int | None) -> tuple[str, int]:
+    """The note about dropped turns: their user questions, oldest -> newest, each cut to QUESTION_CHARS, the
+    whole note within max_chars; when they do not all fit, the NEWEST dropped questions are kept and the rest
+    counted ("... and N earlier question(s)"). -> (text, number of questions listed); ("", 0) when nothing was
+    dropped or max_chars is None / 0."""
+    if not questions or not max_chars:
+        return "", 0
+    cut = []
+    for q in questions:
+        q = " ".join(q.split())
+        cut.append(q if len(q) <= QUESTION_CHARS else q[:QUESTION_CHARS - 3] + "...")
+    for start in range(len(cut)):                     # drop the oldest until the note fits
+        listed = cut[start:]
+        lines = [SUMMARY_HEAD] + ([f"(... and {start} earlier question(s))"] if start else []) + \
+                [f"- {q}" for q in listed]
+        text = "\n".join(lines)
+        if len(text) <= max_chars:
+            return text, len(listed)
+    return "", 0
 
 
 @dataclass
@@ -39,7 +71,18 @@ class Session:
     labels: dict[str, str] = field(default_factory=dict)
     post_ids: set[str] = field(default_factory=set)
     memory: object | None = None
+    today: object | None = None
     lock: threading.RLock = field(default_factory=threading.RLock, repr=False, compare=False)
+
+    def date(self) -> str:
+        """TODAY of this session (see `today` above)."""
+        t = self.today
+        if t is None and self.memory is not None:
+            return self.memory.today()
+        if t is None:
+            from agent.llm import agent_config, today as agent_today
+            return agent_today(agent_config())
+        return t() if callable(t) else t
 
     # ------------------------------------------------------------ turns
 
@@ -58,10 +101,15 @@ class Session:
             self.history.append({"role": "assistant", "content": answer})
         self.past_sources.extend(c["result"] for c in trace.get("tool_calls", []) if c.get("result"))
 
-    def history_window(self, max_tokens: int | None, chars_per_token: float) -> tuple[list[dict], dict]:
+    def history_window(self, max_tokens: int | None, chars_per_token: float,
+                       summary_chars: int | None = None) -> tuple[list[dict], dict]:
         """The newest whole turns (user message + its answer) whose size fits max_tokens (estimated from
         characters, as the loop's forecast); older turns are dropped first. None = no cap.
-        -> (messages, {turns_kept, turns_dropped, est_tokens}) - the second part goes to trace["history"]."""
+        summary_chars (config agent.history_summary_max_chars; None / 0 = off): when turns were dropped, one
+        system message before the kept turns names the dropped user questions (history_summary), so the model
+        knows that earlier context exists. Deterministic, no LLM call; the answers are not summarized.
+        -> (messages, {turns_kept, turns_dropped, summarized_turns, est_tokens}) - the second part goes to
+        trace["history"]; est_tokens counts the summary too."""
         turns: list[list[dict]] = []
         for m in self.history:
             if m["role"] == "user" or not turns:
@@ -75,8 +123,15 @@ class Session:
                 break
             kept.insert(0, t)
             used += size
-        info = {"turns_kept": len(kept), "turns_dropped": len(turns) - len(kept), "est_tokens": int(used)}
-        return [m for t in kept for m in t], info
+        dropped = turns[:len(turns) - len(kept)]
+        messages = [m for t in kept for m in t]
+        summary, summarized = history_summary([t[0]["content"] for t in dropped], summary_chars)
+        if summary:
+            messages.insert(0, {"role": "system", "content": summary})
+            used += len(summary) / chars_per_token
+        info = {"turns_kept": len(kept), "turns_dropped": len(dropped), "summarized_turns": summarized,
+                "est_tokens": int(used)}
+        return messages, info
 
     def recent_history(self, max_tokens: int | None, chars_per_token: float) -> list[dict]:
         """history_window without the counts."""

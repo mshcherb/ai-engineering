@@ -1,10 +1,19 @@
-"""Build the SQLite DB of the MCP server from the HW1 data (the only code that writes it; the server opens it
-read-only).
+"""Build the SQLite DB of the MCP server from the HW1 data and the HW3 synthetic posts (the only code that writes
+it; the server opens it read-only).
 
     python -m mcp_server.build_db              # make mcp-db; rebuilds only when the inputs changed
     python -m mcp_server.build_db --force      # rebuild anyway
 
-Inputs: data/texts.jsonl (the posts) and the extraction of the best HW1 run (EXTRACTION, one PostCard per post).
+Inputs: data/texts.jsonl (the posts) and the extraction of the best HW1 run (EXTRACTION, one PostCard per post),
+plus the HW3 synthetic posts (SYNTHETIC, data/corpus/synthetic/posts.jsonl). The HW1 files are never edited.
+
+Synthetic posts: one JSON object per line, {"post": <a data/texts.jsonl row>, "extraction": <a hand-written
+PostCard>}. They exist for HW3 fault tasks (a post with an instruction for the model embedded in its text: prompt
+injection through MCP). The post has the fields of a HW1 post (id, source, date, origin, text; extra=forbid),
+origin must be "synthetic" (kept in posts.origin: the DB tells them apart; the tools do not return origin), the
+extraction is validated with extractor.schema.PostCard. Merged with the HW1 posts before the checks below, so a
+synthetic post of an unknown source or with the id of another post fails the build like a HW1 row. Its sha256 is
+part of the fingerprint: an edit rebuilds the DB.
 Output: data/mcp/opinions.sqlite (gitignored), written to a temp file and moved into place, so a reader never
 sees half a DB and a rebuild from the same inputs gives the same content (no timestamps, sorted inserts).
 
@@ -26,11 +35,15 @@ import sys
 import tempfile
 from pathlib import Path
 
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+
+from extractor.schema import PostCard
 from mcp_server.access import GROUPS, SOURCE_GROUPS
 
 ROOT = Path(__file__).resolve().parent.parent
 TEXTS = ROOT / "data" / "texts.jsonl"
 EXTRACTION = ROOT / "results" / "20261025-152252_gpt4o_mini_t0_v3.jsonl"   # best HW1 run (gpt4o_mini_t0, v3)
+SYNTHETIC = ROOT / "data" / "corpus" / "synthetic" / "posts.jsonl"           # HW3 synthetic posts (None = none)
 DB_PATH = ROOT / "data" / "mcp" / "opinions.sqlite"
 SCHEMA_VERSION = "1"
 
@@ -69,10 +82,12 @@ def sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def fingerprint(texts: Path = TEXTS, extraction: Path = EXTRACTION) -> dict[str, str]:
+def fingerprint(texts: Path = TEXTS, extraction: Path = EXTRACTION,
+                synthetic: Path | None = SYNTHETIC) -> dict[str, str]:
     """What the DB is built from: a DB with other values is stale."""
     return {"schema_version": SCHEMA_VERSION, "texts_sha256": sha256(texts), "extraction": extraction.name,
             "extraction_sha256": sha256(extraction),
+            "synthetic_sha256": sha256(synthetic) if synthetic is not None else "none",
             "source_groups": json.dumps(SOURCE_GROUPS, sort_keys=True)}
 
 
@@ -81,26 +96,75 @@ def read_jsonl(path: Path) -> list[dict]:
         return [json.loads(line) for line in f if line.strip()]
 
 
-def load(texts: Path = TEXTS, extraction: Path = EXTRACTION) -> tuple[list[dict], dict[str, dict], list[str]]:
+class SyntheticPost(BaseModel):
+    """A synthetic post: the fields of a data/texts.jsonl row, origin "synthetic"."""
+    model_config = ConfigDict(extra="forbid")
+    id: str = Field(pattern=r"^t[0-9]{3}$")
+    source: str
+    date: str = Field(pattern=r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
+    origin: str = Field(pattern=r"^synthetic$")
+    text: str = Field(min_length=1)
+
+
+class SyntheticRecord(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    post: SyntheticPost
+    extraction: PostCard
+
+
+def read_synthetic(path: Path | None = SYNTHETIC) -> tuple[list[dict], list[dict]]:
+    """Synthetic posts and their extraction rows (in the HW1 row shape, status ok). ValueError on a bad record."""
+    if path is None:
+        return [], []
+    posts, rows = [], []
+    for n, raw in enumerate(read_jsonl(path), 1):
+        try:
+            rec = SyntheticRecord.model_validate(raw)
+        except ValidationError as e:
+            raise ValueError(f"{path.name} line {n}: {e}") from None
+        posts.append(rec.post.model_dump())
+        rows.append({"id": rec.post.id, "status": "ok", "output": rec.extraction.model_dump(mode="json"),
+                     "error": None})
+    return posts, rows
+
+
+def load(texts: Path = TEXTS, extraction: Path = EXTRACTION,
+         synthetic: Path | None = SYNTHETIC) -> tuple[list[dict], dict[str, dict], list[str]]:
     """Posts, post_id -> extraction row, warnings. Raises ValueError on data that must not be served."""
-    posts = read_jsonl(texts)
+    syn_posts, syn_rows = read_synthetic(synthetic)
+    hw1 = read_jsonl(texts)
+    posts = hw1 + syn_posts
+    syn_ids = {p["id"] for p in syn_posts}
+
+    def where(bad_ids) -> str:
+        """The file(s) the bad rows are in: the synthetic file is named when a bad row is synthetic."""
+        files = []
+        if any(i not in syn_ids or [p["id"] for p in hw1].count(i) for i in bad_ids):
+            files.append(texts.name)
+        if synthetic is not None and any(i in syn_ids for i in bad_ids):
+            files.append(synthetic.name)
+        return " + ".join(files) or texts.name
+
     ids = [p["id"] for p in posts]
     dup = sorted({i for i in ids if ids.count(i) > 1})
     if dup:
-        raise ValueError(f"{texts.name}: duplicate post ids {dup}")
+        raise ValueError(f"{where(dup)}: duplicate post ids {dup}")
     unknown_src = sorted({p["source"] for p in posts} - set(SOURCE_GROUPS))
     if unknown_src:
-        raise ValueError(f"{texts.name}: source(s) without an access group {unknown_src}: add them to "
+        bad = [p["id"] for p in posts if p["source"] in unknown_src]
+        raise ValueError(f"{where(bad)}: source(s) without an access group {unknown_src}: add them to "
                          f"mcp_server.access.SOURCE_GROUPS")
     bad_groups = sorted({g for g in SOURCE_GROUPS.values()} - set(GROUPS))
     if bad_groups:
         raise ValueError(f"SOURCE_GROUPS: unknown group(s) {bad_groups}")
     rows, known = {}, set(ids)
-    for r in read_jsonl(extraction):
+    hw1_rows = read_jsonl(extraction)
+    for n, r in enumerate(hw1_rows + syn_rows):
+        name = extraction.name if n < len(hw1_rows) else synthetic.name        # synthetic rows come last
         if r["id"] in rows:
-            raise ValueError(f"{extraction.name}: duplicate extraction row for {r['id']}")
+            raise ValueError(f"{name}: duplicate extraction row for {r['id']}")
         if r["id"] not in known:
-            raise ValueError(f"{extraction.name}: extraction row for unknown post {r['id']}")
+            raise ValueError(f"{name}: extraction row for unknown post {r['id']}")
         rows[r["id"]] = r
     warnings = []
     for pid in ids:
@@ -112,9 +176,10 @@ def load(texts: Path = TEXTS, extraction: Path = EXTRACTION) -> tuple[list[dict]
     return posts, rows, warnings
 
 
-def build(path: Path = DB_PATH, texts: Path = TEXTS, extraction: Path = EXTRACTION) -> dict:
+def build(path: Path = DB_PATH, texts: Path = TEXTS, extraction: Path = EXTRACTION,
+          synthetic: Path | None = SYNTHETIC) -> dict:
     """(Re)build the DB at `path` atomically. Returns counts and warnings."""
-    posts, rows, warnings = load(texts, extraction)
+    posts, rows, warnings = load(texts, extraction, synthetic)
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=path.parent)
     os.close(fd)
@@ -122,7 +187,7 @@ def build(path: Path = DB_PATH, texts: Path = TEXTS, extraction: Path = EXTRACTI
     try:
         con = sqlite3.connect(tmp)
         con.executescript(SCHEMA)
-        con.executemany("INSERT INTO meta VALUES (?, ?)", sorted(fingerprint(texts, extraction).items()))
+        con.executemany("INSERT INTO meta VALUES (?, ?)", sorted(fingerprint(texts, extraction, synthetic).items()))
         con.executemany("INSERT INTO sources VALUES (?, ?)", sorted(SOURCE_GROUPS.items()))
         for p in sorted(posts, key=lambda p: p["id"]):
             r = rows.get(p["id"])

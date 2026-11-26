@@ -39,6 +39,10 @@ data/corpus/chunks_fixed.jsonl
 # HW3 agent state: watchlist (and later memory) SQLite
 data/agent/
 
+# HW3: the CLI's feedback candidates hold the user's own questions and answers (eval candidates of a run stay
+# in its results/<tag>/ folder)
+evals/agent/feedback_candidates.jsonl
+
 # HW3 agent eval probes (not the committed first_run / final results)
 evals/agent/results/smoke/
 evals/agent/results/critic*/
