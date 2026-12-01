@@ -1,4 +1,4 @@
-"""Review 2 of step 3: numbers without a citation (R1), the policy-versions note of search_docs (R2), the strict
+"""Review 2 of step 3: numbers without a citation (R1), the `versions` field of search_docs (R2), the strict
 alias set of the side-effect taint check (R3), the narrowed memory cues and instruction words (R4), an injected
 remember_fact end to end (R5), footer labels only for sentences with numbers (R6) and the nits (R7: empty fault
 and memory writes, 1-letter tickers in memory keys). No network."""
@@ -12,7 +12,7 @@ from agent.faults import wrap_registry
 from agent.guard import Guard, key_tickers, mentions
 from agent.loop import run_turn
 from agent.memory import MemoryStore
-from agent.search_tool import SearchResult, label_hits, versions_note
+from agent.search_tool import SearchResult, detect_versions, label_hits
 from agent.session import Session
 from agent.tools import Args, Out, build_registry, make_tool
 from conftest import FakeLLM, call, text_reply, tool_reply
@@ -106,29 +106,31 @@ def policy(n, period, label):
             "section": "Watchlist policy", "url": None, "text": f"Version {n}.", "truncated": False}
 
 
-def test_versions_note_names_both_and_the_one_in_force():
-    note = versions_note([policy(2, "2026-06-01", "S1"), policy(1, "2025-03-01", "S2")], "2026-11-22")
-    assert "[S2] POLICY_watchlist_v1 \"Watchlist policy, version 1\", effective 2025-03-01" in note
-    assert "the version in force is [S1] (POLICY_watchlist_v2, effective 2026-06-01)" in note
-    assert "superseded: [S2]" in note and "must name both versions, cite both labels" in note
-    note = versions_note([policy(2, "2026-06-01", "S1"), policy(1, "2025-03-01", "S2")], "2026-01-01")
-    assert "in force is [S2]" in note and "not yet in force: [S1]" in note
-    assert versions_note([policy(2, "2026-06-01", "S1")], "2026-11-22") is None
+def test_detect_versions_names_both_and_the_one_in_force():
+    two = [policy(2, "2026-06-01", "S1"), policy(1, "2025-03-01", "S2")]
+    [g] = detect_versions(two, "2026-11-22")
+    assert g.family == "POLICY_watchlist" and g.in_force.label == "S1" and g.in_force.effective == "2026-06-01"
+    assert [v.label for v in g.superseded] == ["S2"] and g.not_yet_in_force == []
+    assert g.superseded[0].title == "Watchlist policy, version 1"
+    [g] = detect_versions(two, "2026-01-01")
+    assert g.in_force.label == "S2" and [v.label for v in g.not_yet_in_force] == ["S1"] and g.superseded == []
+    assert detect_versions([policy(2, "2026-06-01", "S1")], "2026-11-22") is None
     other = {**policy(1, "2025-03-01", "S2"), "kind": "annual"}
-    assert versions_note([policy(2, "2026-06-01", "S1"), other], "2026-11-22") is None
+    assert detect_versions([policy(2, "2026-06-01", "S1"), other], "2026-11-22") is None
 
 
-def test_label_hits_adds_the_note_and_keeps_the_schema():
+def test_label_hits_adds_versions_and_keeps_the_schema():
     session = Session(today="2026-11-22")
     hits = [{k: v for k, v in policy(n, p, "x").items() if k != "label"}
             for n, p in ((2, "2026-06-01"), (1, "2025-03-01"))]
     out = label_hits({"query_en": "watchlist policy", "filters": {}, "hits": hits, "note": None}, session,
                      lambda r: SearchResult.model_validate(r).model_dump())
     assert [h["label"] for h in out["hits"]] == ["S1", "S2"]
-    assert "the version in force is [S1]" in out["note"] and "superseded: [S2]" in out["note"]
+    assert out["note"] is None
+    assert out["versions"][0]["in_force"]["label"] == "S1" and out["versions"][0]["superseded"][0]["label"] == "S2"
     one = label_hits({"query_en": "q", "filters": {}, "hits": hits[:1], "note": None}, session,
                      lambda r: SearchResult.model_validate(r).model_dump())
-    assert one["note"] is None
+    assert one["note"] is None and one["versions"] is None
 
 
 # ---------------------------------------------------------------- R3: strict aliases for side effects
