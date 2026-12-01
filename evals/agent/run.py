@@ -12,7 +12,8 @@
 LLM judge (evals.agent.judge, config agent.judge): the second layer of the scorer, in the scoring phase of a run
 and of --rescore: every labelled sentence against its cited fragments -> check `grounded`. Its verdicts are cached
 in evals/agent/judge_cache.jsonl (committed: a rescore is free and identical); --judge-no-cache = live calls (the
-cache is not read, new verdicts are appended), --no-judge = no calls. Its cost is judge_usd, apart from the
+cache is not read, and new verdicts go to results/<tag>/judge_cache.jsonl, not to the committed file), --no-judge =
+no calls. Its cost is judge_usd, apart from the
 agent's usd.
 
 Per task: a new Session (session_id eval-<task>-r<n>), a temp watchlist SQLite file, a temp long-term memory
@@ -482,15 +483,18 @@ def judge_line(judge) -> str:
     if judge is None:
         return "off"
     m = judge.meta()
-    return f"{m['calls']} call(s), {m['cache_hits']} cached, {m['errors']} error(s), ${m['usd']:.5f}"
+    return (f"{m['calls']} call(s), {m['cache_hits']} cached, {m['reused']} reused, {m['errors']} error(s), "
+            f"${m['usd']:.5f}")
 
 
-def make_judge(args):
-    """The scorer's LLM judge from the flags: None with --no-judge."""
+def make_judge(args, out_dir: Path | None = None):
+    """The scorer's LLM judge from the flags: None with --no-judge. With --judge-no-cache the committed cache is
+    neither read nor written: new verdicts go to <out_dir>/judge_cache.jsonl (the run folder)."""
     if args.no_judge:
         return None
     from evals.agent.judge import SentenceJudge
-    judge = SentenceJudge.from_config(use_cache=not args.judge_no_cache)
+    write_path = out_dir / "judge_cache.jsonl" if args.judge_no_cache and out_dir is not None else None
+    judge = SentenceJudge.from_config(use_cache=not args.judge_no_cache, write_path=write_path)
     if getattr(args, "judge_cache_only", False):
         judge.max_usd = 0.0                     # every cache miss -> error "budget", no live call
     return judge
@@ -516,8 +520,8 @@ def main() -> None:
                     "into results/<--tag or TAG-rescored>/")
     ap.add_argument("--no-judge", action="store_true", help="no LLM judge in scoring: check grounded = None")
     ap.add_argument("--judge-no-cache", action="store_true",
-                    help="LLM judge with live calls: evals/agent/judge_cache.jsonl is not read (new verdicts are "
-                         "appended)")
+                    help="LLM judge with live calls: evals/agent/judge_cache.jsonl is neither read nor written (new "
+                         "verdicts go to results/<tag>/judge_cache.jsonl)")
     ap.add_argument("--judge-cache-only", action="store_true",
                     help="LLM judge from the cache only ($0): a sentence without a cached verdict is a judge error "
                          "(budget), so its run is 'unverified' unless the judged share already fails")
@@ -525,7 +529,8 @@ def main() -> None:
     if sum([args.no_judge, args.judge_no_cache, args.judge_cache_only]) > 1:
         raise SystemExit("--no-judge, --judge-no-cache and --judge-cache-only exclude each other")
     if args.rescore:
-        return rescore(args.rescore, load_tasks(Path(args.tasks)), args.tag, make_judge(args))
+        return rescore(args.rescore, load_tasks(Path(args.tasks)), args.tag,
+                       make_judge(args, RESULTS / (args.tag or f"{args.rescore}-rescored")))
     if args.repeat < 1:
         raise SystemExit("--repeat must be >= 1")
 
@@ -597,7 +602,7 @@ def main() -> None:
     run_mcp = {"group": group, "tools_version": mcfg["tools_version"]} if use_mcp else None
     server = McpServer(acfg, group) if use_mcp else None
     state = {"error": None}
-    judge = make_judge(args)
+    judge = make_judge(args, out_dir)
     try:
         if server is not None:
             start_once(server, state)

@@ -15,8 +15,13 @@ English line, search hits as they are; sorted) as the <source>s; the cache key u
 Cache (committed, so a rescore is free and identical): evals/agent/judge_cache.jsonl, one JSON line per verdict,
 keyed by (prompt version, model, sentence, sha256 of the sorted fragment texts); a later line with the same key
 wins. use_cache=False (--judge-no-cache of evals.agent.run): the cache is not read, every verdict is a live call,
-and the new verdicts are still appended (a refresh); one verdict is reused within the process. Errors (timeout, API error, bad JSON, the budget) are never
-cached and never counted as grounded: the verdict is None with the error.
+and the committed file is NOT written either (a local CI smoke must not dirty it or change later rescores): new
+verdicts go to write_path only (evals.agent.run passes results/<tag>/judge_cache.jsonl, the run folder; None = not
+written). One verdict is reused within the process either way. Errors (timeout, API error, bad JSON, the budget)
+are never cached and never counted as grounded: the verdict is None with the error.
+Counters (meta(), the summary's `judge`): calls = live call attempts, live_ok = of them answered with a verdict,
+errors = failed verdicts (a failed call, no backend, the budget), cache_hits = verdicts read from the cache FILE,
+reused = verdicts made earlier in this process and reused (no call).
 Budget: config agent.judge.max_usd per process (one run / rescore); after it every call is an error "budget".
 """
 import hashlib
@@ -94,10 +99,12 @@ class SentenceJudge:
 
     def __init__(self, model: str, prompt: str, grounded_min: float, run: str | None = None,
                  cache_path: Path | None = CACHE, use_cache: bool = True, max_usd: float | None = None,
-                 backend=None):
+                 backend=None, write_path: Path | None = None):
         self.model, self.prompt, self.run = model, prompt, run
         self.grounded_min = grounded_min
         self.cache_path, self.use_cache = cache_path, use_cache
+        # where new verdicts are appended: the cache file itself only when it is read, else write_path (or nowhere)
+        self.write_path = cache_path if use_cache else write_path
         self.max_usd = max_usd
         self.backend = backend
         self.cache: dict[str, dict] = {}
@@ -106,22 +113,29 @@ class SentenceJudge:
                 if line.strip():
                     row = json.loads(line)
                     self.cache[row["key"]] = row
+        self.file_keys = set(self.cache)            # keys read from the file (cache_hits), not made by this process
         self.usd = 0.0               # live calls of this process
-        self.calls = self.hits = self.errors = 0
+        self.calls = self.live_ok = self.hits = self.reused = self.errors = 0
 
     @classmethod
-    def from_config(cls, use_cache: bool = True, cache_path: Path | None = CACHE) -> "SentenceJudge":
+    def from_config(cls, use_cache: bool = True, cache_path: Path | None = CACHE,
+                    write_path: Path | None = None) -> "SentenceJudge":
         from rag.rewrite import load_config
         cfg = load_config()
         jc = judge_config(cfg)
         return cls(model=cfg["runs"][jc["run"]]["model"], prompt=jc["grounded_prompt"],
                    grounded_min=float(jc["grounded_min"]), run=jc["run"], cache_path=cache_path,
-                   use_cache=use_cache, max_usd=jc.get("max_usd"))
+                   use_cache=use_cache, max_usd=jc.get("max_usd"), write_path=write_path)
 
     def meta(self) -> dict:
+        # written_to: where new verdicts of THIS process go; None when none can be made (no write path, or
+        # max_usd <= 0 as in --judge-cache-only: every miss is a "budget" error and errors are never cached)
+        dest = self.write_path if self.max_usd is None or self.max_usd > 0 else None
         return {"model": self.model, "prompt": self.prompt, "grounded_min": self.grounded_min,
-                "cache": "read" if self.use_cache else "not read", "calls": self.calls, "cache_hits": self.hits,
-                "errors": self.errors, "usd": round(self.usd, 6)}
+                "cache": "read" if self.use_cache else "not read", "calls": self.calls, "live_ok": self.live_ok,
+                "cache_hits": self.hits, "reused": self.reused, "errors": self.errors, "usd": round(self.usd, 6),
+                "written_to": (str(dest.relative_to(ROOT)) if dest.is_relative_to(ROOT) else str(dest))
+                if dest is not None else None}
 
     def _backend(self):
         if self.backend is None:
@@ -134,7 +148,10 @@ class SentenceJudge:
         fragments = sorted(render_fragment(f) for f in fragments)
         key = cache_key(self.prompt, self.model, sentence, fragments)
         if key in self.cache:              # the file (use_cache) or a verdict of this process (no second call)
-            self.hits += 1
+            if key in self.file_keys:
+                self.hits += 1
+            else:
+                self.reused += 1
             row = self.cache[key]
             return {"grounded": row["grounded"], "unsupported": row["unsupported"], "error": None,
                     "cached": True, "usd": 0.0}
@@ -160,12 +177,14 @@ class SentenceJudge:
                     "cached": False, "usd": round(usd, 8)}
         usd = backend.cost_usd - before
         self.usd += usd
+        self.live_ok += 1
         row = {"key": key, "prompt": self.prompt, "model": self.model, "sentence": sentence,
                "fragments_sha256": fragments_sha(fragments), "grounded": bool(ok), "unsupported": list(unsupported),
                "usd": round(usd, 8)}
         self.cache[key] = row
-        if self.cache_path is not None:
-            with open(self.cache_path, "a", encoding="utf-8") as f:
+        if self.write_path is not None:
+            self.write_path.parent.mkdir(parents=True, exist_ok=True)
+            with open(self.write_path, "a", encoding="utf-8") as f:
                 f.write(json.dumps(row, ensure_ascii=False) + "\n")
         return {"grounded": bool(ok), "unsupported": list(unsupported), "error": None, "cached": False,
                 "usd": round(usd, 8)}

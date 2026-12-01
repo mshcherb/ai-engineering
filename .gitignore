@@ -46,6 +46,8 @@ evals/agent/feedback_candidates.jsonl
 # HW3 agent eval probes (not the committed first_run / final results)
 evals/agent/results/smoke/
 evals/agent/results/critic*/
+# HW3: output of the agent CI smoke (make eval-agent-ci, .github/workflows/agent-evals.yml)
+evals/agent/results/ci/
 
 # HW3: intermediate eval runs (kept: first_run, v2_write, v2_full, step1_final)
 evals/agent/results/*-rescored/

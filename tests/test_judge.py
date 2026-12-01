@@ -130,9 +130,52 @@ def test_cache_hit_miss_and_no_cache(tmp_path):
     j3 = make(tmp_path, FakeBackend(bad=()), use_cache=False)          # --judge-no-cache: live, file not read
     assert j3.judge("Падение [S1].", ["a", "b"])["grounded"] is True and len(j3.backend.seen) == 1
     lines = (tmp_path / "cache.jsonl").read_text(encoding="utf-8").splitlines()
-    assert len(lines) == 2                                              # appended (a refresh); errors never cached
+    assert len(lines) == 1                                              # ... and not written either
     make(tmp_path, FakeBackend()).judge("boom [S1].", ["a"])
-    assert len((tmp_path / "cache.jsonl").read_text(encoding="utf-8").splitlines()) == 2
+    assert len((tmp_path / "cache.jsonl").read_text(encoding="utf-8").splitlines()) == 1   # errors never cached
+
+
+def test_no_cache_writes_to_the_run_folder_not_the_committed_cache(tmp_path):
+    from evals.agent.judge import CACHE
+    before = (CACHE.stat().st_size, CACHE.stat().st_mtime_ns) if CACHE.exists() else None
+    run_cache = tmp_path / "results" / "ci" / "judge_cache.jsonl"
+    j = SentenceJudge(model="m", prompt="judge_grounded_v3", grounded_min=0.8, use_cache=False,
+                      write_path=run_cache, backend=FakeBackend())          # cache_path = the committed CACHE
+    assert j.cache == {} and j.judge("Падение [S1].", ["a"])["cached"] is False
+    assert ((CACHE.stat().st_size, CACHE.stat().st_mtime_ns) if CACHE.exists() else None) == before
+    assert len(run_cache.read_text(encoding="utf-8").splitlines()) == 1
+    j0 = SentenceJudge(model="m", prompt="judge_grounded_v3", grounded_min=0.8, use_cache=False,
+                       backend=FakeBackend())                                  # no write_path: written nowhere
+    j0.judge("Рост [S1].", ["a"])
+    assert j0.write_path is None and j0.meta()["written_to"] is None
+    assert ((CACHE.stat().st_size, CACHE.stat().st_mtime_ns) if CACHE.exists() else None) == before
+
+
+def test_cache_only_rescore_reports_written_to_none(tmp_path):
+    make(tmp_path).judge("Падение [S1].", ["a"])                        # one verdict in the file
+    j = make(tmp_path, FakeBackend(bad=()))
+    assert j.meta()["written_to"] is not None                           # a live run appends to the cache file
+    j.max_usd = 0.0                                                     # --judge-cache-only (evals.agent.run)
+    assert j.judge("Падение [S1].", ["a"])["cached"] is True
+    miss = j.judge("Рост [S1].", ["a"])
+    assert miss["grounded"] is None and miss["error"].startswith("budget") and j.backend.seen == []
+    assert j.meta()["written_to"] is None                               # nothing can be written
+    assert len((tmp_path / "cache.jsonl").read_text(encoding="utf-8").splitlines()) == 1
+
+
+def test_counters_file_hits_reuse_live_ok_errors(tmp_path):
+    make(tmp_path).judge("Падение [S1].", ["a"])                        # one verdict in the file
+    j = make(tmp_path)
+    j.judge("Падение [S1].", ["a"])                                     # file hit
+    j.judge("Рост [S1].", ["a"])                                        # live
+    j.judge("Рост [S1].", ["a"])                                        # in-process reuse, not a file hit
+    j.judge("boom [S1].", ["a"])                                        # live call that failed
+    m = j.meta()
+    assert (m["calls"], m["live_ok"], m["cache_hits"], m["reused"], m["errors"]) == (2, 1, 1, 1, 1)
+    n = make(tmp_path, use_cache=False)
+    n.judge("Падение [S1].", ["a"])
+    n.judge("Падение [S1].", ["a"])
+    assert (n.meta()["cache_hits"], n.meta()["reused"], n.meta()["live_ok"]) == (0, 1, 1)
 
 
 def test_cache_key_changes_with_prompt_model_sentence_fragments(tmp_path):
