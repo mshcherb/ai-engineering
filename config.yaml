@@ -77,8 +77,8 @@ judge:
 # HW3 agent (agent/): own tool-calling loop ported from the lesson 11 starter
 agent:
   run: gpt4o_mini_t0            # model + sampling from `runs:`; native tool calling
-  prompt_version: agent_v6      # system prompt prompts/agent_v6.md = agent_v5 + one iteration after v5_full (v1-v5 kept)
-  tools_version: v5             # tool descriptions prompts/tools-v5.json = v4 + fiscal year without kind first, analyst notes (v1-v4 kept)
+  prompt_version: agent_v7      # system prompt prompts/agent_v7.md = agent_v6 + policy versions, one label per fact, explicit comparison (v1-v6 kept)
+  tools_version: v6             # tool descriptions prompts/tools-v6.json = v5 + search_docs `versions` field (v1-v5 kept)
   today: "2026-11-22"           # frozen date of the EVAL RUNNER (TTL, "latest version"); the CLI uses the real date or --today
   autonomy: confirm             # read_only: no side effects; confirm: a person says yes in code; auto: no questions
   user_id: local                # whose watchlist (one local user; the idempotency key also has the session id)
