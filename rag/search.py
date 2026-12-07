@@ -10,14 +10,17 @@ access groups, a contextual header in both the vector and the BM25 text, reranki
 import re
 import time
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import numpy as np
-from fastembed.rerank.cross_encoder import TextCrossEncoder
 from qdrant_client import models
 from rank_bm25 import BM25Okapi
 
 from rag.index import (CHUNK_SETS, MODELS, build_collection, embed_chunks, embed_queries,
                        load_chunks, text_for_embedding)
+
+if TYPE_CHECKING:   # fastembed is heavy and optional for the agent runtime: imported lazily
+    from fastembed.rerank.cross_encoder import TextCrossEncoder
 
 RERANK_MODEL = "Xenova/ms-marco-MiniLM-L-6-v2"   # ~80 MB cross-encoder, 512-token window
 CANDIDATES = 30     # per list for RRF, and how many hybrid candidates the reranker sees
@@ -81,7 +84,7 @@ class Retriever:
         self.collection = f"corpus_{chunk_set}"
         self.client = build_collection(self.chunks, vectors, self.collection)
         self.bm25 = BM25Okapi([tokenize(text_for_embedding(c)) for c in self.chunks])
-        self._reranker: TextCrossEncoder | None = None
+        self._reranker: "TextCrossEncoder | None" = None
 
     def vector(self, query: str, k: int, filters: dict | None = None) -> list[dict]:
         over = 5 if filters and ("period_from" in filters or "period_to" in filters) else 1
@@ -116,6 +119,7 @@ class Retriever:
     def rerank(self, query: str, candidates: list[dict], k: int) -> list[dict]:
         """A cross-encoder reads query and chunk together: slower, but sees which one actually answers."""
         if self._reranker is None:
+            from fastembed.rerank.cross_encoder import TextCrossEncoder
             self._reranker = TextCrossEncoder(RERANK_MODEL, cache_dir=str(MODELS))
         if not candidates:
             return []
