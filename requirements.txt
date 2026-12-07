@@ -26,3 +26,10 @@ joblib>=1.4
 # Notebooks / exploration (optional but handy)
 jupyterlab>=4.2
 ipykernel>=6.29
+
+# Tests (HW3)
+pytest>=8.0
+
+# MCP (HW3): own read-only server over HW1 opinions + the agent's client.
+# Exact pin on the 1.x line (FastMCP / ClientSession / stdio_client API); 2.x is a rewrite of that API.
+mcp==1.30.0

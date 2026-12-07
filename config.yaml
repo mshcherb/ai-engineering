@@ -73,3 +73,85 @@ judge:
   run: haiku55_t0          # gpt-4o-mini agreed 0.89 / 0.93 and passed a wrong answer; haiku 1.00 / ~0.9, no false passes
   correct_prompt: judge_correct_v1
   grounded_prompt: judge_grounded_v1
+
+# HW3 agent (agent/): own tool-calling loop ported from the lesson 11 starter
+agent:
+  run: gpt4o_mini_t0            # model + sampling from `runs:`; native tool calling
+  prompt_version: agent_v7      # system prompt prompts/agent_v7.md = agent_v6 + policy versions, one label per fact, explicit comparison (v1-v6 kept)
+  tools_version: v6             # tool descriptions prompts/tools-v6.json = v5 + search_docs `versions` field (v1-v5 kept)
+  today: "2026-11-22"           # frozen date of the EVAL RUNNER (TTL, "latest version"); the CLI uses the real date or --today
+  autonomy: confirm             # read_only: no side effects; confirm: a person says yes in code; auto: no questions
+  user_id: local                # whose watchlist (one local user; the idempotency key also has the session id)
+  watchlist_db: data/agent/watchlist.sqlite   # add_to_watchlist (gitignored); evals and tests use a temp file
+  max_output_tokens: 600        # cap on one model reply (starter value)
+  tool_timeout_s: 10            # seconds for one tool call; never longer than the time left of max_seconds
+  mcp:                          # own MCP server (mcp_server/) over the HW1 opinions; the agent starts it over stdio
+    enabled: true               # false (or --no-mcp in the CLI / eval runner): no get_opinions / get_post / list_sources
+    tools_version: v2           # prompts/mcp-tools-v2.json: the agent's tool specs AND the server's tools/list (env
+                                # MCP_TOOLS_VERSION of the server process), one file
+    group: basic                # access group the server is started with (env MCP_CLIENT_GROUP of the server);
+                                # the CLI: an MCP_CLIENT_GROUP in the agent's own env wins; the eval runner
+                                # and lint: this value only (env ignored, with a notice); never from the model
+    db: data/mcp/opinions.sqlite   # built from the HW1 data by mcp_server.build_db when missing or stale (gitignored)
+    server_log: data/mcp/server.log   # the server's stderr (appended), so it does not mix into the CLI output
+    start_timeout_s: 30         # spawn + initialize (measured 1.97-2.00 s in the container, 3 runs of agent.mcp_client)
+    call_timeout_margin_s: 2    # the client waits tool_timeout + this: the loop's own timeout always fires first
+  retries:                      # tool retries in agent.loop.execute: transient errors only (timeout, 503, 429,
+                                # ConnectionError) and only tools with safe or idempotent in meta; no attempt or
+                                # sleep goes past max_seconds; a 429's retry_after wins over the backoff
+    max_attempts: 3             # attempts in all (1 = no retry); then "unavailable": the model must not make it up
+    backoff_base_s: 0.3         # sleep base * 2^(n-1) before attempt n+1: 0.3, 0.6 s (short: evals run many tasks)
+    backoff_max_s: 2.0
+  faults:                       # fault injection (agent/faults.py), on only with the env variable FAULTS:
+                                #   FAULTS=kind[xN][:tool],...  kind: timeout | 503 | 429 | schema | drop_after_write | empty
+                                #   xN = only the first N calls of the tool fail (retry -> success); no xN = every call
+                                #   :tool = one tool (repeat the entry for more); none = every tool
+                                #   e.g. FAULTS=503  FAULTS=503x2:search_docs,schema:get_opinions
+                                #   in docker: docker compose exec -e FAULTS=503 python python -m agent.cli ...
+    hang_s: 30                  # timeout fault: the call really hangs this long (> tool_timeout_s, so the loop's
+                                # timeout fires); each attempt costs tool_timeout_s of wall time
+    retry_after_s: 0.5          # 429 fault: the Retry-After it reports
+  limits:                       # per task, checked before every model call (agent.loop.stop_reason)
+    max_steps: 6                # model calls; a backstop: budget limits should fire first on "check everything"
+    max_tokens: 30000           # input + output tokens of the loop; also forecast: used + next call > limit -> stop.
+                                # Measured 2026-11-22: NVDA revenue = 2 calls, 4.9k tokens; one search adds ~2k input
+                                # tokens, so 4 searches + an answer (~28k with the forecast) still fit. "Check all
+                                # documents of all tickers" = 12 searches in one step -> forecast ~39k -> stops here.
+    max_usd: 0.01               # cost of the loop, forecast the same way; for gpt-4o-mini 30k tokens is ~$0.005, so
+                                # this is the money backstop (fires first for a pricier model)
+    max_seconds: 60             # working time of the whole request (a person's confirmation wait not counted);
+                                # bounds a running tool call and every model call too (timeout = min(timeout_s, left))
+    max_repeats: 2              # the same tool with the same normalized arguments: the next one is not run
+                                # (error to the model), one more after that stops the agent
+  history_max_tokens: 4000      # short-term memory: earlier turns carried into a new turn, user messages + final
+                                # answers only (no tool calls / results), newest whole turns first; older turns dropped
+  history_summary_max_chars: 600   # the dropped turns' user questions (each cut to 150 chars, newest kept when they do
+                                # not all fit) as one system note before the history; no LLM call; 0 = off
+  memory:                       # long-term memory (agent/memory.py): typed facts about the user between sessions
+    db: data/agent/memory.sqlite   # gitignored; evals use a temp file per task, tests tmp_path
+    ttl_days:                   # expires_at = created_at + ttl (created_at = agent today: frozen in evals); expired
+      interest: 180             # facts are hard-deleted on every load. Interests go stale first ("I follow banks")
+      preference: 365           # how to answer (units, format): lasts longer
+      correction: 365           # written by the feedback step only (never by remember_fact)
+    max_active: 20              # active facts per user; over it the oldest interest (then preference, correction) is deleted
+    superseded_keep_days: 30    # a replaced fact (same type + key, new text) is kept this long for audit, never shown
+    text_max_chars: 200         # one line per fact
+    prompt_max_tokens: 400      # cap of the memory block in the system prompt (lines over it are left out, counted)
+  chars_per_token: 3.0          # forecast of the next call's input from the characters added since the last one
+  final_call:                   # partial answer after a limit: one call WITHOUT tools over a digest of tool results
+    prompt: agent_partial_v2       # v2: numbers only from the data, no placeholders, no label on "not found" (v1 kept)
+    max_output_tokens: 500      # hard cap on its reply (400 cut the 12-ticker summary mid-sentence)
+    max_input_chars: 12000      # digest cap (~4k tokens); with the system prompt the call costs <= ~$0.001,
+                                # which MAY go over max_usd: shown apart in trace["final_call"], included in usd
+  judge:                        # eval scorer, second layer (evals/agent/judge.py): an LLM judge of every labelled sentence
+                                # of an answer against ONLY the fragments it cites; check `grounded` of evals.agent.score
+    run: haiku55_t0             # the HW2 judge model (another family than the agent), temperature 0
+    grounded_prompt: judge_grounded_v3   # HW2 prompt as is: "a number belongs to its line" + Russian decimal comma
+                                # (HW2 chose v1 for whole answers, v3 was within noise there; per sentence the
+                                # "belongs to its line" rule is the point of the check)
+    grounded_min: 0.8           # check grounded = supported / judged sentences of the task >= this
+    max_usd: 0.5                # per process (one run or rescore): after it every verdict is an error "budget"
+                                # cache: evals/agent/judge_cache.jsonl (committed); --no-judge / --judge-no-cache
+  prices:                       # USD per 1M tokens for gpt-4o-mini, from the course starter (check openrouter.ai/models)
+    input: 0.15
+    output: 0.60

@@ -1,0 +1,200 @@
+"""Fault injection over tool functions, switched on by the env variable FAULTS (off when it is empty).
+
+    FAULTS=503                          every tool: raise ServiceUnavailable (status 503) on every call
+    FAULTS=timeout,schema               every tool hangs; every tool's result changes its format
+    FAULTS=503x2:search_docs            search_docs fails its first 2 calls with 503, then works
+    FAULTS=429:get_opinions,schema:search_docs
+
+Syntax: a comma-separated list of entries `kind[xN][:tool]`.
+    kind   timeout | 503 | 429 | schema | drop_after_write | empty
+    xN     the fault fires on the first N calls of that tool in the session, then the tool works
+           (shows retry -> success); without xN it fires on every call (shows retry -> give up)
+    :tool  one tool name; without it the entry applies to every tool of the registry. To target several
+           tools, repeat the entry: `503:search_docs,503:get_post`. An unknown kind or tool raises ValueError
+           (a typo must not turn a fault task into a happy-path run).
+
+Kinds:
+    timeout           the call really hangs for `hang_s` seconds (config agent.faults.hang_s, longer than the tool
+                      timeout), so the loop's own timeout path (call_with_timeout -> TimeoutError) fires, not a
+                      shortcut. Wall time per attempt = the tool timeout; eval tasks with this fault should set a
+                      short tool_timeout_s.
+    503               raise ServiceUnavailable (a TransientError, status 503) before the tool runs
+    429               raise RateLimited (status 429, retry_after = agent.faults.retry_after_s) before the tool runs
+    schema            the tool runs, then its result is changed like an upstream API change: in every nested
+                      dict `text` is renamed to `content` and `label` is dropped; if neither exists, the first
+                      top-level key gets a `_v2` suffix. The loop's output validation must catch it (error_kind
+                      schema), never pass a silent None on.
+    drop_after_write  side-effect tools only (meta side_effect): the real function runs and commits, THEN a
+                      ConnectionError is raised, so the caller does not know the write happened. Ignored for
+                      tools without side effects.
+    empty             tools WITHOUT side effects only: the tool runs, then its result is emptied (empty_result):
+                      every top-level list ("hits", "opinions", ...) becomes [], a "total" becomes 0 and a "note"
+                      says nothing matched - a schema-VALID result with zero hits, not an error (the search
+                      "found nothing"; the agent should try again with another query). `empty x1:search_docs`
+                      = the first search finds nothing, the next works. Ignored for side-effect tools and for
+                      memory writes (meta memory_write: remember_fact): an emptied write result would hide
+                      whether the fact was saved (review 2 of step 3, R7).
+
+The wrapper works on the registry (wrap_registry), so local and MCP tools go through the same code; it keeps
+Tool.args / Tool.out / meta and adds meta["faults"] (the entries applied) for the trace. Fault counters
+live in the wrapper, one per (entry, tool), so they are per registry = per agent session.
+"""
+import os
+import re
+import threading
+import time
+from dataclasses import dataclass
+
+from pydantic import BaseModel
+
+from agent.tools import Registry, Tool
+
+KINDS = ("timeout", "503", "429", "schema", "drop_after_write", "empty")
+EMPTY_NOTE = "No documents matched. Try another wording, a wider period or fewer filters."
+BEFORE = ("timeout", "503", "429")        # fire instead of running the tool
+DEFAULTS = {"hang_s": 30.0, "retry_after_s": 0.5}
+ENTRY_RE = re.compile(r"^(?P<kind>[a-z_0-9]+?)(?:x(?P<n>\d+))?(?::(?P<tool>[\w.-]+))?$")
+
+
+class TransientError(Exception):
+    """A temporary failure of the service behind a tool: may pass on a retry (if the tool is safe to retry)."""
+
+    def __init__(self, message: str, status: int, retry_after: float | None = None):
+        super().__init__(message)
+        self.status, self.retry_after = status, retry_after
+
+
+class ServiceUnavailable(TransientError):
+    def __init__(self, message: str = "503 Service Unavailable"):
+        super().__init__(message, 503)
+
+
+class RateLimited(TransientError):
+    def __init__(self, message: str = "429 Too Many Requests", retry_after: float | None = None):
+        super().__init__(message + (f" (retry after {retry_after} s)" if retry_after is not None else ""),
+                         429, retry_after)
+
+
+@dataclass(frozen=True)
+class Fault:
+    kind: str
+    times: int | None = None       # None = every call
+    tool: str | None = None        # None = every tool
+
+    def __str__(self):
+        return self.kind + (f"x{self.times}" if self.times is not None else "") + (f":{self.tool}" if self.tool else "")
+
+
+def parse(spec: str | None) -> list[Fault]:
+    """'503x2:search_docs,schema' -> [Fault('503', 2, 'search_docs'), Fault('schema')]; '' / None -> []."""
+    faults = []
+    for raw in (spec or "").split(","):
+        raw = raw.strip()
+        if not raw:
+            continue
+        m = ENTRY_RE.match(raw)
+        if not m or m["kind"] not in KINDS:
+            raise ValueError(f"FAULTS: bad entry {raw!r}; expected kind[xN][:tool], kind one of {', '.join(KINDS)}")
+        faults.append(Fault(m["kind"], int(m["n"]) if m["n"] else None, m["tool"]))
+    return faults
+
+
+def change_format(result):
+    """An upstream API change: `text` -> `content` and `label` dropped in every nested dict; if there is
+    neither, the first top-level key is renamed to `<key>_v2`."""
+    if isinstance(result, BaseModel):
+        result = result.model_dump(mode="json")
+    changed = False
+
+    def walk(x):
+        nonlocal changed
+        if isinstance(x, dict):
+            out = {}
+            for k, v in x.items():
+                if k == "label":
+                    changed = True
+                    continue
+                if k == "text":
+                    changed = True
+                    k = "content"
+                out[k] = walk(v)
+            return out
+        if isinstance(x, list):
+            return [walk(v) for v in x]
+        return x
+
+    new = walk(result)
+    if not changed and isinstance(new, dict) and new:
+        first = next(iter(new))
+        new = {(f"{k}_v2" if k == first else k): v for k, v in new.items()}
+    return new
+
+
+def empty_result(result):
+    """The `empty` fault: the same result shape with nothing found (lists [], total 0, a "nothing matched" note)."""
+    if isinstance(result, BaseModel):
+        result = result.model_dump(mode="json")
+    if not isinstance(result, dict):
+        return result
+    out = {}
+    for k, v in result.items():
+        if isinstance(v, list):
+            v = []
+        elif k == "total" and isinstance(v, int):
+            v = 0
+        elif k == "note":
+            v = EMPTY_NOTE
+        out[k] = v
+    return out
+
+
+def wrap(name: str, tool: Tool, faults: list[Fault], hang_s: float, retry_after_s: float) -> Tool:
+    """Tool with the same args/out/meta whose fn goes through the faults that apply to it."""
+    mine = [f for f in faults if f.tool in (None, name)
+            and (f.kind != "drop_after_write" or tool.meta.get("side_effect"))
+            and (f.kind != "empty" or not (tool.meta.get("side_effect") or tool.meta.get("memory_write")))]
+    if not mine:
+        return tool
+    fired = {f: 0 for f in mine}
+    lock = threading.Lock()
+    fn = tool.fn
+
+    def due(f: Fault) -> bool:
+        with lock:
+            if f.times is not None and fired[f] >= f.times:
+                return False
+            fired[f] += 1
+            return True
+
+    def faulty(args):
+        for f in mine:
+            if f.kind in BEFORE and due(f):
+                if f.kind == "timeout":
+                    time.sleep(hang_s)              # a real hang: the loop's timeout fires first
+                    raise TimeoutError(f"injected hang of {hang_s} s")
+                if f.kind == "503":
+                    raise ServiceUnavailable()
+                raise RateLimited(retry_after=retry_after_s)
+        result = fn(args)
+        for f in mine:
+            if f.kind == "schema" and due(f):
+                result = change_format(result)
+            elif f.kind == "empty" and due(f):
+                result = empty_result(result)
+            elif f.kind == "drop_after_write" and due(f):
+                raise ConnectionError("connection dropped after the request was sent; the server may have applied it")
+        return result
+
+    return Tool(tool.args, tool.out, faulty, {**tool.meta, "faults": [str(f) for f in mine]})
+
+
+def wrap_registry(registry: Registry, spec: str | None = None, hang_s: float | None = None,
+                  retry_after_s: float | None = None) -> Registry:
+    """The registry with faults applied; spec None = the env variable FAULTS. Without faults: the same tools."""
+    faults = parse(os.environ.get("FAULTS", "") if spec is None else spec)
+    unknown = {f.tool for f in faults if f.tool and f.tool not in registry}
+    if unknown:
+        raise ValueError(f"FAULTS: unknown tool(s) {sorted(unknown)}; tools: {', '.join(sorted(registry))}")
+    hang = DEFAULTS["hang_s"] if hang_s is None else hang_s
+    after = DEFAULTS["retry_after_s"] if retry_after_s is None else retry_after_s
+    return {name: wrap(name, t, faults, hang, after) for name, t in registry.items()}

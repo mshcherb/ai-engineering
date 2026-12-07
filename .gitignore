@@ -35,3 +35,24 @@ data/corpus/raw/
 data/index/
 .models/
 data/corpus/chunks_fixed.jsonl
+
+# HW3 agent state: watchlist (and later memory) SQLite
+data/agent/
+
+# HW3: the CLI's feedback candidates hold the user's own questions and answers (eval candidates of a run stay
+# in its results/<tag>/ folder)
+evals/agent/feedback_candidates.jsonl
+
+# HW3 agent eval probes (not the committed first_run / final results)
+evals/agent/results/smoke/
+evals/agent/results/critic*/
+# HW3: output of the agent CI smoke (make eval-agent-ci, .github/workflows/agent-evals.yml)
+evals/agent/results/ci/
+
+# HW3: intermediate eval runs (kept: first_run, v2_write, v2_full, step1_final)
+evals/agent/results/*-rescored/
+evals/agent/results/review1_fix/
+evals/agent/results/review2_fix/
+
+# HW3: SQLite of the MCP server, built by `make mcp-db`
+data/mcp/

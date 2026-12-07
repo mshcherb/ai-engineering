@@ -9,6 +9,7 @@ access groups, a contextual header in both the vector and the BM25 text, reranki
 """
 import re
 import time
+from pathlib import Path
 
 import numpy as np
 from fastembed.rerank.cross_encoder import TextCrossEncoder
@@ -63,9 +64,20 @@ def qdrant_filter(filters: dict | None) -> models.Filter | None:
 
 
 class Retriever:
-    def __init__(self, chunk_set: str = "sections"):
+    def __init__(self, chunk_set: str = "sections", extra_chunks: list[dict] | None = None,
+                 extra_cache: Path | None = None):
+        """extra_chunks (HW3 synthetic documents) are searched together with the chunk set; their vectors
+        are cached in extra_cache, never in the chunk set's own cache. Without them nothing changes."""
         self.chunks = load_chunks(chunk_set)
         vectors = embed_chunks(self.chunks, CHUNK_SETS[chunk_set][1])
+        if extra_chunks:
+            if extra_cache is None or extra_cache == CHUNK_SETS[chunk_set][1]:
+                raise ValueError("extra_chunks need their own extra_cache path")
+            clash = {c["chunk_id"] for c in self.chunks} & {c["chunk_id"] for c in extra_chunks}
+            if clash:
+                raise ValueError(f"extra chunk ids already in {chunk_set}: {sorted(clash)}")
+            vectors = np.vstack([vectors, embed_chunks(extra_chunks, extra_cache)])
+            self.chunks = self.chunks + list(extra_chunks)
         self.collection = f"corpus_{chunk_set}"
         self.client = build_collection(self.chunks, vectors, self.collection)
         self.bm25 = BM25Okapi([tokenize(text_for_embedding(c)) for c in self.chunks])

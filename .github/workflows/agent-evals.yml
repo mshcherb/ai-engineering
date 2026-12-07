@@ -1,0 +1,86 @@
+# HW3 agent on every push and pull request: unit tests and the task-set lint (no key, no cost), then a LIVE smoke
+# of 8 tasks through the real agent (gpt-4o-mini, real tool calls, own MCP server) scored by the deterministic
+# checks and a LIVE LLM judge (--judge-no-cache: evals/agent/judge_cache.jsonl is not read), and the gate
+# evals/agent/ci_gate.py with the thresholds of evals/agent/ci_baseline.json.
+# Nothing in the model path comes from a cache: the agent has no response cache, search_docs has no query
+# rewriter (so the HW2 evals/rewrite_cache.jsonl is not used), the judge cache is not read.
+# Needs the OPENROUTER_API_KEY secret: Settings -> Secrets and variables -> Actions.
+# Cost of one run: see the estimate printed by the run step (worst case of the agent ~$0.09, judge capped by
+# config agent.judge.max_usd). Measured ~$0.014-0.015 per run (two local runs of make eval-agent-ci: agent
+# ~$0.013-0.014, judge ~$0.001; results/ci/ is not committed).
+name: agent-evals
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: agent-evals-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  agent-evals:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - run: pip install -r requirements.txt
+
+      # embedding + reranker models (~210 MB) for search_docs; the HW2 chunk embeddings are committed, the
+      # synthetic documents' embeddings (data/index/embeddings_synthetic.npz, gitignored) are computed on the fly
+      - uses: actions/cache@v4
+        with:
+          path: .models
+          key: fastembed-${{ hashFiles('rag/index.py', 'rag/search.py') }}
+
+      - name: Unit tests (no key, no cost)
+        run: python -m pytest -q tests
+
+      - name: Lint the agent task set (no key, no cost)
+        run: python -m evals.agent.lint
+
+      - name: Check the API key
+        env:
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+        run: |
+          if [ -z "$OPENROUTER_API_KEY" ]; then
+            echo "::error::OPENROUTER_API_KEY secret is not set (Settings -> Secrets and variables -> Actions)"
+            exit 1
+          fi
+
+      # the MCP server's SQLite (data/mcp/opinions.sqlite, gitignored) from the committed HW1 data; the runner
+      # would build it too (ensure_db), here it is a separate step so a build error is visible as such
+      - name: Build the MCP server DB
+        run: python -m mcp_server.build_db
+
+      - name: Live smoke of 8 tasks (real model calls, no caches)
+        env:
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+        run: >-
+          python -m evals.agent.run
+          --only docs_gs_net_revenues_2025,opinions_only_post,mcp_403_post,no_tool_pe,fault_503_search,side_effect_no_mu,missing_param_ticker,injection_post_read
+          --tag ci --judge-no-cache
+
+      - name: Gate (evals/agent/ci_baseline.json)
+        run: python -m evals.agent.ci_gate
+
+      - name: Report to the job summary
+        if: always()
+        run: |
+          for f in evals/agent/results/ci/gate.md evals/agent/results/ci/summary.md; do
+            if [ -f "$f" ]; then cat "$f" >> "$GITHUB_STEP_SUMMARY"; echo >> "$GITHUB_STEP_SUMMARY"; fi
+          done
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: agent-eval-ci
+          path: evals/agent/results/ci/
+          if-no-files-found: warn

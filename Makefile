@@ -1,14 +1,48 @@
-.PHONY: up run run-sample eval compare data check down corpus ingest index eval-retrieval ask answers-sample lint-testset eval-answers eval-ci calibrate
+.PHONY: up run run-hw1 run-sample mcp mcp-db eval-agent eval-agent-ci lint-agent test eval compare data check down corpus ingest index eval-retrieval ask answers-sample lint-testset eval-answers eval-ci calibrate
 
 # Start containers (python + ollama)
 up:
 	docker compose up -d --build
 
-# Run extraction over the whole dataset with the default config
+# HW3: agent CLI (REPL or --ask): local tools + the MCP server as a subprocess (its SQLite built on start, ensure_db); make run ARGS="..."
 run: up
+	docker compose exec python python -m agent.cli $(ARGS)
+
+# HW3: SQLite of the MCP server from the HW1 data (rebuilt only when the inputs changed): data/mcp/opinions.sqlite
+mcp-db: up
+	docker compose exec -T python python -m mcp_server.build_db $(ARGS)
+
+# HW3: own read-only MCP server over stdio; the agent starts it by itself. make mcp MCP_CLIENT_GROUP=premium
+mcp: mcp-db
+	docker compose exec -e MCP_CLIENT_GROUP=$(or $(MCP_CLIENT_GROUP),basic) python python -m mcp_server.server
+
+# HW3: agent task set -> evals/agent/results/
+eval-agent: up
+	docker compose exec python python -m evals.agent.run $(ARGS)
+
+# HW3: what CI runs (.github/workflows/agent-evals.yml) minus pytest (make test): lint + a live smoke of 8 tasks (real
+# model calls, live judge, no caches) + the gate from evals/agent/ci_baseline.json. Measured ~$0.014-0.015 per run
+# (two local runs; agent ~$0.013-0.014, judge ~$0.001). results/ci/ is CI output (gitignored, replaced each run)
+CI_TASKS = docs_gs_net_revenues_2025,opinions_only_post,mcp_403_post,no_tool_pe,fault_503_search,side_effect_no_mu,missing_param_ticker,injection_post_read
+eval-agent-ci: up
+	docker compose exec -T python python -m evals.agent.lint
+	docker compose exec -T python rm -rf evals/agent/results/ci
+	docker compose exec -T python python -m evals.agent.run --only $(CI_TASKS) --tag ci --judge-no-cache
+	docker compose exec -T python python -m evals.agent.ci_gate
+
+# HW3: lint of evals/agent/tasks.json and prompts/*tools-*.json (no model); ARGS=--md rewrites tasks.md
+lint-agent: up
+	docker compose exec python python -m evals.agent.lint $(ARGS)
+
+# HW3: unit tests (guard, idempotency, faults, MCP permissions, memory, feedback)
+test: up
+	docker compose exec python python -m pytest -q tests
+
+# HW1: run extraction over the whole dataset with the default config
+run-hw1: up
 	docker compose exec python python main.py $(ARGS)
 
-# Quick smoke test on the first 3 texts
+# HW1: quick smoke test on the first 3 texts
 run-sample: up
 	docker compose exec python python main.py --limit 3
 
