@@ -2,6 +2,7 @@
 from fastapi import APIRouter, Depends, Request
 
 from api.deps import ApiError, get_llm, get_redis, get_service, get_settings, require_key
+from api.limits import Limiter
 from api.schemas import AskRequest, AskResponse, Usage
 from api.sessions import SessionStore
 
@@ -22,7 +23,9 @@ async def ask(body: AskRequest, request: Request, key_id: str = Depends(require_
         raise ApiError(503, "not_ready", f"the service is not ready ({why})", retry)
     trace_id = request.state.trace_id
     store = SessionStore(rds, settings.session.ttl_s, settings.session.lock_ttl_ms)
-    trace = await service.handle(body.question, key_id, trace_id, llm, store=store, session_id=body.session_id)
+    limiter = Limiter(rds, settings)
+    trace = await service.handle(body.question, key_id, trace_id, llm, store=store, session_id=body.session_id,
+                                 limiter=limiter)
     if str(trace.get("stop") or "").startswith("llm_error"):   # both runs failed (fallback / stale cache: 3b, A9)
         raise ApiError(503, "model_unavailable", MODEL_UNAVAILABLE, retry)
     return to_response(trace, trace_id)

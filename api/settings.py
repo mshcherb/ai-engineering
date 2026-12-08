@@ -45,6 +45,21 @@ class SessionSettings(BaseModel):
     lock_ttl_ms: int = Field(120_000, gt=0)     # ae:sess:{sid}:lock (SET NX PX): never a lock without expiry
 
 
+class RateLimitSettings(BaseModel):
+    """config.yaml api.rate_limit: requests per API key per minute (api.limits, ae:rl:*)."""
+    model_config = ConfigDict(extra="forbid")
+
+    per_minute: int = Field(30, gt=0)
+
+
+class BudgetSettings(BaseModel):
+    """config.yaml api.budget: daily spend per API key (api.limits, ae:budget:*), day in api.timezone."""
+    model_config = ConfigDict(extra="forbid")
+
+    daily_usd: float = Field(1.0, gt=0)
+    daily_tokens: int = Field(2_000_000, gt=0)
+
+
 class Settings(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -58,6 +73,8 @@ class Settings(BaseModel):
     warm_index: bool = True
     redis_timeout_s: float = Field(2.0, gt=0)
     session: SessionSettings = Field(default_factory=SessionSettings)
+    rate_limit: RateLimitSettings = Field(default_factory=RateLimitSettings)
+    budget: BudgetSettings = Field(default_factory=BudgetSettings)
     watchlist_db: str | None = None     # None = config agent.watchlist_db
     memory_db: str | None = None        # None = config agent.memory.db
     # env
