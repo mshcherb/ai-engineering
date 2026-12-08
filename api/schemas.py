@@ -64,6 +64,9 @@ class AskResponse(Strict):
     pending_actions: list[PendingAction] = Field(default_factory=list)  # all of them (several distinct calls)
     fallback: Literal["backup"] | None = None   # "backup": the primary model failed, the backup run answered
     degraded: bool = False          # both models down: the stale copy of a cached answer (X-Degraded: stale-cache)
+    # the output check (guardrails.output): prompt_leak, raw_tool_output, empty_answer, answer_truncated,
+    # dangling_labels, claimed_action_not_done ([] = nothing to say)
+    warnings: list[str] = Field(default_factory=list)
 
 
 class ConfirmRequest(Strict):
@@ -103,7 +106,8 @@ def to_response(trace: dict, trace_id: str) -> AskResponse:
                     tokens_out=trace.get("tokens_out", 0), cached_tokens=trace.get("cached_tokens", 0),
                     usd=trace.get("usd", 0.0), usd_real=trace.get("usd_real")),
         pending_action=(trace.get("pending") or [None])[0], pending_actions=trace.get("pending") or [],
-        fallback=trace.get("fallback"), degraded=bool(trace.get("degraded")))
+        fallback=trace.get("fallback"), degraded=bool(trace.get("degraded")),
+        warnings=list(trace.get("warnings") or []))
 
 
 class JobAccepted(Strict):

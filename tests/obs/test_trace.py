@@ -6,7 +6,7 @@ request = one trace_id (uuid4 hex, the X-Trace-Id header and the response's trac
 stages, the model calls, the tool calls, the search stages (in the tool executor thread, via copy_context), the
 document guardrail, the request summary; and for /v1/jobs the worker's spans under the same trace_id (job args).
 The model is FakeLLM; the retriever of search_docs is a fake that fills the `timings` dict like rag.search does.
-B3 (guardrails.output) is not there yet: no guardrail.output stage is expected.
+B3: the output check (guardrails.output) is one guardrail.output span per finished turn.
 """
 import asyncio
 import json
@@ -120,9 +120,9 @@ async def test_stages_present(settings, redis_fake, trace_file, fake_search):
     assert r.status_code == 200, r.text
     st = by_stage(spans_of(trace_file, r.headers["X-Trace-Id"]))
     for stage in ("api", "auth", "guardrail.input", "limits", "cache", "session", "model", "tool",
-                  *SEARCH_STAGES, "guardrail.document", "request"):
+                  *SEARCH_STAGES, "guardrail.document", "guardrail.output", "request"):
         assert stage in st, f"no {stage} span: {sorted(st)}"
-    assert "guardrail.output" not in st                 # B3 is not there yet
+    assert len(st["guardrail.output"]) == 1 and st["guardrail.output"][0]["status"] == "ok"     # B3
     assert len(st["model"]) == 2 and len(st["tool"]) == 1
     for m in st["model"]:
         assert {"run", "model", "tokens_in", "tokens_out", "cached_tokens", "usd_config", "usd_real", "fallback",

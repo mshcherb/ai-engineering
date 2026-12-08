@@ -61,8 +61,8 @@ FAMILIES: dict[str, tuple[str, str, tuple | None]] = {
     "ae_llm_responses_total": ("counter", "Model call attempts by run and status=ok|429|5xx|timeout|conn|error",
                                None),
     "ae_llm_fallback_total": ("counter", "Switches from the primary run to the backup run", None),
-    "ae_guardrail_blocks_total": ("counter", "Guardrail hits by stage=input (blocked) | document (annotated) and "
-                                  "rule", None),
+    "ae_guardrail_blocks_total": ("counter", "Guardrail hits by stage=input (blocked) | document (annotated) | "
+                                  "output (answer replaced, cut or flagged) and rule", None),
     "ae_pii_masked_total": ("counter", "PII masks put in by type (input, tool results, answer)", None),
     "ae_answers_total": ("counter", "Answers by kind=answer|dont_know|partial|degraded|error (dont_know share = "
                          "dont_know / sum)", None),

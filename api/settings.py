@@ -88,6 +88,7 @@ class Settings(BaseModel):
 
     # config.yaml `api:`
     max_question_chars: int = Field(2000, gt=0)
+    answer_max_chars: int = Field(8000, gt=0)   # guardrails.output: a longer answer is cut (answer_truncated)
     timezone: str = "Europe/Kyiv"
     retry_after_s: int = Field(30, gt=0)
     autonomy: Literal["read_only", "confirm"] = "confirm"   # no "auto" in the API: a person confirms side effects

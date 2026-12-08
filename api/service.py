@@ -58,7 +58,14 @@ Metrics (3b B6, plan §2.5): the stages note what the request metrics need into 
 limit_rejected = rate | budget, answer_kind = obs.metrics.answer_kind); the document guardrail counts its hits
 (ae_guardrail_blocks_total{stage="document"}); the root (API middleware / worker) records and flushes them
 (obs.metrics.finish), then the alert is evaluated (B7).
-Later steps slot in here, in this order (plan §1.2): output guardrails (3b).
+Output check (3b B3, plan §2.9 "Выход", §1.2): _turn runs guardrails.output.check on the final answer of every
+turn that did not end in llm_error, BEFORE note_turn, the session save, the cache write and the response (JSON, job
+result, SSE tokens): the checked answer replaces the raw one in the trace and in the session history (what the
+model sees next turn); trace["warnings"] -> AskResponse.warnings; one `guardrail.output` span (status ok | flagged |
+replaced, attrs rules / warnings), ae_guardrail_blocks_total{stage="output", rule} per rule, the request summary's
+output_rules. A turn with any output rule fired is not cached (uncacheable_reason "output guardrail").
+SSE meta before the first save (3a deferred item): run(before_save=...) awaits the route's hook (meta sent, or the
+client gone, or a timeout) before the session save, so the client has the session_id before it can be used.
 """
 import asyncio
 import json
@@ -74,7 +81,7 @@ from agent.loop import aexecute, arun_turn
 from api.deps import ApiError
 from api.schemas import AskResponse, to_response
 from api.sessions import SessionRecord
-from guardrails import injection, pii
+from guardrails import injection, output, pii
 from obs import metrics as obs_metrics
 from obs import trace as obs_trace
 
@@ -107,6 +114,8 @@ def uncacheable_reason(trace: dict) -> str | None:
         return "side effect"
     if trace.get("memory_writes"):
         return "memory write"
+    if trace.get("output_rules"):               # B3: the output check changed or flagged the answer
+        return "output guardrail"
     if any(c.get("error_kind") in FAILED_TOOL_KINDS for c in trace.get("tool_calls") or []):
         return "tool failed"
     return None
@@ -302,10 +311,11 @@ class AgentService:
         return turn
 
     async def run(self, turn: PreparedTurn, llm, hooks: dict | None = None,
-                  trace_extra: dict | None = None) -> dict:
-        """The turn of a prepared (not hit) request, then the after-turn work (session save, cache write, budget
-        charge); the session lock is released in `finally`, also when the task is cancelled (SSE client gone).
-        trace_extra: fields merged into the trace before the after-turn work (the SSE route's TTFT)."""
+                  trace_extra: dict | None = None, before_save=None) -> dict:
+        """The turn of a prepared (not hit) request (its answer output-checked), then the after-turn work (session
+        save, cache write, budget charge); the session lock is released in `finally`, also when the task is
+        cancelled (SSE client gone). trace_extra: fields merged into the trace before the after-turn work.
+        before_save: an async callable awaited before the session save (the SSE route: until `meta` is sent)."""
         if turn.hit is not None:
             raise ValueError("a cache hit has no turn to run")
         live: dict = {}                     # live["trace"]: the turn's running totals (agent.loop arun_agent)
@@ -317,6 +327,8 @@ class AgentService:
             if trace_extra:
                 trace.update(trace_extra)
             note_turn(trace, turn)
+            if before_save is not None:
+                await before_save()
             await self._after_turn(turn.store, turn.session, trace, cache=turn.cache, parts=turn.parts,
                                    token=turn.lock_token)
             if str(trace.get("stop") or "").startswith("llm_error"):
@@ -539,6 +551,35 @@ class AgentService:
         if isinstance(trace.get("answer"), str):        # output: masked (B3 re-checks it)
             trace["answer"] = pii.mask_obj(trace["answer"], counts)
         trace = pii.mask_obj(trace)                     # steps, messages, ...: what B5 emits holds masks only
+        if not str(trace.get("stop") or "").startswith("llm_error"):   # that answer never goes out
+            self._check_output(session, trace, system, counts)
         trace["pii_counts"], trace["pii_types"] = counts, sorted(counts)
         trace["trace_id"] = trace_id
         return trace
+
+    def _check_output(self, session, trace: dict, system: str, counts: dict) -> None:
+        """B3: guardrails.output.check on the turn's answer (one guardrail.output span, metrics, summary); the
+        checked answer replaces the raw one in the trace (answer, the last model step and message) and in the
+        session history, before anything is saved, cached or sent."""
+        raw = trace.get("answer")
+        with obs_trace.span("guardrail.output") as sp:
+            res = output.check(raw, system_prompt=system, max_chars=self.runtime.settings.answer_max_chars,
+                               dangling=(trace.get("citations") or {}).get("dangling") or [],
+                               side_effect_attempts=trace.get("side_effect_attempts") or [])
+            sp.attrs.update(rules=list(res.rules), warnings=list(res.warnings))
+            sp.status = "replaced" if res.replaced else ("flagged" if res.rules else "ok")
+        pii.add_counts(counts, res.pii)
+        trace["answer"], trace["warnings"] = res.answer, list(res.warnings)
+        if res.rules:
+            trace["output_rules"] = list(res.rules)
+            obs_trace.note(output_rules=list(res.rules))
+            log.warning("output check: rules %s (trace_id %s)", ",".join(res.rules), trace.get("trace_id"))
+        for rule in res.rules:
+            obs_metrics.inc("ae_guardrail_blocks_total", stage="output", rule=rule)
+        if res.answer == raw or not raw:
+            return
+        for holder in (trace.get("messages") or [])[-1:] + (trace.get("steps") or [])[-1:]:
+            if isinstance(holder, dict) and holder.get("content") == raw:
+                holder["content"] = res.answer
+        if session.history and session.history[-1].get("role") == "assistant":    # this turn's answer
+            session.history[-1]["content"] = res.answer

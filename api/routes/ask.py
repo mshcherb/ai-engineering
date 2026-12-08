@@ -11,23 +11,34 @@ The stream runs the same pipeline (AgentService.prepare + run = handle). Everyth
 (401 key, 422 body / length, 503 not ready / Redis, 429 rate / budget, 404 / 409 session) and the cache lookup
 happen BEFORE the response starts, so they stay ErrorBody JSON and X-Cache is a header. Then 200
 text/event-stream, one `event: <name>` + one `data: <json>` line per event, blank-line separated:
-    meta     {trace_id, session_id, cache}; the TTFT of the event ends here (plan §2.11)
-    step     one per model step / tool call (agent.loop hooks: names and statuses, never a tool's output)
-    token    {"text": piece} of the final answer; joined == done.answer. The TTFT of the token ends at the first
-    done     the AskResponse fields (fallback, degraded included) + "warnings": [..]
+    meta     {trace_id, session_id, cache}; ttft_event ends here (plan §2.11)
+    step     one per model step / tool call, live (agent.loop hooks: names and statuses, never a tool's output)
+    token    {"text": piece} of the CHECKED final answer, in small pieces (TOKEN_CHARS); joined == done.answer.
+             ttft_token ends at the first one
+    done     the AskResponse fields (fallback, degraded, warnings included); a stale answer adds its own warning
     error    instead of done: {error, message, retry_after}; both models down and no stale copy, or the primary's
              stream broke after its first piece (§2.7 item 4: no switch then) -> model_unavailable
-The turn is started as a task before the response (StreamedTurn) and feeds an asyncio.Queue through the hooks; the
-after-turn work (session save, cache write, budget charge, unlock) is the service's, as for /v1/ask. When the client
-goes away the turn is NOT cancelled (the tokens are spent; the budget, session and cache must stay consistent): its
-events are dropped and it finishes detached, held in app.state.turn_tasks; only app shutdown cancels it (after
-SHUTDOWN_TURNS_S, drain_turns). Partial answers (a limit) and cache hits are sent as one token.
-trace["ttft_event_ms"] / trace["ttft_token_ms"]: ms since the request came in (request.state.t0), for the
-observability of 3b.
+Output check (B3, user decision at pause 2, variant A): nothing unchecked reaches the client. The model's pieces
+(on_delta) are only counted here, never sent; the turn's answer is checked whole by guardrails.output inside
+AgentService.run (before the session save and the cache write), and only then sent as token events. So
+ttft_token = time to the first token of the checked text. The fallback's "first token" (B8: before it -> backup
+run, after it -> error) is the primary model's first piece to the server, which the client does not see
+(guardrails.output docstring).
+TTFT (plan §2.11, D17): ttft_event_ms (meta sent) and ttft_token_ms (first checked token sent), ms since the request
+came in (request.state.t0), noted into the request summary when they happen (obs.trace `request` span ->
+ae_ttft_seconds{kind=event|token}); also for a cache hit and a stale answer.
+Order (3a deferred): the turn's session save waits until `meta` (with the session_id) was sent, or the client left,
+or META_WAIT_S passed (a body never iterated): StreamedTurn.wait_meta is run()'s before_save.
+The turn is started as a task before the response (StreamedTurn) and feeds an asyncio.Queue with its step events;
+the after-turn work (session save, cache write, budget charge, unlock) is the service's, as for /v1/ask. When the
+client goes away the turn is NOT cancelled (the tokens are spent; the budget, session and cache must stay
+consistent): its events are dropped and it finishes detached, held in app.state.turn_tasks; only app shutdown
+cancels it (after SHUTDOWN_TURNS_S, drain_turns).
 """
 import asyncio
 import json
 import logging
+import re
 import time
 
 from fastapi import APIRouter, Depends, Request, Response
@@ -41,6 +52,7 @@ from api.pending import PendingStore
 from api.schemas import AskRequest, AskResponse, to_response
 from api.sessions import SessionStore
 from obs import metrics as obs_metrics
+from obs import trace as obs_trace
 
 router = APIRouter()
 log = logging.getLogger("api")
@@ -49,6 +61,9 @@ MODEL_UNAVAILABLE = "Сервіс моделі тимчасово недосту
 STORAGE_UNAVAILABLE = "storage temporarily unavailable, retry later"
 SHUTDOWN_TURNS_S = 5.0         # app shutdown: how long detached stream turns may still run
 SSE_HEADERS = {"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
+TOKEN_CHARS = 32               # at most this many characters per token event (a longer word is split)
+META_WAIT_S = 5.0              # the session save waits at most this long for `meta` to be sent
+PIECE = re.compile(r"\s*\S+|\s+")
 
 
 def precheck(body: AskRequest, request: Request, settings) -> None:
@@ -105,7 +120,7 @@ async def ask_stream(body: AskRequest, request: Request, key_id: str = Depends(r
     turn = await service.prepare(body.question, key_id, trace_id, session_id=body.session_id,
                                  no_cache=body.no_cache, **stores(rds, settings))
     if turn.hit is not None:
-        events = hit_events(turn)
+        events = hit_events(turn, t0)
     else:
         events = turn_events(start_turn(request.app, service, turn, llm, t0, rds), turn, settings)
     return StreamingResponse(events, media_type="text/event-stream",
@@ -114,32 +129,41 @@ async def ask_stream(body: AskRequest, request: Request, key_id: str = Depends(r
 
 class StreamedTurn:
     """The turn of one SSE request, started as a task BEFORE the response (so it runs, and frees its session lock,
-    even if the body is never iterated). Its hooks feed `queue` while somebody listens; after a disconnect the
-    events are dropped and the task runs on to the end (session save, cache write, budget charge, unlock: the
-    tokens are spent anyway). The task is held in app.state.turn_tasks until it is done (the lifespan waits for
-    or cancels the remaining ones at shutdown)."""
+    even if the body is never iterated). Its step events feed `queue` while somebody listens; after a disconnect
+    the events are dropped and the task runs on to the end (session save, cache write, budget charge, unlock: the
+    tokens are spent anyway). The model's text pieces are NOT sent (B3 variant A): only counted; the checked answer
+    is sent by turn_events. The task is held in app.state.turn_tasks until it is done (the lifespan waits for or
+    cancels the remaining ones at shutdown)."""
 
     def __init__(self, t0: float):
         self.t0 = t0
         self.queue: asyncio.Queue = asyncio.Queue()
         self.timing = {"ttft_event_ms": None, "ttft_token_ms": None}
-        self.streamed: list[str] = []
+        self.model_pieces = 0                           # pieces the model streamed to the server (never sent)
+        self.meta_sent = asyncio.Event()                # meta went out, or the client is gone
         self.listening = True
         self.task: asyncio.Task | None = None
 
     def ms(self) -> float:
         return round((time.perf_counter() - self.t0) * 1000, 1)
 
+    def mark(self, kind: str) -> None:
+        """ttft_{kind}_ms (event | token) once, into the request summary (request span, ae_ttft_seconds)."""
+        mark_ttft(self.timing, kind, self.t0)
+
     def on_event(self, name: str, data: dict) -> None:
         if self.listening:
             self.queue.put_nowait(("step", data))
 
     def on_delta(self, piece: str) -> None:
-        if self.timing["ttft_token_ms"] is None:
-            self.timing["ttft_token_ms"] = self.ms()
-        if self.listening:
-            self.streamed.append(piece)
-            self.queue.put_nowait(("token", {"text": piece}))
+        self.model_pieces += 1                          # buffered by the loop; the client gets the checked text
+
+    async def wait_meta(self) -> None:
+        """run()'s before_save: the session is saved only after `meta` (its session_id) was sent."""
+        try:
+            await asyncio.wait_for(self.meta_sent.wait(), META_WAIT_S)
+        except TimeoutError:
+            log.warning("stream: meta not sent within %.1f s; the session is saved anyway", META_WAIT_S)
 
     def finished(self, task: asyncio.Task) -> None:
         if self.listening:
@@ -149,12 +173,35 @@ class StreamedTurn:
             log.error("detached stream turn failed: %s: %s", type(e).__name__, e, exc_info=e)
 
 
+def mark_ttft(timing: dict, kind: str, t0: float) -> None:
+    key = f"ttft_{kind}_ms"
+    if timing.get(key) is None:
+        timing[key] = round((time.perf_counter() - t0) * 1000, 1)
+        obs_trace.note(**{key: timing[key]})
+
+
+def pieces(text: str, size: int = TOKEN_CHARS) -> list[str]:
+    """The text in pieces of at most `size` characters, cut between words where possible; "".join == text."""
+    out, cur = [], ""
+    for w in PIECE.findall(text or ""):
+        if cur and len(cur) + len(w) > size:
+            out.append(cur)
+            cur = ""
+        while len(w) > size:
+            out.append(w[:size])
+            w = w[size:]
+        cur += w
+    if cur:
+        out.append(cur)
+    return out
+
+
 async def run_detachable(service, turn, llm, st: StreamedTurn, rds) -> dict:
     """service.run, then the metrics the turn recorded after its request was already measured (a detached turn
     whose client left; obs.metrics.flush_late: a no-op while the request is still open)."""
     try:
         return await service.run(turn, llm, hooks={"on_event": st.on_event, "on_delta": st.on_delta},
-                                 trace_extra=st.timing)
+                                 before_save=st.wait_meta)
     finally:
         await obs_metrics.flush_late(rds)
 
@@ -178,24 +225,39 @@ def meta(turn) -> str:
     return sse("meta", {"trace_id": turn.trace_id, "session_id": turn.session_id, "cache": turn.cache_label})
 
 
-def done(response: AskResponse, warnings: list[str]) -> str:
-    return sse("done", {**response.model_dump(), "warnings": warnings})
+def done(response: AskResponse, extra: list[str] | None = None) -> str:
+    data = response.model_dump()
+    data["warnings"] = [*data.get("warnings", []), *(extra or [])]
+    return sse("done", data)
 
 
-async def hit_events(turn):
-    """A cache hit: the cached answer as one token; the model is not called."""
+def tokens(text: str, timing: dict, t0: float):
+    """The token events of a checked answer; ttft_token is marked when the first one is handed out."""
+    for i, piece in enumerate(pieces(text)):
+        if i == 0:
+            mark_ttft(timing, "token", t0)
+        yield sse("token", {"text": piece})
+
+
+async def hit_events(turn, t0: float):
+    """A cache hit: the cached (checked when it was written) answer as token events; the model is not called."""
+    timing: dict = {}
     response = AskResponse.model_validate(turn.hit["response"])
     yield meta(turn)
-    yield sse("token", {"text": response.answer})
-    yield done(response, [])
+    mark_ttft(timing, "event", t0)
+    for event in tokens(response.answer, timing, t0):
+        yield event
+    yield done(response)
 
 
 async def turn_events(st: StreamedTurn, turn, settings):
-    """meta, then the step / token events of the running turn, then done or error. If the client goes away (the
-    generator is closed or cancelled) the turn is NOT cancelled: it is detached and finishes on its own."""
+    """meta, then the live step events of the running turn, then the checked answer as token events and done (or
+    error). If the client goes away (the generator is closed or cancelled) the turn is NOT cancelled: it is
+    detached and finishes on its own."""
     try:
         yield meta(turn)
-        st.timing["ttft_event_ms"] = st.ms()
+        st.mark("event")
+        st.meta_sent.set()                                      # the turn may save the session now
         while (item := await st.queue.get()) is not None:
             yield sse(*item)
         try:
@@ -212,27 +274,23 @@ async def turn_events(st: StreamedTurn, turn, settings):
             log.exception("unhandled error in the stream (trace_id %s)", turn.trace_id)
             yield sse("error", {"error": "internal_error", "message": "internal error", "retry_after": None})
             return
-        if trace.get("cache") == "stale":                      # both models down: the stale copy, as one token
+        if trace.get("cache") == "stale":                      # both models down: the stale copy
             response = AskResponse.model_validate(trace["response"])
-            yield sse("token", {"text": response.answer})
+            for event in tokens(response.answer, st.timing, st.t0):
+                yield event
             yield done(response, ["both models are unavailable: this is an earlier cached answer"])
             return
-        trace["ttft_event_ms"] = st.timing["ttft_event_ms"]    # the turn may have ended before meta went out
         if str(trace.get("stop") or "").startswith("llm_error"):   # both runs failed (backup tried), no stale copy
             yield sse("error", {"error": "model_unavailable", "message": MODEL_UNAVAILABLE,
                                 "retry_after": settings.retry_after_s})
             return
-        response = to_response(trace, turn.trace_id)
-        warnings = []
-        if not st.streamed:                                     # a partial answer (final_call / code): one token
-            trace["ttft_token_ms"] = st.ms()
-            yield sse("token", {"text": response.answer})
-        elif "".join(st.streamed) != response.answer:           # agent.loop guarantees equality; never silent
-            log.error("streamed text differs from the answer (trace_id %s)", turn.trace_id)
-            warnings.append("the streamed text differs from the final answer; the answer in this event is final")
-        yield done(response, warnings)
+        response = to_response(trace, turn.trace_id)            # the answer passed guardrails.output in run()
+        for event in tokens(response.answer, st.timing, st.t0):
+            yield event
+        yield done(response)
     finally:
         st.listening = False                                    # client gone: drop further events, keep the turn
+        st.meta_sent.set()
         if not st.task.done():
             log.info("stream client left (trace_id %s): the turn finishes detached", turn.trace_id)
 
