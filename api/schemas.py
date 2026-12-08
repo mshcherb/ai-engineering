@@ -16,6 +16,7 @@ class AskRequest(Strict):
     question: StrictStr = Field(min_length=1, description="the user's question")
     session_id: StrictStr | None = Field(None, pattern=SESSION_ID_PATTERN,
                                          description="continue this session of the same key; absent = a new one")
+    no_cache: bool = Field(False, description="neither read nor write the response cache (benchmarks, alert demo)")
 
     @field_validator("question")
     @classmethod
@@ -49,3 +50,15 @@ class ErrorBody(Strict):
     error: str                      # machine code: invalid_request, unauthorized, not_found, unavailable, ...
     message: str
     trace_id: str | None = None
+
+
+def to_response(trace: dict, trace_id: str) -> AskResponse:
+    """The JSON answer of one finished turn (the HW3 trace with session_id / user_turn_id)."""
+    stop = trace.get("stop")
+    return AskResponse(
+        answer=trace["answer"] or "", session_id=trace["session_id"], trace_id=trace_id,
+        user_turn_id=trace["user_turn_id"], stop=None if stop == "answer" else stop,
+        partial=bool(trace.get("partial")), check_note=trace.get("check_note") or "",
+        usage=Usage(steps=len(trace.get("steps") or []), tokens_in=trace.get("tokens_in", 0),
+                    tokens_out=trace.get("tokens_out", 0), cached_tokens=trace.get("cached_tokens", 0),
+                    usd=trace.get("usd", 0.0), usd_real=trace.get("usd_real")))

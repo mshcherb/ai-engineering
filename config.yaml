@@ -177,3 +177,9 @@ api:
   budget:                       # per API key per day (midnight in api.timezone); 429 budget_exhausted
     daily_usd: 1.0              # refused when spent + agent.limits.max_usd (one turn's reserve) would exceed it
     daily_tokens: 2000000       # refused once input + output tokens of the day reach it
+  cache:                        # response cache (api.cache): only a cacheable first turn of a new session
+    ttl_s: 86400                # ae:cache:v1:{hash}: a normal hit (X-Cache: hit)
+    stale_ttl_s: 604800         # ae:stale:v1:{hash}: 7 days, read only when the model is down (degradation, 3b)
+
+guardrails:                     # HW4 input / output guardrails (PII masks, injection checks; filled in 3b)
+  version: 1                    # part of the response cache key: a rule change invalidates cached answers

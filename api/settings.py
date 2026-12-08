@@ -60,6 +60,14 @@ class BudgetSettings(BaseModel):
     daily_tokens: int = Field(2_000_000, gt=0)
 
 
+class CacheSettings(BaseModel):
+    """config.yaml api.cache: the response cache (api.cache, ae:cache:v1:* / ae:stale:v1:*)."""
+    model_config = ConfigDict(extra="forbid")
+
+    ttl_s: int = Field(86400, gt=0)             # the fresh copy: a normal hit
+    stale_ttl_s: int = Field(604800, gt=0)      # the stale copy: degradation only (D6)
+
+
 class Settings(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -75,6 +83,7 @@ class Settings(BaseModel):
     session: SessionSettings = Field(default_factory=SessionSettings)
     rate_limit: RateLimitSettings = Field(default_factory=RateLimitSettings)
     budget: BudgetSettings = Field(default_factory=BudgetSettings)
+    cache: CacheSettings = Field(default_factory=CacheSettings)
     watchlist_db: str | None = None     # None = config agent.watchlist_db
     memory_db: str | None = None        # None = config agent.memory.db
     # env

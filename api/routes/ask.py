@@ -1,9 +1,13 @@
-"""POST /v1/ask: one question -> one answer (JSON). The streaming variant (SSE) comes in A10."""
-from fastapi import APIRouter, Depends, Request
+"""POST /v1/ask: one question -> one answer (JSON). The streaming variant (SSE) comes in A10.
 
+X-Cache on every 200: hit (answered from the response cache, the model not called), miss (looked up, not found)
+or bypass (not looked up: a session turn, PII, faults, no_cache, ...)."""
+from fastapi import APIRouter, Depends, Request, Response
+
+from api.cache import ResponseCache
 from api.deps import ApiError, get_llm, get_redis, get_service, get_settings, require_key
 from api.limits import Limiter
-from api.schemas import AskRequest, AskResponse, Usage
+from api.schemas import AskRequest, AskResponse, to_response
 from api.sessions import SessionStore
 
 router = APIRouter()
@@ -12,7 +16,7 @@ MODEL_UNAVAILABLE = "Сервіс моделі тимчасово недосту
 
 
 @router.post("/v1/ask", response_model=AskResponse)
-async def ask(body: AskRequest, request: Request, key_id: str = Depends(require_key),
+async def ask(body: AskRequest, request: Request, response: Response, key_id: str = Depends(require_key),
               settings=Depends(get_settings), llm=Depends(get_llm), service=Depends(get_service),
               rds=Depends(get_redis)) -> AskResponse:
     retry = {"Retry-After": str(settings.retry_after_s)}
@@ -24,19 +28,13 @@ async def ask(body: AskRequest, request: Request, key_id: str = Depends(require_
     trace_id = request.state.trace_id
     store = SessionStore(rds, settings.session.ttl_s, settings.session.lock_ttl_ms)
     limiter = Limiter(rds, settings)
+    cache = ResponseCache(rds, settings.cache.ttl_s, settings.cache.stale_ttl_s)
     trace = await service.handle(body.question, key_id, trace_id, llm, store=store, session_id=body.session_id,
-                                 limiter=limiter)
-    if str(trace.get("stop") or "").startswith("llm_error"):   # both runs failed (fallback / stale cache: 3b, A9)
+                                 limiter=limiter, cache=cache, no_cache=body.no_cache)
+    if trace.get("cache") == "hit":
+        response.headers["X-Cache"] = "hit"
+        return AskResponse.model_validate(trace["response"])
+    if str(trace.get("stop") or "").startswith("llm_error"):   # both runs failed (fallback / stale cache: 3b)
         raise ApiError(503, "model_unavailable", MODEL_UNAVAILABLE, retry)
+    response.headers["X-Cache"] = trace.get("cache") or "bypass"
     return to_response(trace, trace_id)
-
-
-def to_response(trace: dict, trace_id: str) -> AskResponse:
-    stop = trace.get("stop")
-    return AskResponse(
-        answer=trace["answer"] or "", session_id=trace["session_id"], trace_id=trace_id,
-        user_turn_id=trace["user_turn_id"], stop=None if stop == "answer" else stop,
-        partial=bool(trace.get("partial")), check_note=trace.get("check_note") or "",
-        usage=Usage(steps=len(trace.get("steps") or []), tokens_in=trace.get("tokens_in", 0),
-                    tokens_out=trace.get("tokens_out", 0), cached_tokens=trace.get("cached_tokens", 0),
-                    usd=trace.get("usd", 0.0), usd_real=trace.get("usd_real")))

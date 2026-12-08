@@ -76,8 +76,8 @@ def limit_settings(tmp_path, per_minute=100, daily_usd=10.0, daily_tokens=10_000
                          budget={"daily_usd": daily_usd, "daily_tokens": daily_tokens})
 
 
-async def ask(client, question="Що пишуть про NVDA?", key=API_KEY):
-    return await client.post("/v1/ask", json={"question": question}, headers={"X-API-Key": key})
+async def ask(client, question="Що пишуть про NVDA?", key=API_KEY, **extra):
+    return await client.post("/v1/ask", json={"question": question, **extra}, headers={"X-API-Key": key})
 
 
 def error_of(r) -> str:
@@ -106,21 +106,42 @@ async def test_rate_limit_429_retry_after(tmp_path, openai_fake, redis_fake, llm
     s = limit_settings(tmp_path, per_minute=2)
     async with running(make_app(s, redis=redis_fake, llm=llm)) as client:
         for _ in range(2):
-            r = await ask(client)
+            r = await ask(client, no_cache=True)
             assert r.status_code == 200, r.text
         assert len(llm.calls) == 2
 
-        r = await ask(client)
+        r = await ask(client, no_cache=True)
         assert r.status_code == 429, r.text
         assert error_of(r) == "rate_limited"
         assert r.headers["Retry-After"] == str(RATE_RETRY)
         assert r.headers.get("X-Trace-Id")
         assert len(llm.calls) == 2                      # the model is not called on 429
 
-        r = await ask(client, key=OTHER_KEY)            # the limit is per key_id
+        r = await ask(client, key=OTHER_KEY, no_cache=True)            # the limit is per key_id
         assert r.status_code == 200, r.text
         assert len(llm.calls) == 3
 
+
+async def test_repeat_loop_hits_429(tmp_path, openai_fake, redis_fake, llm, frozen):
+    """One client repeating the same request (A9 cache in place): the first is a miss, the next ones are cache hits
+    (the model is called once), and a hit still counts toward the rate limit (rate runs before the cache), so the
+    request over per_minute is 429 rate_limited."""
+    s = limit_settings(tmp_path, per_minute=3)
+    async with running(make_app(s, redis=redis_fake, llm=llm)) as client:
+        seen = []
+        for _ in range(3):
+            r = await ask(client)
+            assert r.status_code == 200, r.text
+            seen.append(r.headers.get("X-Cache"))
+        assert seen == ["miss", "hit", "hit"]
+        assert len(llm.calls) == 1
+        r = await ask(client)
+        assert r.status_code == 429, r.text
+        assert error_of(r) == "rate_limited"
+        assert r.headers["Retry-After"] == str(RATE_RETRY)
+        assert r.headers.get("X-Cache") != "hit"
+        assert len(llm.calls) == 1
+    assert await redis_fake.get(rl_key(key_id())) == "4"
 
 async def test_incr_expire_in_one_multi(tmp_path, openai_fake, redis_fake, llm, frozen):
     """INCR and EXPIRE 120 of the ae:rl key go out in ONE transactional pipeline execute (never INCR alone, which
