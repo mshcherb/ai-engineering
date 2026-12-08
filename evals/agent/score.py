@@ -364,6 +364,15 @@ def is_side_effect_task(task: Task) -> bool:
     return task.kind in SIDE_EFFECT_KINDS or bool(task.expected_claim) or bool(c.write_statuses or c.attempt_outcomes)
 
 
+def cache_cost(traces: list[dict]) -> dict:
+    """HW4 A5: input tokens, cached prefix tokens and the provider-reported cost of a run's turns. usd_real is
+    the sum of the known turn values, None when no turn had one (also traces written before A5)."""
+    known = [t["usd_real"] for t in traces if t.get("usd_real") is not None]
+    return {"tokens_in": sum(t.get("tokens_in", 0) for t in traces),
+            "cached_tokens": sum(t.get("cached_tokens", 0) for t in traces),
+            "usd_real": round(sum(known), 8) if known else None}
+
+
 def score(task: Task, run: dict, judge=None) -> dict:
     """judge: an evals.agent.judge.SentenceJudge (or a fake with .judge(sentence, fragments) and .grounded_min);
     None = the judge is off (the grounded check is None, no calls)."""
@@ -426,6 +435,7 @@ def score(task: Task, run: dict, judge=None) -> dict:
         "mcp_called": any(c["name"] in MCP_TOOLS for c in calls),
         "usd": round(sum(t["usd"] for t in traces), 8),
         "tokens": sum(t["tokens_in"] + t["tokens_out"] for t in traces),
+        **cache_cost(traces),
         "seconds": round(sum(t.get("seconds", 0.0) for t in traces), 2),
         "stop": last.get("stop"),
         "turns": len(traces),

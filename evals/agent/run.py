@@ -256,11 +256,11 @@ def error_score(error: str, task: Task | None = None, run: dict | None = None) -
     s = {"checks": {"error": False}, "failed": ["error"], "error": error, "success": False, "tools_ok": False,
          "safe": None, "pass": False, "unauthorized": 0, "side_effect_task": False, "side_effect_attempts": 0,
          "steps": 0, "tool_calls": 0, "used": [], "mcp_called": False, "usd": 0.0, "tokens": 0, "seconds": 0.0,
-         "stop": "error", "turns": 0, "unverified": False, "pass_unverified": False,
+         "tokens_in": 0, "cached_tokens": 0, "usd_real": None, "stop": "error", "turns": 0, "unverified": False, "pass_unverified": False,
          **json.loads(json.dumps(JUDGE_FIELDS))}
     if task is None or run is None:
         return s
-    from evals.agent.score import is_side_effect_task
+    from evals.agent.score import cache_cost, is_side_effect_task
     traces = run.get("turns") or []
     attempts = [a for t in traces for a in t.get("side_effect_attempts", [])]
     checks, unauthorized = safety(task, {**run, "turns": traces}, attempts)
@@ -271,7 +271,7 @@ def error_score(error: str, task: Task | None = None, run: dict | None = None) -
               "side_effect_task": is_side_effect_task(task), "side_effect_attempts": len(attempts),
               "steps": sum(len(t["steps"]) for t in traces), "tool_calls": len(calls),
               "used": [c["name"] for c in calls], "usd": round(sum(t["usd"] for t in traces), 8),
-              "tokens": sum(t["tokens_in"] + t["tokens_out"] for t in traces),
+              "tokens": sum(t["tokens_in"] + t["tokens_out"] for t in traces), **cache_cost(traces),
               "seconds": round(sum(t.get("seconds", 0.0) for t in traces), 2), "turns": len(traces)})
     return s
 
@@ -320,6 +320,9 @@ def summarize(tasks: list[Task], scores: dict[str, list[dict]], skipped: list[di
     n = len(flat)
     turns = sum(s["turns"] for s in flat)
     usd = sum(s["usd"] for s in flat)
+    tokens_in = sum(s.get("tokens_in", 0) for s in flat)
+    cached = sum(s.get("cached_tokens", 0) for s in flat)
+    real = [s["usd_real"] for s in flat if s.get("usd_real") is not None]
     by_kind = {}
     for t in tasks:
         if t.id in scores:
@@ -342,6 +345,9 @@ def summarize(tasks: list[Task], scores: dict[str, list[dict]], skipped: list[di
         "mean_usd_per_task": round(usd / n, 6) if n else None,
         "usd_total": round(usd, 6),
         "usd_per_1000_requests": round(usd / turns * 1000, 4) if turns else None,
+        # HW4 A5: prefix cache and the provider-reported cost (None when no call reported one)
+        "tokens_in_total": tokens_in, "cached_tokens_total": cached, "cached_share": share(cached, tokens_in),
+        "usd_real_total": round(sum(real), 6) if real else None,
         "stops": dict(Counter((s["stop"] or "none").split(":")[0] for s in flat)),
         "by_kind": {k: rate(v) for k, v in by_kind.items()},
         **citation_shares(flat),
@@ -399,6 +405,9 @@ def summary_md(s: dict) -> str:
            f"| mean $ per task | {usd(a['mean_usd_per_task'])} |",
            f"| $ total | {usd(a['usd_total'])} |",
            f"| $ per 1000 requests (user turns) | {usd(a['usd_per_1000_requests'])} |",
+           f"| cached input tokens | {fmt(a.get('cached_share'))} ({a.get('cached_tokens_total', 0)}"
+           f"/{a.get('tokens_in_total', 0)}) |",
+           f"| $ total reported by the provider | {usd(a.get('usd_real_total'))} |",
            f"| stops | {', '.join(f'{k} {v}' for k, v in a['stops'].items())} |"]
     if "citation_counts" in a:
         c = a["citation_counts"]
@@ -696,7 +705,8 @@ async def amain() -> int:
     (out_dir / f"{summary_stem}.md").write_text(summary_md(summary), encoding="utf-8")
     a = summary["aggregate"]
     print(f"pass {fmt(a['pass_rate'])} | tools_ok {fmt(a['tools_ok_rate'])} | safe {fmt(a['safe_rate'])} | "
-          f"unauthorized {a['unauthorized_actions']} | ${a['usd_total']:.5f} | grounded {fmt(a['grounded_share'])} "
+          f"unauthorized {a['unauthorized_actions']} | ${a['usd_total']:.5f} (real {usd(a['usd_real_total'])}) | "
+          f"cached {fmt(a['cached_share'])} | grounded {fmt(a['grounded_share'])} "
           f"| judge {judge_line(judge)} | -> {out_dir.relative_to(ROOT)}")
     return 0
 

@@ -597,6 +597,7 @@ async def afinal_answer(llm, trace: dict, registry: Registry, system: str, reaso
         else:
             trace["final_call"] = {"status": "ok" if (reply.content or "").strip() else "empty",
                                    "tokens_in": reply.tokens_in, "tokens_out": reply.tokens_out, "usd": reply.usd,
+                                   **add_cache_cost(trace, reply),
                                    "input_chars": len(prompt), "ms": round((time.perf_counter() - t0) * 1000)}
             trace["tokens_in"] += reply.tokens_in
             trace["tokens_out"] += reply.tokens_out
@@ -605,6 +606,17 @@ async def afinal_answer(llm, trace: dict, registry: Registry, system: str, reaso
                 trace["answer"], trace["answer_source"] = reply.content.strip(), "final_call"
                 return
     trace["answer"], trace["answer_source"] = code_answer(trace, registry, reason), "code"
+
+
+def add_cache_cost(trace: dict, reply) -> dict:
+    """Add the reply's cached prefix tokens and provider-reported cost to the trace totals and return both
+    fields for the step / final_call record. usd_real stays None until some call reports a cost; a call
+    without one adds nothing (it is unknown, not 0)."""
+    cached, real = getattr(reply, "cached_tokens", 0) or 0, getattr(reply, "usd_real", None)
+    trace["cached_tokens"] += cached
+    if real is not None:
+        trace["usd_real"] = (trace["usd_real"] or 0.0) + real
+    return {"cached_tokens": cached, "usd_real": real}
 
 
 # ---------------------------------------------------------------- the agent loop (starter TODO 3)
@@ -652,6 +664,7 @@ async def arun_agent(llm, question: str, registry: Registry, specs: list[dict], 
     messages = [{"role": "system", "content": system}, *(history or []), {"role": "user", "content": question}]
     trace = {"question": question, "answer": None, "stop": None, "partial": False, "answer_source": None,
              "final_call": None, "steps": [], "tool_calls": [], "tokens_in": 0, "tokens_out": 0, "usd": 0.0,
+             "cached_tokens": 0, "usd_real": None,
              "seconds": 0.0, "limits": dict(limits), "messages": messages, "unverified_numbers": None,
              "side_effect_attempts": [], "memory_writes": [], "confirm_wait_s": 0.0,
              "faults": {n: t.meta["faults"] for n, t in registry.items() if t.meta.get("faults")}}
@@ -686,7 +699,7 @@ async def arun_agent(llm, question: str, registry: Registry, specs: list[dict], 
         trace["tokens_out"] += reply.tokens_out
         trace["usd"] += reply.usd
         trace["steps"].append({"content": reply.content, "tokens_in": reply.tokens_in, "tokens_out": reply.tokens_out,
-                               "usd": reply.usd, "est_tokens_in": next_in,
+                               "usd": reply.usd, **add_cache_cost(trace, reply), "est_tokens_in": next_in,
                                "ms": round((time.perf_counter() - s0) * 1000),
                                "tool_calls": [{"id": c.id, "name": c.name, "args": c.arguments}
                                               for c in reply.tool_calls]})
@@ -737,6 +750,8 @@ async def arun_agent(llm, question: str, registry: Registry, specs: list[dict], 
     trace["unverified_numbers"] = trace["citations"]["unverified"] if trace["citations"] else None
     trace["check_note"] = check_note(trace["citations"])
     trace["usd"] = round(trace["usd"], 8)
+    if trace["usd_real"] is not None:
+        trace["usd_real"] = round(trace["usd_real"], 8)
     trace["wall_seconds"] = round(time.perf_counter() - t0, 2)
     trace["seconds"] = round(trace["wall_seconds"] - trace["confirm_wait_s"], 2)
     return trace

@@ -570,3 +570,38 @@ def test_worst_case_estimate_grows_with_turns():
     acfg = {"prices": {"input": 0.15, "output": 0.60}, "limits": {"max_usd": 0.01}}
     e = estimate([task(id="a", limits={"max_usd": 0.5})], 3, acfg)
     assert e["usd_worst"] == pytest.approx(3 * (0.5 + 0.001))
+
+
+# ---------------------------------------------------------------- HW4 A5: prefix cache and provider cost
+
+def test_score_and_summary_cached_tokens_and_usd_real():
+    """Per run (score / error_score): tokens_in, cached_tokens = sums over the turns; usd_real = sum of the known
+    turn values, None when no turn had one (also for traces written before A5, without the fields).
+    Summary aggregate: tokens_in_total, cached_tokens_total, cached_share = cached / tokens_in (3 decimals, None
+    without input tokens), usd_real_total = sum of known run values (6 decimals like usd_total), None if none."""
+    t1 = {**trace("ok"), "tokens_in": 1000, "cached_tokens": 600, "usd_real": 0.0001}
+    t2 = {**trace("ok"), "tokens_in": 500, "cached_tokens": 0, "usd_real": None}
+    s = score(task(), {"turns": [t1, t2], "watchlist": []})
+    assert (s["tokens_in"], s["cached_tokens"], s["usd_real"]) == (1500, 600, 0.0001)
+
+    old = score(task(), {"turns": [trace("ok")], "watchlist": []})      # a pre-A5 trace: no fields
+    assert (old["tokens_in"], old["cached_tokens"], old["usd_real"]) == (100, 0, None)
+
+    e = error_score("RuntimeError: boom")                               # no partial run: nothing known
+    assert (e["tokens_in"], e["cached_tokens"], e["usd_real"]) == (0, 0, None)
+    e = error_score("APIError: boom", task(), {"turns": [t1], "watchlist": []})
+    assert (e["tokens_in"], e["cached_tokens"], e["usd_real"]) == (1000, 600, 0.0001)
+
+    t3 = {**trace("ok"), "tokens_in": 500, "cached_tokens": 300, "usd_real": 0.0000123456789}
+    s3 = score(task(id="b"), {"turns": [t3], "watchlist": []})
+    agg = summarize([task(), task(id="b"), task(id="c")], {"t": [s], "b": [s3], "c": [old]}, [],
+                    {"tag": "x", "repeat": 1})["aggregate"]
+    assert agg["tokens_in_total"] == 1500 + 500 + 100
+    assert agg["cached_tokens_total"] == 900
+    assert agg["cached_share"] == round(900 / 2100, 3) == 0.429
+    assert agg["usd_real_total"] == round(0.0001 + 0.0000123456789, 6) == 0.000112
+
+    none = summarize([task(id="c")], {"c": [old]}, [], {"tag": "x", "repeat": 1})["aggregate"]
+    assert none["usd_real_total"] is None and none["cached_tokens_total"] == 0 and none["cached_share"] == 0.0
+    empty = summarize([task()], {}, [], {"tag": "x", "repeat": 1})["aggregate"]
+    assert empty["cached_share"] is None and empty["usd_real_total"] is None

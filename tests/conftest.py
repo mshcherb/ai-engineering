@@ -86,14 +86,15 @@ def call(name, args="{}", id="c1"):
     return ToolCall(id, name, args)
 
 
-def tool_reply(*calls, tin=100, tout=20, usd=None):
-    r = Reply(None, list(calls), tin, tout)
+def tool_reply(*calls, tin=100, tout=20, usd=None, cached=0, usd_real=None):
+    """cached / usd_real: Reply.cached_tokens and Reply.usd_real (None = the provider gave no cost)."""
+    r = Reply(None, list(calls), tin, tout, cached_tokens=cached, usd_real=usd_real)
     r.usd = usd if usd is not None else (tin * 0.15 + tout * 0.60) / 1_000_000
     return r
 
 
-def text_reply(text, tin=100, tout=20, usd=None):
-    r = Reply(text, [], tin, tout)
+def text_reply(text, tin=100, tout=20, usd=None, cached=0, usd_real=None):
+    r = Reply(text, [], tin, tout, cached_tokens=cached, usd_real=usd_real)
     r.usd = usd if usd is not None else (tin * 0.15 + tout * 0.60) / 1_000_000
     return r
 

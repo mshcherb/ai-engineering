@@ -160,3 +160,36 @@ async def test_hung_tool_does_not_block_loop():
     assert r["error_kind"] == "timeout" and t1 - t0 < 0.6
     during = [t for t in ticks if t0 <= t <= t1]
     assert len(during) >= 5, f"the loop ticked {len(during)} times during the 0.2 s tool timeout"
+
+
+# ---------------------------------------------------------------- A5: cached_tokens and usd_real in the trace
+
+async def test_trace_records_cached_tokens_and_usd_real(registry, limits):
+    """Every model call of the trace (steps and final_call) carries Reply.cached_tokens and Reply.usd_real;
+    the totals: cached_tokens = sum, usd_real = sum of the KNOWN values (a call without a provider cost adds
+    nothing), None only when no call reported a cost; usd_real is rounded like usd (8 decimals)."""
+    # 1. two steps: one with a provider cost and a cached prefix, one without a cost
+    llm = AsyncOnlyLLM([tool_reply(call("echo", '{"word": "hi"}'), tin=1000, cached=768, usd_real=1.234567891e-4),
+                        text_reply("done [E1]", tin=1200, cached=1024, usd_real=None)])
+    t = await loop.arun_agent(llm, "q", registry, SPECS, "system", limits)
+    assert t["stop"] == "answer"
+    assert [(s["cached_tokens"], s["usd_real"]) for s in t["steps"]] == [(768, 1.234567891e-4), (1024, None)]
+    assert t["cached_tokens"] == 1792 and t["tokens_in"] == 2200
+    assert t["usd_real"] == round(1.234567891e-4, 8) == 0.00012346
+
+    # 2. no call reported a cost: the total is None (unknown), not 0.0; nothing cached = 0
+    llm = AsyncOnlyLLM([text_reply("done")])
+    t = await loop.arun_agent(llm, "q", registry, SPECS, "system", limits)
+    assert (t["steps"][0]["cached_tokens"], t["steps"][0]["usd_real"]) == (0, None)
+    assert t["cached_tokens"] == 0 and t["usd_real"] is None
+
+    # 3. a stop by a limit: the final call carries both fields and is in the totals
+    limits["max_steps"] = 1
+    llm = AsyncOnlyLLM([tool_reply(call("echo", '{"word": "a"}'), tin=500, cached=256, usd_real=0.00001),
+                        text_reply("partial [E1]", tin=300, cached=128, usd_real=0.000003333333333)])
+    t = await loop.arun_agent(llm, "q", registry, SPECS, "system", limits)
+    assert t["stop"].startswith("max_steps") and t["answer_source"] == "final_call"
+    fc = t["final_call"]
+    assert fc["status"] == "ok" and (fc["cached_tokens"], fc["usd_real"]) == (128, 0.000003333333333)
+    assert t["cached_tokens"] == 256 + 128
+    assert t["usd_real"] == round(0.00001 + 0.000003333333333, 8) == 0.00001333
