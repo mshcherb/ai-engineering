@@ -19,16 +19,20 @@ User-facing docs (README, reports) are in Ukrainian; code, comments and prompts 
 
 ## Running things
 
-Everything runs in Docker (Python 3.12, `python:3.12-slim`); the repo is mounted at `/workspace`.
+Everything runs in Docker (Python 3.12, `python:3.12-slim`, `compose.yaml`); the repo is mounted at `/workspace`.
+Services: `redis` (AOF, noeviction), `api` (uvicorn `api.app:app` on :8000, one process = one MCP subprocess),
+`worker` (arq `api.worker.WorkerSettings`); `ollama` only with the `ollama` profile (`make up-ollama`).
 
 ```bash
-make up                                   # build and start containers (python + ollama)
-docker compose exec python python -m ...  # run any module inside the container
+make up                                   # build and start redis + api + worker
+docker compose exec api python -m ...     # run any module inside the api container
 make down
 ```
 
 Make targets (all depend on `up`; pass extra flags via `ARGS="..."`):
 
+- HW4: `smoke-api` (scripts/smoke_api.sh in the api container, real model calls ~$0.01), `test-nonet`
+  (pytest with NO_NETWORK=1 HF_HUB_OFFLINE=1); `alert-demo`, `bench`, `opt-compare` are placeholders until 3b/3c
 - HW3: `run` (agent CLI, `agent.cli`), `mcp` (`mcp_server.server`), `eval-agent` (`evals.agent.run`), `test` (pytest `tests/`)
 - HW2: `corpus`, `ingest`, `index`, `eval-retrieval`, `ask Q="..."`, `answers-sample`, `lint-testset`,
   `eval-answers`, `eval-ci` (what CI runs), `calibrate`

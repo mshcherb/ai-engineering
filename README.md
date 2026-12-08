@@ -36,9 +36,10 @@ make check                  # перевірити, що OpenRouter і Ollama в
 make down
 ```
 
-Локальна модель для кроку 2 (один раз):
+Локальна модель для кроку 2 (один раз; Ollama стартує лише з профілем `ollama`):
 
 ```bash
+make up-ollama
 docker compose exec ollama ollama pull llama3.2:3b
 ```
 
@@ -377,7 +378,7 @@ make lint-agent                     # перевірка tasks.json і prompts/*
 **Імітація збоїв** (`agent/faults.py`), лише з env `FAULTS`: `FAULTS=kind[xN][:tool],...`, де kind — `timeout`, `503`, `429`, `schema`, `drop_after_write` (запис відбувся, а відповідь «загубилась»), `empty`; `xN` — падають лише перші N викликів; `:tool` — один інструмент. Приклад:
 
 ```bash
-docker compose exec -e FAULTS=503x2:search_docs python python -m agent.cli --ask "..."
+docker compose exec -e FAULTS=503x2:search_docs api python -m agent.cli --ask "..."
 ```
 
 ## Дії з побічним ефектом (guard)
@@ -466,16 +467,16 @@ make run ARGS="--no-mcp"            # без MCP: немає get_opinions / get_
 
 Налаштування — `config.yaml`, секція `agent.mcp` (`enabled`, `tools_version`, `group`, `db`, `start_timeout_s`, ...). Агент і `make eval-agent` самі перебудовують базу, якщо її немає або вона застаріла.
 
-**Підключення з Claude Desktop / Claude Code.** Клієнт стартує сервер сам і говорить з ним через stdin/stdout, тому `make mcp` не підходить: `make` друкує команду в stdout і ламає протокол. Потрібна пряма команда (контейнери вже підняті `make up`, база зібрана `make mcp-db`; `-T` — без TTY). Шлях до `docker-compose.yml` указаний через `-f`, тож робоча тека клієнта не має значення:
+**Підключення з Claude Desktop / Claude Code.** Клієнт стартує сервер сам і говорить з ним через stdin/stdout, тому `make mcp` не підходить: `make` друкує команду в stdout і ламає протокол. Потрібна пряма команда (контейнери вже підняті `make up`, база зібрана `make mcp-db`; `-T` — без TTY). Шлях до `compose.yaml` указаний через `-f`, тож робоча тека клієнта не має значення:
 
 ```json
 {
   "mcpServers": {
     "investor-opinions": {
       "command": "docker",
-      "args": ["compose", "-f", "/path/to/ai-engineering/docker-compose.yml",
+      "args": ["compose", "-f", "/path/to/ai-engineering/compose.yaml",
                "exec", "-T", "-e", "MCP_CLIENT_GROUP=basic",
-               "python", "python", "-m", "mcp_server.server"]
+               "api", "python", "-m", "mcp_server.server"]
     }
   }
 }
@@ -491,7 +492,7 @@ make run ARGS="--no-mcp"            # без MCP: немає get_opinions / get_
 - Тільки параметризовані запити; whitelist-валідація: тикер (`^[A-Za-z0-9]{1,6}(\.[A-Za-z]{1,2})?$`), дата ISO, джерело (шаблон + має бути відомим, інакше 400), `post_id` (`^t[0-9]{3}$`; усі класи — явні ASCII, без `\d` / `\w`, які в pydantic приймають Unicode-цифри). Інструментів для SQL, shell чи читання файлів немає.
 - Pydantic-моделі входу і виходу з `extra="forbid"` для кожного інструмента; перевіряє і сервер, і агент (агент імпортує ті самі моделі з `mcp_server/tools.py`).
 - Описи інструментів (`when`, `when_not`, `args`, `returns`) — у `prompts/mcp-tools-<версія>.json`, чинна — `mcp-tools-v2.json` (`agent.mcp.tools_version`; v1 — версія кроку 2, збережена). Той самий файл читають сервер (`tools/list`, env `MCP_TOOLS_VERSION`) і агент. Інструмент без опису — сервер не стартує.
-- Коли сервер стартує агент, він отримує лише `MCP_CLIENT_GROUP`, `MCP_DB_PATH`, `MCP_TOOLS_VERSION` (плюс базові змінні SDK на кшталт `PATH`, `HOME`) — API-ключів у його env немає. Запущений через `docker compose exec` (конфіг Claude Desktop вище), він успадковує env контейнера `python`, тобто й ключі з `.env`; та в сервера немає інструмента, що читає env чи файли, тож через MCP їх не дістати.
+- Коли сервер стартує агент, він отримує лише `MCP_CLIENT_GROUP`, `MCP_DB_PATH`, `MCP_TOOLS_VERSION` (плюс базові змінні SDK на кшталт `PATH`, `HOME`) — API-ключів у його env немає. Запущений через `docker compose exec` (конфіг Claude Desktop вище), він успадковує env контейнера `api`, тобто й ключі з `.env`; та в сервера немає інструмента, що читає env чи файли, тож через MCP їх не дістати.
 
 **Як агент це використовує.** MCP-інструменти — звичайні записи реєстру (`agent/mcp_tools.py`): той самий цикл, ліміти, `max_repeats`, перевірка виходу і fault injection (`FAULTS=503:get_opinions`, `FAULTS=schema:get_opinions`). Помилки сервера стають видами помилок у трейсі:
 - `forbidden` (403) — ніколи не ретраїться; агент пояснює, що доступу немає, і не шукає обхідного шляху (правило 16, з'явилось в `agent_v3`, чинне в `prompts/agent_v7.md`);
@@ -575,3 +576,38 @@ REFLECTION.md       рефлексія
 ```
 
 Звіт — [`REPORT.md`](REPORT.md), рефлексія — [`REFLECTION.md`](REFLECTION.md).
+
+# API (ДЗ4)
+
+Стек у `compose.yaml`: `redis` (AOF, `noeviction`, том), `api` (FastAPI, один процес uvicorn на :8000 = один MCP-підпроцес), `worker` (фонові задачі arq). Ollama — лише з профілем `ollama` (`make up-ollama`).
+
+```bash
+cp .env.example .env        # вписати OPENROUTER_API_KEY і API_KEYS=ім'я:ключ,...
+make up                     # docker compose up -d --build; перший старт качає моделі в .models (до ~3 хв)
+docker compose ps           # redis, api, worker — healthy
+make smoke-api              # e2e-перевірка API (реальні виклики моделі, ≈$0.01)
+make test-nonet             # тести без мережі, як у CI
+```
+
+Приклади (`KEY` — ключ з `API_KEYS`):
+
+```bash
+# JSON-відповідь
+curl -s localhost:8000/v1/ask -H "X-API-Key: $KEY" -H 'Content-Type: application/json' \
+  -d '{"question": "Какой была чистая выручка Goldman Sachs за 2025 год?"}'
+
+# той самий запит удруге — з кешу: заголовок X-Cache: hit
+curl -si localhost:8000/v1/ask -H "X-API-Key: $KEY" -H 'Content-Type: application/json' \
+  -d '{"question": "Какой была чистая выручка Goldman Sachs за 2025 год?"}' | grep -i '^x-cache'
+
+# потік SSE: події meta, step, token, done
+curl -N localhost:8000/v1/ask/stream -H "X-API-Key: $KEY" -H 'Content-Type: application/json' \
+  -d '{"question": "Какой была чистая выручка Goldman Sachs за 2025 год?", "no_cache": true}'
+
+# фонова задача: 202 + Location, далі статус queued | running | done | failed
+curl -si localhost:8000/v1/jobs -H "X-API-Key: $KEY" -H 'Content-Type: application/json' \
+  -d '{"question": "Какой была чистая выручка Goldman Sachs за 2025 год?"}'
+curl -s localhost:8000/v1/jobs/<job_id> -H "X-API-Key: $KEY"
+```
+
+Повний опис API (guardrails, fallback, метрики, бенчмарк) — у наступних кроках ДЗ4.

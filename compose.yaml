@@ -1,0 +1,73 @@
+# HW4 stack: redis + api (FastAPI, one uvicorn process = one MCP subprocess, D15) + worker (arq).
+# The local LLM server is optional: docker compose --profile ollama up -d
+# Secrets come only from .env (optional; template .env.example), never from this file.
+
+x-app: &app
+  build: .
+  image: ai-engineering-app
+  working_dir: /workspace
+  env_file:
+    - path: .env
+      required: false
+  environment:
+    REDIS_URL: redis://redis:6379/0
+    OLLAMA_BASE_URL: http://ollama:11434/v1
+  volumes:
+    # code, data/agent/*.sqlite, data/mcp, .models (the embedding/reranker cache), logs/
+    - .:/workspace
+  depends_on:
+    redis:
+      condition: service_healthy
+  restart: unless-stopped
+
+services:
+  redis:
+    image: redis:7-alpine
+    # AOF + no eviction: queued jobs, sessions and budgets survive restarts and are never silently dropped
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory-policy", "noeviction"]
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  api:
+    <<: *app
+    ports:
+      - "8000:8000"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "-o", "/dev/null", "http://localhost:8000/readyz"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      # the first start downloads the embedding / reranker models into .models
+      start_period: 180s
+
+  worker:
+    <<: *app
+    command: ["arq", "api.worker.WorkerSettings"]
+    healthcheck:
+      test: ["CMD", "arq", "api.worker.WorkerSettings", "--check"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 180s
+
+  # Local LLM server (course block 3), OpenAI-compatible API on :11434/v1. Only with --profile ollama.
+  ollama:
+    image: ollama/ollama:0.12.6
+    container_name: ai-engineering-ollama
+    profiles: [ollama]
+    ports:
+      - "11434:11434"
+    volumes:
+      - ollama-models:/root/.ollama
+    restart: unless-stopped
+
+volumes:
+  redis-data:
+  # name kept from docker-compose.yml so the downloaded models survive (ai-engineering_ollama-models)
+  ollama-models:

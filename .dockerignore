@@ -1,0 +1,23 @@
+# Build context of the api/worker image. At runtime compose bind-mounts the repo over /workspace anyway; this only
+# keeps secrets and heavy local state out of the image layers.
+.env
+.env.*
+!.env.example
+.git
+.claude
+.github
+.models
+.venv
+venv
+.pytest_cache
+**/__pycache__
+*.py[cod]
+logs
+notes
+data/raw
+data/corpus/raw
+data/index
+data/agent
+data/mcp
+.idea
+.vscode

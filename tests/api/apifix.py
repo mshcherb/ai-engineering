@@ -91,7 +91,7 @@ def openai_fake(monkeypatch):
     fake = counting_openai()
     monkeypatch.setattr(agent.llm, "AsyncOpenAI", fake)
     monkeypatch.setenv("API_KEYS", f"{KEY_NAME}:{API_KEY},other:other-key-0123456789")
-    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-test-dummy")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "test-dummy-openrouter-key")
     return fake
 
 

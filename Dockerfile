@@ -17,4 +17,9 @@ RUN apt-get update \
 COPY requirements.txt .
 RUN pip install -r requirements.txt
 
-CMD ["sleep", "infinity"]
+COPY . .
+
+EXPOSE 8000
+
+# One uvicorn process = one MCP subprocess (D15). The worker service overrides the command (arq).
+CMD ["uvicorn", "api.app:app", "--host", "0.0.0.0", "--port", "8000"]
