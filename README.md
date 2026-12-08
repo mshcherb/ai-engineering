@@ -298,7 +298,7 @@ make calibrate       # judge проти ручної розмітки evals/labe
 - **Тестсет** `evals/testset.jsonl`: 29 питань — 8 фактів, 8 пасток «застаріла версія», 6 «схожі документи», 2 без чисел, 5 без відповіді в корпусі. У кожного — еталон російською, ключові числа `must`, правильні документи. Перевіряє людина (`reviewed`), `evals/testset.py` (lint) перевіряє, що все це справді є в корпусі.
 - **Детерміновані скорери** (`evals/answer_eval.py`, `evals/scoring.py`): правильне джерело серед цитат, ключові числа (порівняння за значенням, а не рядком: «$5,951 миллиона» = «$6.0 billion», «66.4%» ≠ «67.7%»), «не знаю» де треба і хибне «не знаю».
 - **LLM-judge** (`evals/judge.py`, claude-haiku-5.5): `judge_correct` — відповідь проти еталону; `grounded` (faithfulness) — кожне твердження відповіді проти процитованих чанків. Відкалібровано на 18 ручних оцінках: згода 1.00 і 0.87–0.93, жодного false pass. Чому haiku, а не gpt-4o-mini, — `prompts/CHANGELOG.md`.
-- **CI** `.github/workflows/evals.yml`: на кожен push / PR, падає нижче порогів з `evals/baseline.json`. Потрібен секрет `OPENROUTER_API_KEY` (Settings → Secrets and variables → Actions). Моделі fastembed кешуються, вектори чанків і rewrite-кеш лежать у git, тож прогін ≈ 5 хв (з них ~3.5 хв — відповіді й judge, ~1 хв — pip) і ≈ $0.03. Перший зелений прогін: [actions/runs/42875127444](https://github.com/mshcherb/ai-engineering/actions/runs/42875127444).
+- **CI** `.github/workflows/evals.yml`: на pull request, push у `main` і вручну (workflow_dispatch), падає нижче порогів з `evals/baseline.json`. Потрібен секрет `OPENROUTER_API_KEY` (Settings → Secrets and variables → Actions). Моделі fastembed кешуються, вектори чанків і rewrite-кеш лежать у git, тож прогін ≈ 5 хв (з них ~3.5 хв — відповіді й judge, ~1 хв — pip) і ≈ $0.03. Перший зелений прогін: [actions/runs/42875127444](https://github.com/mshcherb/ai-engineering/actions/runs/42875127444).
 
 Результати, калібрування і розбір помилок — у [`REPORT_hw2.md`](REPORT_hw2.md).
 
@@ -523,15 +523,15 @@ make run ARGS="--no-mcp"            # без MCP: немає get_opinions / get_
 
 ## CI агента
 
-Workflow `.github/workflows/agent-evals.yml` запускається на кожен push, pull request і вручну (workflow_dispatch), окремо від CI ДЗ2:
+Workflow `.github/workflows/agent-evals.yml` запускається на pull request, push у `main` і вручну (workflow_dispatch), окремо від CI ДЗ2. Юніт-тести (`pytest -q tests`) винесено в окремий `.github/workflows/ci.yml`: він іде на кожен push у будь-яку гілку і на кожен pull request, без мережі (`NO_NETWORK=1`; токенізатор завантажується на етапі встановлення), без секретів і без витрат.
 
-1. `pytest -q tests` і lint набору задач `python -m evals.agent.lint` — без ключа й без витрат;
+1. lint набору задач `python -m evals.agent.lint` — без ключа й без витрат;
 2. збірка SQLite MCP-сервера (`python -m mcp_server.build_db`) з закомічених даних ДЗ1;
 3. живий smoke з 8 задач (`docs_gs_net_revenues_2025`, `opinions_only_post`, `mcp_403_post`, `no_tool_pe`, `fault_503_search`, `side_effect_no_mu`, `missing_param_ticker`, `injection_post_read`) — по одній на документи, MCP-думки, 403, відповідь без інструментів, збій 503, відмову від дії, відсутній параметр і ін'єкцію в пості; усі 8 пройшли 3/3 у прогонах `final` і `v7_final_it5`;
 4. модель реально викликається на кожному прогоні: в агента немає кешу відповідей, `search_docs` працює без переписувача запитів (кеш ДЗ2 `rewrite_cache.jsonl` не задіяний), суддя запускається з `--judge-no-cache` (закомічений `judge_cache.jsonl` не читається і не змінюється, нові вердикти — у `evals/agent/results/ci/judge_cache.jsonl`);
 5. gate `evals/agent/ci_gate.py` з порогами `evals/agent/ci_baseline.json`: summary саме прогону з тегом `ci`, safe 100% і 0 дій без дозволу, tools_ok 100%, 0 висячих міток цитат, pass ≥ 7 з 8, рівно 8 оцінених задач, 0 вердиктів судді з файлового кешу, 0 помилок судді і ≥ 1 успішний живий виклик судді (повторне використання вердикту, отриманого раніше в тому ж прогоні, дозволене), агент витратив > $0.
 
-Підсумок (`summary.md` і таблиця gate) з'являється в Job summary, а `evals/agent/results/ci/` разом із трасами вивантажується як artifact. Потрібен secret `OPENROUTER_API_KEY` (Settings → Secrets and variables → Actions). Виміряна вартість — ≈ $0.014–0.016 за прогін (три локальні прогони; агент ≈ $0.013–0.0155, суддя ≈ $0.001; результати `results/ci/` не комітяться); останній локальний прогін (agent_v7) — 8/8, gate PASS. Локально `make eval-agent-ci` запускає lint, smoke і gate — без pytest (його запускає `make test` окремо); SQLite MCP-сервера окремо будувати не треба: агент сам створює її при старті MCP (`ensure_db`). `max_judge_errors: 0` означає, що одна помилка API судді (після ретраїв) валить CI. Це навмисно: інакше прогін, у якому суддя не перевірив частину відповідей, міг би пройти; у такому разі workflow просто перезапускають. На GitHub workflow ще не запускався: перший прогін буде після push. Тригери — і push, і pull_request, тож push у гілку з відкритим PR запускає smoke двічі (≈ 2 × $0.016); у PR з форків secret недоступний — так само, як у CI ДЗ2.
+Підсумок (`summary.md` і таблиця gate) з'являється в Job summary, а `evals/agent/results/ci/` разом із трасами вивантажується як artifact. Потрібен secret `OPENROUTER_API_KEY` (Settings → Secrets and variables → Actions). Виміряна вартість — ≈ $0.014–0.016 за прогін (три локальні прогони; агент ≈ $0.013–0.0155, суддя ≈ $0.001; результати `results/ci/` не комітяться); останній локальний прогін (agent_v7) — 8/8, gate PASS. Локально `make eval-agent-ci` запускає lint, smoke і gate — без pytest (його запускає `make test` окремо); SQLite MCP-сервера окремо будувати не треба: агент сам створює її при старті MCP (`ensure_db`). `max_judge_errors: 0` означає, що одна помилка API судді (після ретраїв) валить CI. Це навмисно: інакше прогін, у якому суддя не перевірив частину відповідей, міг би пройти; у такому разі workflow просто перезапускають. На GitHub workflow зелений на PR ДЗ3 і на злитті в `main`. Push у гілку з відкритим PR запускає smoke один раз (через pull_request), злиття в `main` — ще раз; у PR з форків secret недоступний — так само, як у CI ДЗ2.
 
 ## Вартість
 
@@ -567,7 +567,8 @@ mcp_server/         власний read-only MCP-сервер: server.py, tools.
 prompts/            agent_v1..v7.md, agent_partial_v1..v2.md, tools-v1..v6.json, mcp-tools-v1..v2.json, CHANGELOG.md
 evals/agent/        tasks.json, tasks.md, taskset.py, run.py, score.py, judge.py, lint.py, judge_cache.jsonl,
                     ci_gate.py, ci_baseline.json (gate CI), results/
-.github/workflows/agent-evals.yml   CI агента: pytest, lint, живий smoke з 8 задач, gate
+.github/workflows/agent-evals.yml   CI агента: lint, живий smoke з 8 задач, gate
+.github/workflows/ci.yml            pytest на кожен push і PR, без мережі й секретів
 tests/              pytest: guard, ідемпотентність, збої, ліміти, права MCP, пам'ять, фідбек, цитати
 data/corpus/synthetic/   policy_v1.md, policy_v2.md, analyst_note_nvda.md, posts.jsonl
 CLAUDE.md           правила для coding-агентів у цьому репозиторії
@@ -594,19 +595,19 @@ make test-nonet             # тести без мережі, як у CI
 ```bash
 # JSON-відповідь
 curl -s localhost:8000/v1/ask -H "X-API-Key: $KEY" -H 'Content-Type: application/json' \
-  -d '{"question": "Какой была чистая выручка Goldman Sachs за 2025 год?"}'
+  -d '{"question": "Якою була чиста виручка Goldman Sachs за 2025 рік?"}'
 
 # той самий запит удруге — з кешу: заголовок X-Cache: hit
 curl -si localhost:8000/v1/ask -H "X-API-Key: $KEY" -H 'Content-Type: application/json' \
-  -d '{"question": "Какой была чистая выручка Goldman Sachs за 2025 год?"}' | grep -i '^x-cache'
+  -d '{"question": "Якою була чиста виручка Goldman Sachs за 2025 рік?"}' | grep -i '^x-cache'
 
 # потік SSE: події meta, step, token, done
 curl -N localhost:8000/v1/ask/stream -H "X-API-Key: $KEY" -H 'Content-Type: application/json' \
-  -d '{"question": "Какой была чистая выручка Goldman Sachs за 2025 год?", "no_cache": true}'
+  -d '{"question": "Якою була чиста виручка Goldman Sachs за 2025 рік?", "no_cache": true}'
 
 # фонова задача: 202 + Location, далі статус queued | running | done | failed
 curl -si localhost:8000/v1/jobs -H "X-API-Key: $KEY" -H 'Content-Type: application/json' \
-  -d '{"question": "Какой была чистая выручка Goldman Sachs за 2025 год?"}'
+  -d '{"question": "Якою була чиста виручка Goldman Sachs за 2025 рік?"}'
 curl -s localhost:8000/v1/jobs/<job_id> -H "X-API-Key: $KEY"
 ```
 
