@@ -1,4 +1,6 @@
 """Shared fixtures for the agent tests: a scripted fake LLM (no network) and a tiny tool registry."""
+import asyncio
+import inspect
 import sys
 from pathlib import Path
 
@@ -13,7 +15,11 @@ from agent.tools import Args, Out, make_tool  # noqa: E402
 
 class FakeLLM:
     """Returns the scripted replies in order; a callable item is called with (messages, specs, max_tokens);
-    an Exception item is raised. Every call is recorded in .calls (with the deadline it got)."""
+    an Exception item is raised. Every call is recorded in .calls (with the deadline it got).
+
+    achat runs the same script: an async callable item is awaited (a step that waits must use
+    `await asyncio.sleep`, a blocking time.sleep would stall the event loop); with on_delta the final
+    text is handed out in pieces before the Reply is returned."""
 
     max_output_tokens = 100
 
@@ -25,7 +31,9 @@ class FakeLLM:
     def usd(self, tokens_in, tokens_out):
         return (tokens_in * self.price_in + tokens_out * self.price_out) / 1_000_000
 
-    def chat(self, messages, specs=None, max_tokens=None, deadline=None):
+    delta_size = 8                  # characters per on_delta piece in achat
+
+    def _next(self, messages, specs, max_tokens, deadline):
         self.calls.append({"messages": [dict(m) for m in messages], "specs": specs, "max_tokens": max_tokens,
                            "deadline": deadline})
         if not self.script:
@@ -33,9 +41,45 @@ class FakeLLM:
         item = self.script.pop(0)
         if isinstance(item, Exception):
             raise item
+        return item
+
+    def chat(self, messages, specs=None, max_tokens=None, deadline=None):
+        item = self._next(messages, specs, max_tokens, deadline)
         if callable(item):
             item = item(messages, specs, max_tokens)
         return item
+
+    async def achat(self, messages, specs=None, max_tokens=None, deadline=None, on_delta=None):
+        item = self._next(messages, specs, max_tokens, deadline)
+        if callable(item):
+            item = item(messages, specs, max_tokens)
+            if inspect.isawaitable(item):
+                item = await item
+        if on_delta is not None and item.content:
+            for i in range(0, len(item.content), self.delta_size):
+                r = on_delta(item.content[i:i + self.delta_size])
+                if inspect.isawaitable(r):
+                    await r
+            await asyncio.sleep(0)
+        return item
+
+
+def llm_cfg(provider="openrouter", timeout_s=60, retries=3, backoff=2.0, provider_timeout_s=None):
+    """A minimal config for agent.llm.LLM / make_async_client: one run `r` on `provider`, no .env needed."""
+    providers = {"openrouter": {"base_url": "https://openrouter.ai/api/v1", "api_key_env": "OPENROUTER_API_KEY"},
+                 "ollama": {"base_url_env": "OLLAMA_BASE_URL", "base_url": "http://localhost:11434/v1",
+                            "api_key": "ollama"}}
+    if provider_timeout_s is not None:
+        providers[provider]["timeout_s"] = provider_timeout_s
+    return {"timeout_s": timeout_s, "max_retries": retries, "backoff_base_s": backoff,
+            "providers": providers,
+            "runs": {"r": {"provider": provider, "model": "fake/model", "temperature": 0.0, "top_p": 1.0}},
+            "agent": {"run": "r", "max_output_tokens": 100, "prices": {"input": 0.15, "output": 0.60}}}
+
+
+@pytest.fixture
+def anyio_backend():
+    return "asyncio"
 
 
 def call(name, args="{}", id="c1"):
