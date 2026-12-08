@@ -1,4 +1,5 @@
-# HW3 agent on every push and pull request: unit tests and the task-set lint (no key, no cost), then a LIVE smoke
+# HW3 agent on pull requests, pushes to main and manual runs (workflow_dispatch): the task-set lint (no key, no
+# cost; unit tests run in ci.yml on every push), then a LIVE smoke
 # of 8 tasks through the real agent (gpt-4o-mini, real tool calls, own MCP server) scored by the deterministic
 # checks and a LIVE LLM judge (--judge-no-cache: evals/agent/judge_cache.jsonl is not read), and the gate
 # evals/agent/ci_gate.py with the thresholds of evals/agent/ci_baseline.json.
@@ -11,8 +12,9 @@
 name: agent-evals
 
 on:
-  push:
   pull_request:
+  push:
+    branches: [main]
   workflow_dispatch:
 
 concurrency:
@@ -39,9 +41,6 @@ jobs:
         with:
           path: .models
           key: fastembed-${{ hashFiles('rag/index.py', 'rag/search.py') }}
-
-      - name: Unit tests (no key, no cost)
-        run: python -m pytest -q tests
 
       - name: Lint the agent task set (no key, no cost)
         run: python -m evals.agent.lint

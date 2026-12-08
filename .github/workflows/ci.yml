@@ -1,0 +1,50 @@
+# Unit tests on every push (all branches) and pull request, with the network blocked: no secrets, no model
+# downloads, no .models cache, $0. NO_NETWORK=1 makes tests/conftest.py refuse every connect to a
+# non-loopback address; HF_HUB_OFFLINE=1 keeps huggingface_hub from trying to download.
+# The model is faked in tests (FakeLLM, dependency_overrides); live evals are in agent-evals.yml and evals.yml.
+name: ci
+
+on:
+  push:
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - run: pip install -r requirements.txt
+
+      # tiktoken's download cache (cl100k_base, ~1.6 MB) for all later steps: filled in the install phase, read
+      # offline by the tests (the runner context is not available in job-level env, hence GITHUB_ENV)
+      - name: Set TIKTOKEN_CACHE_DIR
+        run: echo "TIKTOKEN_CACHE_DIR=$RUNNER_TEMP/tiktoken" >> "$GITHUB_ENV"
+
+      - uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/tiktoken
+          key: tiktoken-cl100k-v1
+
+      # agent.synthetic and rag.ingest load the cl100k_base tokenizer at import, and tiktoken downloads it on
+      # first use; like the pip packages this is an install-phase download, done here before the guard is on
+      - name: Prefetch the tokenizer (install phase, network allowed)
+        run: python -c "import tiktoken; tiktoken.get_encoding('cl100k_base')"
+
+      # NO_NETWORK=1: tests/conftest.py blocks every non-loopback connect from conftest import on (collection
+      # included); the tokenizer comes from TIKTOKEN_CACHE_DIR, filled by the prefetch step above
+      - name: Unit tests without network
+        env:
+          NO_NETWORK: "1"
+          HF_HUB_OFFLINE: "1"
+        run: python -m pytest -q tests

@@ -1,6 +1,9 @@
 """Shared fixtures for the agent tests: a scripted fake LLM (no network) and a tiny tool registry."""
 import asyncio
 import inspect
+import ipaddress
+import os
+import socket
 import sys
 from pathlib import Path
 
@@ -8,6 +11,53 @@ import pytest
 from pydantic import Field
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+
+class NetworkBlockedError(OSError):
+    """Raised by the NO_NETWORK guard on a connect to a non-loopback address."""
+
+
+def _is_loopback(host) -> bool:
+    if isinstance(host, bytes):
+        host = host.decode("ascii", "replace")
+    host = str(host).split("%", 1)[0]          # IPv6 scope id
+    if host.lower() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False                           # any other host name: not resolved, blocked
+
+
+def block_network(monkeypatch):
+    """Patch socket.socket.connect / connect_ex: AF_INET/AF_INET6 connects to anything but loopback
+    (127.0.0.0/8, ::1, "localhost") raise NetworkBlockedError naming NO_NETWORK. AF_UNIX is untouched.
+    asyncio's selector loop and the HTTP clients go through sock.connect, so they are covered as well."""
+    real_connect, real_connect_ex = socket.socket.connect, socket.socket.connect_ex
+
+    def check(sock, address):
+        if sock.family in (socket.AF_INET, socket.AF_INET6) and isinstance(address, tuple) \
+                and not _is_loopback(address[0]):
+            raise NetworkBlockedError(f"NO_NETWORK=1: connection to {address[0]!r} blocked in tests")
+
+    def connect(self, address):
+        check(self, address)
+        return real_connect(self, address)
+
+    def connect_ex(self, address):
+        check(self, address)
+        return real_connect_ex(self, address)
+
+    monkeypatch.setattr(socket.socket, "connect", connect)
+    monkeypatch.setattr(socket.socket, "connect_ex", connect_ex)
+
+
+# With NO_NETWORK=1 the guard is installed already here, before the project modules and the test modules are
+# imported, so a download at import time (e.g. a tokenizer file) fails loudly at collection; it stays for the
+# whole session. The autouse fixture below installs it per test as well.
+if os.environ.get("NO_NETWORK") == "1":
+    _SESSION_NETWORK_GUARD = pytest.MonkeyPatch()
+    block_network(_SESSION_NETWORK_GUARD)
 
 from agent.llm import Reply, ToolCall      # noqa: E402
 from agent.tools import Args, Out, make_tool  # noqa: E402
@@ -80,6 +130,13 @@ def llm_cfg(provider="openrouter", timeout_s=60, retries=3, backoff=2.0, provide
 @pytest.fixture
 def anyio_backend():
     return "asyncio"
+
+
+@pytest.fixture(autouse=True)
+def _no_network(monkeypatch):
+    """With NO_NETWORK=1 (CI) every test runs with block_network installed."""
+    if os.environ.get("NO_NETWORK") == "1":
+        block_network(monkeypatch)
 
 
 def call(name, args="{}", id="c1"):

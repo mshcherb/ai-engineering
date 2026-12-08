@@ -1,12 +1,13 @@
-# HW2 evals on every push and pull request: the testset through the RAG pipeline, deterministic
-# scores + LLM judge, and a gate (evals/baseline.json) that fails the run when quality drops.
+# HW2 evals on pull requests, pushes to main and manual runs (workflow_dispatch): the testset through the RAG
+# pipeline, deterministic scores + LLM judge, and a gate (evals/baseline.json) that fails the run when quality drops.
 # Needs the OPENROUTER_API_KEY secret: Settings -> Secrets and variables -> Actions.
 # Cost of one run: ~$0.03 (29 answers by gpt-4o-mini + judge claude-haiku-5.5; rewrites come from the committed cache).
 name: evals
 
 on:
-  push:
   pull_request:
+  push:
+    branches: [main]
   workflow_dispatch:
 
 concurrency:
