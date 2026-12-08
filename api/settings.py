@@ -1,0 +1,87 @@
+"""API settings: config.yaml `api:` + env, overrides win (tests).
+
+Env only (never config, never a request): REDIS_URL, API_KEYS (name:key,...), MCP_CLIENT_GROUP, ALERT_WEBHOOK_URL,
+LLM_FAULTS. API keys are kept as sha256 digests only; the raw key is never stored, logged or echoed.
+"""
+import hashlib
+import os
+from pathlib import Path
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, SecretStr
+
+ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_REDIS_URL = "redis://redis:6379/0"
+
+
+def key_digest(key: str) -> str:
+    """Full sha256 hex digest of an API key; key_id = its first 16 characters."""
+    return hashlib.sha256(key.encode("utf-8")).hexdigest()
+
+
+def parse_api_keys(raw: str | None) -> dict[str, str]:
+    """API_KEYS='name:key,name2:key2' -> {sha256(key): name}. A malformed entry raises ValueError naming its
+    position only (never the key)."""
+    out: dict[str, str] = {}
+    for i, entry in enumerate(e.strip() for e in (raw or "").split(",")):
+        if not entry:
+            continue
+        name, sep, key = entry.partition(":")
+        name, key = name.strip(), key.strip()
+        if not sep or not name or not key:
+            raise ValueError(f"API_KEYS entry #{i + 1} is not name:key")
+        digest = key_digest(key)
+        if digest in out:
+            raise ValueError(f"API_KEYS entry #{i + 1} ({name}) repeats the key of {out[digest]}")
+        out[digest] = name
+    return out
+
+
+class Settings(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    # config.yaml `api:`
+    max_question_chars: int = Field(2000, gt=0)
+    timezone: str = "Europe/Kyiv"
+    retry_after_s: int = Field(30, gt=0)
+    autonomy: Literal["read_only", "confirm"] = "confirm"   # no "auto" in the API: a person confirms side effects
+    memory: bool = True
+    start_mcp: bool = True
+    warm_index: bool = True
+    redis_timeout_s: float = Field(2.0, gt=0)
+    watchlist_db: str | None = None     # None = config agent.watchlist_db
+    memory_db: str | None = None        # None = config agent.memory.db
+    # env
+    redis_url: str = DEFAULT_REDIS_URL
+    api_keys: dict[str, str] = Field(default_factory=dict, repr=False)   # sha256(key) -> name
+    mcp_client_group: str | None = None
+    alert_webhook_url: SecretStr | None = None
+    llm_faults: str | None = None
+
+    _cfg: dict = PrivateAttr(default_factory=dict)
+
+    @property
+    def cfg(self) -> dict:
+        """The whole config.yaml this Settings was loaded from (agent:, runs:, providers:, ...)."""
+        return self._cfg
+
+    @classmethod
+    def load(cls, cfg: dict | None = None, **overrides) -> "Settings":
+        """config.yaml `api:` (cfg None = load it, .env included) + env + overrides (they win)."""
+        if cfg is None:
+            from rag.rewrite import load_config
+            cfg = load_config()
+        acfg = cfg["agent"]
+        values = dict(cfg.get("api") or {})
+        values.setdefault("watchlist_db", str(ROOT / acfg["watchlist_db"]))
+        values.setdefault("memory_db", str(ROOT / (acfg.get("memory") or {}).get("db", "data/agent/memory.sqlite")))
+        env = {"redis_url": os.environ.get("REDIS_URL") or None,
+               "mcp_client_group": os.environ.get("MCP_CLIENT_GROUP") or None,
+               "alert_webhook_url": os.environ.get("ALERT_WEBHOOK_URL") or None,
+               "llm_faults": os.environ.get("LLM_FAULTS") or None}
+        values.update({k: v for k, v in env.items() if v is not None})
+        values["api_keys"] = parse_api_keys(os.environ.get("API_KEYS"))
+        values.update(overrides)
+        s = cls(**values)
+        s._cfg = cfg
+        return s

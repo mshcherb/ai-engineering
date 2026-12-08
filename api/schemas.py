@@ -1,0 +1,47 @@
+"""Request / response bodies of the API (Pydantic, extra="forbid" both ways).
+
+The question's length cap comes from Settings.max_question_chars (config api.max_question_chars) and is checked
+in the route, so it follows the config without a schema rebuild; an over-long question is the same 422
+invalid_request as any other bad body."""
+from pydantic import BaseModel, ConfigDict, Field, StrictStr, field_validator
+
+
+class Strict(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class AskRequest(Strict):
+    question: StrictStr = Field(min_length=1, description="the user's question")
+
+    @field_validator("question")
+    @classmethod
+    def not_blank(cls, v: str) -> str:
+        if not v.strip():
+            raise ValueError("question is blank")
+        return v
+
+
+class Usage(Strict):
+    steps: int
+    tokens_in: int
+    tokens_out: int
+    cached_tokens: int
+    usd: float                      # from the token prices in config.yaml
+    usd_real: float | None = None   # usage.cost reported by the provider, None when absent
+
+
+class AskResponse(Strict):
+    answer: str
+    session_id: str
+    trace_id: str
+    user_turn_id: int
+    stop: str | None = None         # None = answered within the limits; else the HW3 stop reason (partial answer)
+    partial: bool = False
+    check_note: str = ""            # note of the numbers / citations check ("" = all fine)
+    usage: Usage
+
+
+class ErrorBody(Strict):
+    error: str                      # machine code: invalid_request, unauthorized, not_found, unavailable, ...
+    message: str
+    trace_id: str | None = None
