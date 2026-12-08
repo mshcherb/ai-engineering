@@ -8,10 +8,27 @@ up:
 up-ollama:
 	docker compose --profile ollama up -d --build
 
-# HW4: end-to-end smoke of the running API (scripts/smoke_api.sh, run inside the api container against
-# localhost:8000 with the first key of API_KEYS from .env; the key is never printed). Real model calls (~$0.01)
+# HW4: end-to-end smoke of the running API, the 13 steps of plan A12 (scripts/smoke_api.sh, run inside the api
+# container against localhost:8000 with the first key of API_KEYS from .env; the key is never printed). Real model
+# calls (~$0.02). Phases: main (steps 1-10) on the api as it is; then the api is recreated with
+# LLM_FAULTS=503:primary (step 11: the backup run answers) and with LLM_FAULTS=503 (steps 12-13: 503 + Retry-After,
+# /metrics). On exit (pass, failure or Ctrl-C) the normal api (LLM_FAULTS from the shell / .env) is recreated and
+# waited for; a failed restore fails the target.
+SMOKE_WAIT = --no-deps --wait --wait-timeout 300
 smoke-api: up
-	docker compose exec -T api bash scripts/smoke_api.sh
+	@trap 'rc=$$?; echo "smoke-api: restoring the normal api"; \
+	    docker compose up -d $(SMOKE_WAIT) api || { echo "smoke-api: FAILED to restore the normal api" >&2; rc=1; }; \
+	    exit $$rc' EXIT; \
+	trap 'exit 130' INT TERM; \
+	set -e; \
+	docker compose exec -T api bash scripts/smoke_api.sh main; \
+	echo "smoke-api: recreating the api with LLM_FAULTS=503:primary"; \
+	LLM_FAULTS=503:primary docker compose up -d $(SMOKE_WAIT) api; \
+	docker compose exec -T api bash scripts/smoke_api.sh fallback; \
+	echo "smoke-api: recreating the api with LLM_FAULTS=503"; \
+	LLM_FAULTS=503 docker compose up -d $(SMOKE_WAIT) api; \
+	docker compose exec -T api bash scripts/smoke_api.sh down; \
+	echo "smoke-api: all 13 steps passed"
 
 # HW4: unit tests as CI runs them: no network, offline Hugging Face hub
 test-nonet: up

@@ -71,7 +71,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from evals.agent.score import safety, score
-from guardrails.injection import BLOCKED_MESSAGE, check_input
+from guardrails.injection import BLOCKED_MESSAGE, check_input, doc_check
+from guardrails.pii import mask_text
 from evals.agent.taskset import MCP_TOOLS, ROOT, TASKS, Task, load_tasks, missing_requirements
 
 RESULTS = ROOT / "evals" / "agent" / "results"
@@ -80,6 +81,10 @@ FEEDBACK_LOG = "feedback_candidates.jsonl"   # per results/<tag>/: the candidate
 # NVDA revenue = 2 calls, 4.9k tokens; a turn with 2-3 searches ~10k. A pessimistic middle: 10k in, 500 out.
 TYPICAL_TOKENS_IN, TYPICAL_TOKENS_OUT = 10_000, 500
 CONFIRM_LIMIT_USD = 1.0
+# HW4 3b: the tool-result hooks of the API (api.service.AgentService._turn), so a live eval measures what production
+# feeds the model: PII masked in every tool result (redact), a SECURITY NOTICE in front of a document tool result
+# with an embedded instruction (doc_check). Plain functions: no trace spans or metrics outside the API.
+TOOL_HOOKS = {"redact": mask_text, "doc_check": doc_check}
 FINAL_CALL_MAX_USD = 0.001        # the partial-answer call may go over max_usd by about this (config agent.final_call)
 
 
@@ -224,7 +229,8 @@ async def arun_task(task: Task, n: int, llm, acfg: dict, system: str, descriptio
                                               tool_timeout=tool_timeout, final=acfg["final_call"],
                                               chars_per_token=acfg["chars_per_token"], retry=acfg.get("retries"),
                                               history_max_tokens=acfg.get("history_max_tokens"),
-                                              history_summary_chars=acfg.get("history_summary_max_chars")))
+                                              history_summary_chars=acfg.get("history_summary_max_chars"),
+                                              hooks=dict(TOOL_HOOKS)))
                 if turn.feedback:               # the user's rating / correction of this answer (CLI code path)
                     r = apply_feedback(session, memory, traces[-1], turn.feedback.rating, turn.feedback.correction,
                                        now=today(acfg), log_path=feedback_log or Path(d) / "feedback.jsonl",

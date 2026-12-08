@@ -22,12 +22,21 @@ A job that ends with an error the client should see (the model down, a 404 / 409
 meanwhile) raises JobFailed(error, message) in the worker: arq finishes it (success=False, no retry: only
 Retry / cancellation are retried) and status() maps it to "failed" with that code. Anything else that failed
 (timeout, a crash past max_tries) is "failed" with job_failed, its details only in the worker's log.
+
+Serialization (3b): arq's job and result records are JSON (job_serializer / job_deserializer), not pickle: nothing
+read from Redis can run code when it is loaded. Both sides must agree: the API's pool (arq_from_url), the worker
+(WorkerSettings.job_serializer / job_deserializer) and every Job read (arq_job). enqueue() refuses a pool without
+them. An exception result is stored as {"__exception__": type name, ...}: JobFailed comes back as JobFailed, any
+other as a JobError. Jobs queued in pickle format before the switch can no longer be read (status: failed).
 """
+import json
 import logging
 import re
 import uuid
 
+from arq.connections import ArqRedis
 from arq.jobs import Job, JobStatus as ArqStatus
+from redis.asyncio import ConnectionPool
 
 from api.limits import Limiter
 from guardrails.pii import mask_text
@@ -49,11 +58,70 @@ JOB_FAILED = "the job failed; retry with a new job"
 
 
 class JobFailed(Exception):
-    """A job that finished with an error code for the client (picklable: arq stores it as the job's result)."""
+    """A job that finished with an error code for the client (arq stores it as the job's result: job_serializer)."""
 
     def __init__(self, error: str, message: str):
         super().__init__(error, message)
         self.error, self.message = error, message
+
+
+class JobError(Exception):
+    """Any other exception a job ended with, as read back from its JSON result: the type name and the text."""
+
+    def __init__(self, kind: str, text: str):
+        super().__init__(f"{kind}: {text}")
+        self.kind, self.text = kind, text
+
+
+EXC_TAG = "__exception__"
+
+
+def _encode(obj):
+    """json default: exceptions (a job's failed result) as a tagged dict; anything else is a TypeError (arq then
+    stores 'unable to serialize result' with success=False: surfaced as job_failed, never silently dropped)."""
+    if isinstance(obj, JobFailed):
+        return {EXC_TAG: "JobFailed", "error": obj.error, "message": obj.message}
+    if isinstance(obj, BaseException):
+        return {EXC_TAG: type(obj).__name__, "text": str(obj)}
+    raise TypeError(f"not JSON serializable: {type(obj).__name__}")
+
+
+def _decode(d: dict):
+    tag = d.get(EXC_TAG)
+    if tag is None:
+        return d
+    if tag == "JobFailed":
+        return JobFailed(str(d.get("error")), str(d.get("message")))
+    return JobError(str(tag), str(d.get("text", "")))
+
+
+def job_serializer(data: dict) -> bytes:
+    """arq job / result record -> UTF-8 JSON (instead of pickle)."""
+    return json.dumps(data, ensure_ascii=False, default=_encode).encode("utf-8")
+
+
+def job_deserializer(raw: bytes) -> dict:
+    """UTF-8 JSON -> arq's record; the args back as a tuple (what arq and the pickle format gave)."""
+    d = json.loads(raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else raw, object_hook=_decode)
+    if isinstance(d.get("a"), list):
+        d["a"] = tuple(d["a"])
+    return d
+
+
+ARQ_SERIALIZERS = {"job_serializer": job_serializer, "job_deserializer": job_deserializer}
+
+
+def arq_from_url(url: str, **kwargs) -> ArqRedis:
+    """The API's arq pool with the JSON serializers (ArqRedis.from_url would pass them to the connection pool);
+    no connection is made here."""
+    client = ArqRedis(ConnectionPool.from_url(url, **kwargs), **ARQ_SERIALIZERS)
+    client.auto_close_connection_pool = True        # aclose() closes the pool, as with from_url
+    return client
+
+
+def arq_job(job_id: str, pool) -> Job:
+    """arq's Job handle that reads the JSON records."""
+    return Job(job_id, pool, _deserializer=job_deserializer)
 
 
 class JobLimiter(Limiter):
@@ -85,6 +153,8 @@ def prepare_question(question: str) -> str:
 async def enqueue(pool, rds, key_id: str, question: str, session_id: str | None, trace_id: str,
                   no_cache: bool = False) -> str:
     """Owner key first (so the status is readable at once), then the arq job; -> job_id."""
+    if getattr(pool, "job_serializer", None) is not job_serializer:
+        raise RuntimeError("the arq pool has no JSON job serializer (api.jobs.arq_from_url / ARQ_SERIALIZERS)")
     job_id = uuid.uuid4().hex
     await rds.set(owner_key(job_id), key_id, ex=KEEP_RESULT_S)
     job = await pool.enqueue_job(JOB_FUNCTION, key_id, prepare_question(question), session_id, trace_id,
@@ -101,7 +171,7 @@ async def status(pool, rds, job_id: str, key_id: str) -> JobStatus | None:
         return None
     if await rds.get(owner_key(job_id)) != key_id:
         return None
-    job = Job(job_id, pool)
+    job = arq_job(job_id, pool)
     state = await job.status()
     if state in (ArqStatus.queued, ArqStatus.deferred):
         return JobStatus(job_id=job_id, status="queued")

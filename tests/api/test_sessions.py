@@ -170,11 +170,12 @@ async def test_same_session_concurrent_409(settings, redis_fake, auth):
             await asyncio.sleep(0.01)
         assert await redis_fake.exists(lock) == 1
         assert 0 < await redis_fake.pttl(lock) <= 120_000       # PX TTL on the lock
-        n = len(llm.calls)
         second = await ask(client, "А про MU?", sid)
         assert second.status_code == 409, second.text
         assert ErrorBody.model_validate(second.json()).error == "session_busy"
-        assert len(llm.calls) == n                              # the busy request did not call the model
+        # the busy request did not call the model (checked by its text: the first request's own model call may
+        # start while the second one is answered, so a call count races)
+        assert not any("А про MU?" in str(m.get("content")) for c in llm.calls for m in c["messages"])
         r = await first
         assert r.status_code == 200, r.text
 

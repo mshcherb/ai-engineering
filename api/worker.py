@@ -213,3 +213,6 @@ class WorkerSettings:
     max_tries = jobs.MAX_TRIES
     keep_result = jobs.KEEP_RESULT_S
     health_check_interval = jobs.HEALTH_CHECK_INTERVAL_S
+    # JSON, not pickle (3b): the same as the API's pool (api.jobs.arq_from_url)
+    job_serializer = staticmethod(jobs.job_serializer)
+    job_deserializer = staticmethod(jobs.job_deserializer)

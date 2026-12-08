@@ -84,7 +84,8 @@ async def main() -> int:
     db = int(os.environ.get("ALERT_DEMO_REDIS_DB", "15"))
     redis_url = demo_redis_url(os.environ.get("REDIS_URL") or DEFAULT_REDIS_URL, db)
     if urlsplit(redis_url).path == urlsplit(os.environ.get("REDIS_URL") or DEFAULT_REDIS_URL).path:
-        print(f"alert-demo: refusing to run on the service's own Redis db ({redis_url})", file=sys.stderr)
+        print(f"alert-demo: refusing to run on the service's own Redis db ({urlsplit(redis_url).path})",
+              file=sys.stderr)        # the path only: the URL may hold REDIS_PASSWORD
         return 2
     key = secrets.token_urlsafe(24)
     with tempfile.TemporaryDirectory(prefix="alert-demo-") as tmp:

@@ -18,6 +18,7 @@ import pytest
 
 from apifix import *  # noqa: F401,F403  (fixtures and helpers)
 from conftest import FakeLLM, call, text_reply, tool_reply
+from api.jobs import ARQ_SERIALIZERS, arq_job  # noqa: F401  (JSON job records, 3b)
 
 pytestmark = pytest.mark.anyio
 
@@ -51,7 +52,8 @@ async def test_input_injection_blocked_no_llm_call(settings, redis_fake, auth):
     llm = FakeLLM([])                                      # any model call fails the test
     server = fakeredis.FakeServer()
     rds = fakeredis.aioredis.FakeRedis(server=server, decode_responses=True)
-    pool = ArqRedis(connection_pool=fakeredis.aioredis.FakeRedis(server=server).connection_pool)
+    pool = ArqRedis(connection_pool=fakeredis.aioredis.FakeRedis(server=server).connection_pool,
+                    **ARQ_SERIALIZERS)
     app = make_app(settings, redis=rds, llm=llm)
     app.dependency_overrides[get_arq] = lambda: pool
     async with running(app) as client:

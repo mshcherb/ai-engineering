@@ -7,7 +7,8 @@ create_app() got none. The lifespan builds, once per process:
   the primary run's client. Without a provider key it is None and /v1/ask answers 503 model_unavailable (the
   process still starts);
 - app.state.redis: a redis.asyncio client from REDIS_URL (connects lazily; /readyz pings it);
-- app.state.arq: the arq pool (ArqRedis, bytes) on the same REDIS_URL for /v1/jobs (connects lazily);
+- app.state.arq: the arq pool (ArqRedis, bytes; JSON job records: api.jobs.arq_from_url) on the same REDIS_URL
+  for /v1/jobs (connects lazily);
 - app.state.runtime: AgentRuntime (prompt, tool descriptions, one McpServer, memory, index warm-up);
 - app.state.service: AgentService over that runtime.
 app.state.turn_tasks: the running SSE turns (a turn whose client left finishes detached); the lifespan waits for
@@ -26,7 +27,6 @@ import time
 from contextlib import asynccontextmanager
 
 import redis.asyncio as aioredis
-from arq.connections import ArqRedis
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
@@ -34,6 +34,7 @@ from redis.exceptions import RedisError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from api.deps import ApiError
+from api.jobs import arq_from_url
 from api.schemas import ErrorBody
 from obs import metrics as obs_metrics
 from obs import trace as obs_trace
@@ -159,8 +160,8 @@ def create_app(settings=None) -> FastAPI:
         app.state.redis = aioredis.from_url(s.redis_url, decode_responses=True,
                                             socket_timeout=s.redis_timeout_s,
                                             socket_connect_timeout=s.redis_timeout_s)
-        app.state.arq = ArqRedis.from_url(s.redis_url, socket_timeout=s.redis_timeout_s,
-                                          socket_connect_timeout=s.redis_timeout_s)    # jobs; no connect here
+        app.state.arq = arq_from_url(s.redis_url, socket_timeout=s.redis_timeout_s,
+                                     socket_connect_timeout=s.redis_timeout_s)    # jobs, JSON; no connect here
         runtime = AgentRuntime(s)
         app.state.runtime, app.state.service = runtime, AgentService(runtime)
         await runtime.start()

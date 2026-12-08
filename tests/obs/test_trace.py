@@ -24,6 +24,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "api"))      # apif
 
 from apifix import *  # noqa: E402,F401,F403  (fixtures and helpers)
 from conftest import FakeLLM, call, text_reply, tool_reply
+from api.jobs import ARQ_SERIALIZERS, arq_job  # noqa: E402,F401  (JSON job records, 3b)
 
 pytestmark = pytest.mark.anyio
 
@@ -185,7 +186,8 @@ def no_redis_info(monkeypatch):
 async def run_worker(pool, ctx: dict):
     from arq.worker import Worker
     from api.worker import WorkerSettings as W
-    worker = Worker(functions=W.functions, redis_pool=pool, burst=True, handle_signals=False, poll_delay=0.01,
+    worker = Worker(functions=W.functions, redis_pool=pool, **ARQ_SERIALIZERS,
+                    burst=True, handle_signals=False, poll_delay=0.01,
                     max_jobs=W.max_jobs, job_timeout=W.job_timeout, max_tries=W.max_tries,
                     keep_result=W.keep_result, ctx=ctx)
     try:
@@ -197,11 +199,11 @@ async def run_worker(pool, ctx: dict):
 async def test_trace_id_propagates_to_job(settings, trace_file, fake_search, no_redis_info):
     import api.worker
     from arq.connections import ArqRedis
-    from arq.jobs import Job
     from api.deps import get_arq
     server = fakeredis.FakeServer()
     rds = fakeredis.aioredis.FakeRedis(server=server, decode_responses=True)
-    pool = ArqRedis(connection_pool=fakeredis.aioredis.FakeRedis(server=server).connection_pool)
+    pool = ArqRedis(connection_pool=fakeredis.aioredis.FakeRedis(server=server).connection_pool,
+                    **ARQ_SERIALIZERS)
     llm = FakeLLM(search_turn())
     app = make_app(settings, redis=rds, llm=llm)
     app.dependency_overrides[get_arq] = lambda: pool
@@ -210,7 +212,7 @@ async def test_trace_id_propagates_to_job(settings, trace_file, fake_search, no_
                               headers={"X-API-Key": API_KEY})
         assert r.status_code == 202, r.text
         tid, job_id = r.headers["X-Trace-Id"], r.json()["job_id"]
-        info = await Job(job_id, pool).info()
+        info = await arq_job(job_id, pool).info()
         assert tid in info.args                         # the enqueued job carries the request's trace_id
         await asyncio.sleep(0.05)                       # a measurable queue wait
         ctx = {"settings": settings}

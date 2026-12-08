@@ -55,6 +55,7 @@ from openai import APIConnectionError
 
 from apifix import *  # noqa: F401,F403  (fixtures and helpers)
 from conftest import FakeLLM
+from api.jobs import ARQ_SERIALIZERS, arq_job  # noqa: F401  (JSON job records, 3b)
 
 pytestmark = pytest.mark.anyio
 
@@ -111,7 +112,8 @@ def text_redis(server):
 
 def arq_pool(server):
     from arq.connections import ArqRedis
-    return ArqRedis(connection_pool=fakeredis.aioredis.FakeRedis(server=server).connection_pool)
+    return ArqRedis(connection_pool=fakeredis.aioredis.FakeRedis(server=server).connection_pool,
+                    **ARQ_SERIALIZERS)
 
 
 @pytest.fixture
@@ -162,7 +164,8 @@ async def run_worker(pool, ctx: dict):
     """A burst arq worker with the WorkerSettings of api.worker: runs every queued job to the end, then returns."""
     from arq.worker import Worker
     from api.worker import WorkerSettings as W
-    worker = Worker(functions=W.functions, redis_pool=pool, burst=True, handle_signals=False, poll_delay=0.01,
+    worker = Worker(functions=W.functions, redis_pool=pool, **ARQ_SERIALIZERS,
+                    burst=True, handle_signals=False, poll_delay=0.01,
                     max_jobs=W.max_jobs, job_timeout=W.job_timeout, max_tries=W.max_tries,
                     keep_result=W.keep_result, ctx=ctx)
     try:
@@ -230,8 +233,7 @@ async def test_post_job_202_job_id_location(tmp_path, openai_fake, rds, pool, mo
         assert WorkerSettings.keep_result - 5 <= await rds.ttl(owner) <= WorkerSettings.keep_result
 
         # the arq job carries (key_id, question, session_id, trace_id) for ask_job
-        from arq.jobs import Job
-        info = await Job(acc.job_id, pool).info()
+        info = await arq_job(acc.job_id, pool).info()
         assert info.function == "ask_job"
         assert info.args[:3] == (key_id(), Q, None) and info.args[3] == r.headers["X-Trace-Id"], info.args
 
@@ -367,10 +369,9 @@ async def test_worker_crash_job_retried_once_idempotent(settings, rds, pool):
     one budget charge."""
     import api.worker
     from api.schemas import JobStatus
-    from arq.jobs import Job
     async with running(jobs_app(settings, rds, pool)) as client:
         job_id = (await post_job(client)).json()["job_id"]
-        info = await Job(job_id, pool).info()
+        info = await arq_job(job_id, pool).info()
 
         # attempt 1: what a worker does before it runs the function, then the process dies inside the turn
         await rds.set(f"arq:in-progress:{job_id}", "1", px=100)
@@ -395,7 +396,7 @@ async def test_worker_crash_job_retried_once_idempotent(settings, rds, pool):
         r = await get_job(client, job_id)
         st = JobStatus.model_validate(r.json())
         assert st.status == "done", st
-        result = await Job(job_id, pool).result_info()
+        result = await arq_job(job_id, pool).result_info()
         assert result.job_try == 2 and result.success
 
     assert len(llm.calls) == 1                           # the retry ran the turn exactly once
@@ -404,3 +405,76 @@ async def test_worker_crash_job_retried_once_idempotent(settings, rds, pool):
     assert st.result.user_turn_id == 1
     budget = [k async for k in rds.scan_iter(f"ae:budget:{key_id()}:*")]
     assert len(budget) == 1 and int(await rds.hget(budget[0], "tokens")) == TURN_TOKENS    # charged once
+
+
+# ---------------------------------------------------------------- HW4 3b: arq jobs as JSON, not pickle
+
+def test_job_serializer_json_round_trip():
+    """api.jobs.job_serializer / job_deserializer: arq's job and result dicts as UTF-8 JSON; args come back as a
+    tuple (as with pickle); JobFailed comes back as JobFailed, any other exception as a JobError (type + text);
+    a value JSON cannot hold raises (arq then stores 'unable to serialize result' as a failed result)."""
+    import json
+    from api import jobs
+    data = {"t": 1, "f": "ask_job", "a": ("k" * 16, Q, None, "t" * 32), "k": {"no_cache": True}, "et": 1}
+    raw = jobs.job_serializer(data)
+    assert isinstance(raw, bytes) and json.loads(raw.decode("utf-8"))["a"][1] == Q
+    back = jobs.job_deserializer(raw)
+    assert back["a"] == data["a"] and isinstance(back["a"], tuple) and back["k"] == {"no_cache": True}
+
+    failed = jobs.job_deserializer(jobs.job_serializer({**data, "s": False, "r": jobs.JobFailed("x_err", "msg")}))
+    assert isinstance(failed["r"], jobs.JobFailed) and (failed["r"].error, failed["r"].message) == ("x_err", "msg")
+    other = jobs.job_deserializer(jobs.job_serializer({**data, "s": False, "r": TimeoutError("slow")}))
+    assert isinstance(other["r"], jobs.JobError) and not isinstance(other["r"], jobs.JobFailed)
+    assert other["r"].kind == "TimeoutError" and "slow" in str(other["r"])
+    with pytest.raises(TypeError):
+        jobs.job_serializer({**data, "r": object()})
+
+
+def test_worker_and_pools_share_the_json_serializer():
+    from api import jobs
+    from api.worker import WorkerSettings
+    assert WorkerSettings.job_serializer is jobs.job_serializer
+    assert WorkerSettings.job_deserializer is jobs.job_deserializer
+    pool = jobs.arq_from_url("redis://localhost:6379/0")     # no connection yet
+    assert pool.job_serializer is jobs.job_serializer and pool.job_deserializer is jobs.job_deserializer
+    assert jobs.arq_job("a" * 32, pool)._deserializer is jobs.job_deserializer
+
+
+async def test_enqueue_refuses_a_pickle_pool(server, rds):
+    """A pool without the JSON serializer would queue pickle the worker cannot read: refused, nothing queued."""
+    from arq.connections import ArqRedis
+    from api import jobs
+    plain = ArqRedis(connection_pool=fakeredis.aioredis.FakeRedis(server=server).connection_pool)
+    with pytest.raises(RuntimeError, match="JSON"):
+        await jobs.enqueue(plain, rds, key_id(), Q, None, "t" * 32)
+    assert await queue_len(rds) == 0
+
+
+async def test_job_and_result_stored_as_json(settings, server, rds, pool):
+    """A job round-trips through Redis as JSON: arq:job:{id} (args) and arq:result:{id} (the response / the
+    JobFailed) are UTF-8 JSON, never pickle; the status reads them back."""
+    import json
+    from api.schemas import JobStatus
+    raw_redis = fakeredis.aioredis.FakeRedis(server=server)          # bytes: what is stored
+    async with running(jobs_app(settings, rds, pool)) as client:
+        ok_id = (await post_job(client)).json()["job_id"]
+        queued = json.loads((await raw_redis.get(f"arq:job:{ok_id}")).decode("utf-8"))
+        assert queued["f"] == "ask_job" and queued["a"][0] == key_id() and queued["a"][1] == Q
+        ctx = await worker_ctx(settings, rds, EndlessLLM())
+        try:
+            await run_worker(pool, ctx)
+            down_id = (await post_job(client, question="Що пишуть про AMD?")).json()["job_id"]
+            ctx["llm"] = DownLLM()
+            await run_worker(pool, ctx)
+        finally:
+            import api.worker
+            await api.worker.shutdown(ctx)
+        done = json.loads((await raw_redis.get(f"arq:result:{ok_id}")).decode("utf-8"))
+        assert done["s"] is True and done["r"]["answer"] == ANSWER
+        failed = json.loads((await raw_redis.get(f"arq:result:{down_id}")).decode("utf-8"))
+        assert failed["s"] is False and failed["r"]["__exception__"] == "JobFailed"
+        assert failed["r"]["error"] == "model_unavailable"
+        st_ok = JobStatus.model_validate((await get_job(client, ok_id)).json())
+        st_down = JobStatus.model_validate((await get_job(client, down_id)).json())
+    assert st_ok.status == "done" and st_ok.result.answer == ANSWER
+    assert (st_down.status, st_down.error) == ("failed", "model_unavailable")

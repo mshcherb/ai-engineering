@@ -24,6 +24,7 @@ import openai
 import pytest
 
 from apifix import *  # noqa: F401,F403  (fixtures and helpers)
+from api.jobs import ARQ_SERIALIZERS, arq_job  # noqa: F401  (JSON job records, 3b)
 
 pytestmark = pytest.mark.anyio
 
@@ -348,7 +349,8 @@ async def run_job(settings, server, rds):
     import api.worker
     from api.deps import get_arq
     from api.worker import WorkerSettings as W
-    pool = ArqRedis(connection_pool=fakeredis.aioredis.FakeRedis(server=server).connection_pool)
+    pool = ArqRedis(connection_pool=fakeredis.aioredis.FakeRedis(server=server).connection_pool,
+                    **ARQ_SERIALIZERS)
     app = fallback_app(settings, rds)
     app.dependency_overrides[get_arq] = lambda: pool
     async with running(app) as client:
@@ -358,7 +360,8 @@ async def run_job(settings, server, rds):
         ctx = {"settings": settings}
         await api.worker.startup(ctx)
         ctx["app_redis"] = rds
-        worker = Worker(functions=W.functions, redis_pool=pool, burst=True, handle_signals=False, poll_delay=0.01,
+        worker = Worker(functions=W.functions, redis_pool=pool, **ARQ_SERIALIZERS,
+                    burst=True, handle_signals=False, poll_delay=0.01,
                         max_jobs=W.max_jobs, job_timeout=W.job_timeout, max_tries=W.max_tries,
                         keep_result=W.keep_result, ctx=ctx)
         try:

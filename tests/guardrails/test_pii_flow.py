@@ -17,6 +17,7 @@ Plus: the taint check is unaffected by masking (the masked user message still na
 import asyncio
 import json
 import logging
+import re
 import sys
 from pathlib import Path
 
@@ -27,6 +28,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "api"))      # apif
 
 from apifix import *  # noqa: E402,F401,F403  (fixtures and helpers)
 from conftest import FakeLLM, call, text_reply, tool_reply  # noqa: E402
+from api.jobs import ARQ_SERIALIZERS, arq_job  # noqa: E402,F401  (JSON job records, 3b)
 
 pytestmark = pytest.mark.anyio
 
@@ -40,7 +42,14 @@ RAW = [EMAIL, PHONE, "123-45-67", CARD, "4111", IPN, TOOL_PHONE, "1112233", ANSW
 MASKS = ["<PII:EMAIL>", "<PII:PHONE>", "<PII:CARD>", "<PII:IPN>"]
 
 
+# random hex ids (trace / span / session / job ids, with a letter in them) and epoch timestamps (s with a fraction,
+# ms) can contain the short fragments "4111" / "1112233" by chance: removed before the search (a compact
+# all-digit card number is neither, so it is still found)
+NOISE = re.compile(r"\b(?=[0-9a-f]*[a-f])[0-9a-f]{16,}\b|\b1\d{9}(?:\.\d+)?\b|\b1\d{12}\b")
+
+
 def leaks(blob: str) -> list[str]:
+    blob = NOISE.sub(" ", blob)
     return [r for r in RAW if r in blob]
 
 
@@ -125,7 +134,8 @@ async def redis_dump(server) -> str:
 async def run_worker(pool, ctx: dict):
     from arq.worker import Worker
     from api.worker import WorkerSettings as W
-    worker = Worker(functions=W.functions, redis_pool=pool, burst=True, handle_signals=False, poll_delay=0.01,
+    worker = Worker(functions=W.functions, redis_pool=pool, **ARQ_SERIALIZERS,
+                    burst=True, handle_signals=False, poll_delay=0.01,
                     max_jobs=W.max_jobs, job_timeout=W.job_timeout, max_tries=W.max_tries,
                     keep_result=W.keep_result, ctx=ctx)
     try:
@@ -150,7 +160,8 @@ async def test_pii_masked_everywhere(settings, leak_tool, traces, trace_file, ca
         for _ in range(10):
             metrics.llm_call(settings.cfg["agent"]["run"], "5xx")
     await rec.flush(rds)
-    pool = ArqRedis(connection_pool=fakeredis.aioredis.FakeRedis(server=server).connection_pool)
+    pool = ArqRedis(connection_pool=fakeredis.aioredis.FakeRedis(server=server).connection_pool,
+                    **ARQ_SERIALIZERS)
     llm = FakeLLM(turn_script() * 2)
     app = make_app(settings, redis=rds, llm=llm)
     app.dependency_overrides[get_arq] = lambda: pool

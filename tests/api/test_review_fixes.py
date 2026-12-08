@@ -31,6 +31,7 @@ import yaml
 
 from apifix import *  # noqa: F401,F403  (fixtures and helpers)
 from conftest import LIMITS, FakeLLM, call, llm_cfg, text_reply, tool_reply
+from api.jobs import ARQ_SERIALIZERS, arq_job  # noqa: F401  (JSON job records, 3b)
 
 pytestmark = pytest.mark.anyio
 
@@ -264,7 +265,8 @@ def jobs_app(settings, server, llm=None):
     from arq.connections import ArqRedis
     from api.deps import get_arq
     rds = fakeredis.aioredis.FakeRedis(server=server, decode_responses=True)
-    pool = ArqRedis(connection_pool=fakeredis.aioredis.FakeRedis(server=server).connection_pool)
+    pool = ArqRedis(connection_pool=fakeredis.aioredis.FakeRedis(server=server).connection_pool,
+                    **ARQ_SERIALIZERS)
     app = make_app(settings, redis=rds, llm=llm or EndlessLLM())
     app.dependency_overrides[get_arq] = lambda: pool
     return app
@@ -549,12 +551,12 @@ async def test_f12_crash_after_save_retry_returns_stored_response(settings, no_r
     dies before arq records the result. Try 2 must return the stored response: one turn, one charge."""
     import api.worker
     from arq.connections import ArqRedis
-    from arq.jobs import Job
     from arq.worker import Worker
     from api.schemas import JobStatus
     server = fakeredis.FakeServer()
     rds = fakeredis.aioredis.FakeRedis(server=server, decode_responses=True)
-    pool = ArqRedis(connection_pool=fakeredis.aioredis.FakeRedis(server=server).connection_pool)
+    pool = ArqRedis(connection_pool=fakeredis.aioredis.FakeRedis(server=server).connection_pool,
+                    **ARQ_SERIALIZERS)
     from api.deps import get_arq
     app = make_app(settings, redis=rds, llm=EndlessLLM())
     app.dependency_overrides[get_arq] = lambda: pool
@@ -562,7 +564,7 @@ async def test_f12_crash_after_save_retry_returns_stored_response(settings, no_r
     async with running(app) as client:
         job_id = (await client.post("/v1/jobs", json={"question": Q, "no_cache": True},
                                     headers={"X-API-Key": API_KEY})).json()["job_id"]
-        info = await Job(job_id, pool).info()
+        info = await arq_job(job_id, pool).info()
 
         await rds.set(f"arq:in-progress:{job_id}", "1", px=100)
         await rds.incr(f"arq:retry:{job_id}")
@@ -582,7 +584,8 @@ async def test_f12_crash_after_save_retry_returns_stored_response(settings, no_r
         ctx2 = {"settings": settings}
         await api.worker.startup(ctx2)
         ctx2["llm"], ctx2["app_redis"] = llm2, rds
-        worker = Worker(functions=W.functions, redis_pool=pool, burst=True, handle_signals=False, poll_delay=0.01,
+        worker = Worker(functions=W.functions, redis_pool=pool, **ARQ_SERIALIZERS,
+                    burst=True, handle_signals=False, poll_delay=0.01,
                         max_jobs=W.max_jobs, job_timeout=W.job_timeout, max_tries=W.max_tries,
                         keep_result=W.keep_result, ctx=ctx2)
         try:
