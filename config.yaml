@@ -169,3 +169,6 @@ api:
   start_mcp: true               # one MCP server per process (D15), started in the lifespan (tests: false)
   warm_index: true              # load the search index + reranker in the lifespan, /readyz 503 until done (tests: false)
   redis_timeout_s: 2            # connect / command timeout of the Redis client and the /readyz ping
+  session:                      # sessions in Redis (D16): ae:sess:{sid} JSON, owner = key_id
+    ttl_s: 86400                # TTL of a session, set again on every turn
+    lock_ttl_ms: 120000         # one turn at a time per session (SET NX PX; busy -> 409 session_busy)

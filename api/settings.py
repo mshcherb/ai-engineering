@@ -37,6 +37,14 @@ def parse_api_keys(raw: str | None) -> dict[str, str]:
     return out
 
 
+class SessionSettings(BaseModel):
+    """config.yaml api.session: Redis sessions (api.sessions.SessionStore)."""
+    model_config = ConfigDict(extra="forbid")
+
+    ttl_s: int = Field(86400, gt=0)             # ae:sess:{sid}, renewed on every turn
+    lock_ttl_ms: int = Field(120_000, gt=0)     # ae:sess:{sid}:lock (SET NX PX): never a lock without expiry
+
+
 class Settings(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -49,6 +57,7 @@ class Settings(BaseModel):
     start_mcp: bool = True
     warm_index: bool = True
     redis_timeout_s: float = Field(2.0, gt=0)
+    session: SessionSettings = Field(default_factory=SessionSettings)
     watchlist_db: str | None = None     # None = config agent.watchlist_db
     memory_db: str | None = None        # None = config agent.memory.db
     # env

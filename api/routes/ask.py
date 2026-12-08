@@ -1,8 +1,9 @@
 """POST /v1/ask: one question -> one answer (JSON). The streaming variant (SSE) comes in A10."""
 from fastapi import APIRouter, Depends, Request
 
-from api.deps import ApiError, get_llm, get_service, get_settings, require_key
+from api.deps import ApiError, get_llm, get_redis, get_service, get_settings, require_key
 from api.schemas import AskRequest, AskResponse, Usage
+from api.sessions import SessionStore
 
 router = APIRouter()
 
@@ -11,7 +12,8 @@ MODEL_UNAVAILABLE = "Сервіс моделі тимчасово недосту
 
 @router.post("/v1/ask", response_model=AskResponse)
 async def ask(body: AskRequest, request: Request, key_id: str = Depends(require_key),
-              settings=Depends(get_settings), llm=Depends(get_llm), service=Depends(get_service)) -> AskResponse:
+              settings=Depends(get_settings), llm=Depends(get_llm), service=Depends(get_service),
+              rds=Depends(get_redis)) -> AskResponse:
     retry = {"Retry-After": str(settings.retry_after_s)}
     if len(body.question) > settings.max_question_chars:
         raise ApiError(422, "invalid_request", f"question: at most {settings.max_question_chars} characters")
@@ -19,7 +21,8 @@ async def ask(body: AskRequest, request: Request, key_id: str = Depends(require_
     if not ready:
         raise ApiError(503, "not_ready", f"the service is not ready ({why})", retry)
     trace_id = request.state.trace_id
-    trace = await service.handle(body.question, key_id, trace_id, llm)
+    store = SessionStore(rds, settings.session.ttl_s, settings.session.lock_ttl_ms)
+    trace = await service.handle(body.question, key_id, trace_id, llm, store=store, session_id=body.session_id)
     if str(trace.get("stop") or "").startswith("llm_error"):   # both runs failed (fallback / stale cache: 3b, A9)
         raise ApiError(503, "model_unavailable", MODEL_UNAVAILABLE, retry)
     return to_response(trace, trace_id)

@@ -103,7 +103,7 @@ class AgentRuntime:
         return self.prompt_template.replace(TODAY, today)
 
     def new_session(self, key_id: str) -> Session:
-        """A fresh session of one API key (A7 loads / saves sessions in Redis instead)."""
+        """A fresh session of one API key (memory and today as api.sessions.SessionStore.load reconnects them)."""
         return Session(user_id=key_id, memory=self.memory, today=self.today)
 
     def registry(self, session: Session):

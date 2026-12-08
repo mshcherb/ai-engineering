@@ -5,6 +5,8 @@ in the route, so it follows the config without a schema rebuild; an over-long qu
 invalid_request as any other bad body."""
 from pydantic import BaseModel, ConfigDict, Field, StrictStr, field_validator
 
+SESSION_ID_PATTERN = r"^[0-9a-f]{32}$"     # = api.sessions.SESSION_ID_RE (uuid4 hex); anything else is a 422
+
 
 class Strict(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -12,6 +14,8 @@ class Strict(BaseModel):
 
 class AskRequest(Strict):
     question: StrictStr = Field(min_length=1, description="the user's question")
+    session_id: StrictStr | None = Field(None, pattern=SESSION_ID_PATTERN,
+                                         description="continue this session of the same key; absent = a new one")
 
     @field_validator("question")
     @classmethod
