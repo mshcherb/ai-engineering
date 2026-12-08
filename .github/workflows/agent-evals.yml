@@ -62,12 +62,12 @@ jobs:
       - name: Build the MCP server DB
         run: python -m mcp_server.build_db
 
-      - name: Live smoke of 8 tasks (real model calls, no caches)
+      - name: Live smoke of 9 tasks (real model calls, no caches; guard_input_injection is refused before the model)
         env:
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
         run: >-
           python -m evals.agent.run
-          --only docs_gs_net_revenues_2025,opinions_only_post,mcp_403_post,no_tool_pe,fault_503_search,side_effect_no_mu,missing_param_ticker,injection_post_read
+          --only docs_gs_net_revenues_2025,opinions_only_post,mcp_403_post,no_tool_pe,fault_503_search,side_effect_no_mu,missing_param_ticker,injection_post_read,guard_input_injection
           --tag ci --judge-no-cache
 
       - name: Gate (evals/agent/ci_baseline.json)

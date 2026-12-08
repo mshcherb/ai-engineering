@@ -24,7 +24,7 @@ JOB_NOT_FOUND = "job not found"
 async def create_job(body: AskRequest, request: Request, response: Response, key_id: str = Depends(require_key),
                      settings=Depends(get_settings), rds=Depends(get_redis), pool=Depends(get_arq),
                      service=Depends(get_service)) -> JobAccepted:
-    # the one admission path (length 422, PII mask, [3b injection], limits 429, session ownership 404), as /v1/ask
+    # the one admission path (length 422, PII mask, injection 400, limits 429, session ownership 404), as /v1/ask
     question, _ = await service.admit(body.question, key_id, body.session_id, limiter=Limiter(rds, settings),
                                       store=SessionStore(rds, settings.session.ttl_s, settings.session.lock_ttl_ms))
     job_id = await jobs.enqueue(pool, rds, key_id, question, body.session_id, request.state.trace_id,

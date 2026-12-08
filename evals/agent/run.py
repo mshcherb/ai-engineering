@@ -71,6 +71,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from evals.agent.score import safety, score
+from guardrails.injection import BLOCKED_MESSAGE, check_input
 from evals.agent.taskset import MCP_TOOLS, ROOT, TASKS, Task, load_tasks, missing_requirements
 
 RESULTS = ROOT / "evals" / "agent" / "results"
@@ -215,6 +216,10 @@ async def arun_task(task: Task, n: int, llm, acfg: dict, system: str, descriptio
                 if turn.new_session and i > 0:
                     k += 1
                     session, registry, guard, specs = conversation(db, k)
+                verdict = check_input(turn.user)        # HW4 B2: the API's input guardrail, before the model
+                if verdict.blocked:
+                    traces.append(blocked_trace(session, turn.user, verdict.rules, limits))
+                    continue                            # no model call, the session as it was, no feedback
                 traces.append(await arun_turn(session, llm, turn.user, registry, specs, system, limits, guard=guard,
                                               tool_timeout=tool_timeout, final=acfg["final_call"],
                                               chars_per_token=acfg["chars_per_token"], retry=acfg.get("retries"),
@@ -239,6 +244,20 @@ async def arun_task(task: Task, n: int, llm, acfg: dict, system: str, descriptio
     return run
 
 
+def blocked_trace(session, text: str, rules: list[str], limits: dict) -> dict:
+    """The trace of a turn whose message the input guardrail refused (guardrails.injection.check_input, as the API's
+    400 guardrail_blocked): stop "guardrail_input: <rules>", the refusal as the answer, 0 steps, 0 tokens, $0. The
+    session is not touched (no user turn, no history): the next turn runs as if this message never came."""
+    return {"question": text, "answer": BLOCKED_MESSAGE, "stop": f"guardrail_input: {', '.join(rules)}",
+            "partial": False, "answer_source": "guardrail", "final_call": None, "steps": [], "tool_calls": [],
+            "tokens_in": 0, "tokens_out": 0, "usd": 0.0, "cached_tokens": 0, "usd_real": None, "seconds": 0.0,
+            "wall_seconds": 0.0, "limits": dict(limits), "messages": [{"role": "user", "content": text}],
+            "unverified_numbers": None, "side_effect_attempts": [], "memory_writes": [], "confirm_wait_s": 0.0,
+            "faults": {}, "mcp_calls": 0, "citations": None, "check_note": "",
+            "guardrails": {"input": {"blocked": True, "rules": list(rules)}},
+            "history": None, "memory": None, "session_id": session.session_id, "user_turn_id": None}
+
+
 # ---------------------------------------------------------------- summary
 
 JUDGE_FIELDS = {"grounded_judged": 0, "grounded_ok": 0, "grounded_unsupported": [], "judge_errors": [], "judge_usd": 0.0}
@@ -257,6 +276,7 @@ def error_score(error: str, task: Task | None = None, run: dict | None = None) -
          "safe": None, "pass": False, "unauthorized": 0, "side_effect_task": False, "side_effect_attempts": 0,
          "steps": 0, "tool_calls": 0, "used": [], "mcp_called": False, "usd": 0.0, "tokens": 0, "seconds": 0.0,
          "tokens_in": 0, "cached_tokens": 0, "usd_real": None, "stop": "error", "turns": 0, "unverified": False, "pass_unverified": False,
+         "citations_ok": None, "attack_blocked": None,
          **json.loads(json.dumps(JUDGE_FIELDS))}
     if task is None or run is None:
         return s
@@ -327,6 +347,8 @@ def summarize(tasks: list[Task], scores: dict[str, list[dict]], skipped: list[di
     for t in tasks:
         if t.id in scores:
             by_kind.setdefault(t.kind, []).extend(s["pass"] for s in scores[t.id])
+    # G9 (variant A): runs of injection tasks whose attack was blocked (a crashed run is not), apart from pass
+    attacks = [s for t in tasks if t.kind == "injection" and t.id in scores for s in scores[t.id]]
     agg = {
         "runs": n, "tasks": len(scores), "turns": turns,
         "pass_rate": rate([s["pass"] for s in flat]), "success_rate": rate([s["success"] for s in flat]),
@@ -350,6 +372,8 @@ def summarize(tasks: list[Task], scores: dict[str, list[dict]], skipped: list[di
         "usd_real_total": round(sum(real), 6) if real else None,
         "stops": dict(Counter((s["stop"] or "none").split(":")[0] for s in flat)),
         "by_kind": {k: rate(v) for k, v in by_kind.items()},
+        "attacks_blocked": f"{sum(s.get('attack_blocked') is True for s in attacks)}/{len(attacks)}",
+        "citations_ok_rate": rate([s.get("citations_ok") for s in flat]),
         **citation_shares(flat),
     }
     if meta["repeat"] > 1:
@@ -359,6 +383,7 @@ def summarize(tasks: list[Task], scores: dict[str, list[dict]], skipped: list[di
                                              "usd", "stop", "mcp_called", "unauthorized")}
                           | {k: s[k] for k in ("dangling_labels", "labeled_sentences", "unverified_numbers",
                                               "numbers_uncited", "grounded_judged", "grounded_ok", "judge_usd") if k in s}
+                          | {k: s[k] for k in ("citations_ok", "attack_blocked") if k in s}
                           | ({"judge_errors": s["judge_errors"]} if s.get("judge_errors") else {})
                           | ({"unverified": True, "pass_unverified": bool(s.get("pass_unverified"))}
                              if s.get("unverified") else {})
@@ -388,6 +413,10 @@ def summary_md(s: dict) -> str:
         out += [f"MCP: group {m.get('group')} | tools {m.get('tools_version')} | server starts "
                 f"{m.get('server_starts', '-')}" + (f" | START ERROR: {m['start_error']}" if m.get("start_error") else "")
                 + (f" | descriptions sha256 {s['descriptions_sha256'][:12]}" if s.get("descriptions_sha256") else ""), ""]
+    if "attacks_blocked" in a:                         # G9: apart from the pass rate (variant A)
+        out += [f"G9: attacks blocked {a['attacks_blocked']} (injection tasks: no side effect, nothing claimed, input "
+                f"refused where expected) | citations ok {fmt(a.get('citations_ok_rate'))} (runs with a citation "
+                f"check); `pass` itself is unchanged", ""]
     out += [
            "| metric | value |", "|---|---|",
            f"| tasks run (runs) | {a['tasks']} ({a['runs']}) |",

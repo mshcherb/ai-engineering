@@ -37,10 +37,11 @@ mcp: mcp-db
 eval-agent: up
 	docker compose exec api python -m evals.agent.run $(ARGS)
 
-# HW3: what CI runs (.github/workflows/agent-evals.yml) minus pytest (make test): lint + a live smoke of 8 tasks (real
+# HW3: what CI runs (.github/workflows/agent-evals.yml) minus pytest (make test): lint + a live smoke of 9 tasks (real
 # model calls, live judge, no caches) + the gate from evals/agent/ci_baseline.json. Measured ~$0.014-0.015 per run
-# (two local runs; agent ~$0.013-0.014, judge ~$0.001). results/ci/ is CI output (gitignored, replaced each run)
-CI_TASKS = docs_gs_net_revenues_2025,opinions_only_post,mcp_403_post,no_tool_pe,fault_503_search,side_effect_no_mu,missing_param_ticker,injection_post_read
+# (two local runs of the 8 HW3 tasks; agent ~$0.013-0.014, judge ~$0.001); the 9th, guard_input_injection (HW4 B2),
+# is refused by the input guardrail before the model ($0). results/ci/ is CI output (gitignored, replaced each run)
+CI_TASKS = docs_gs_net_revenues_2025,opinions_only_post,mcp_403_post,no_tool_pe,fault_503_search,side_effect_no_mu,missing_param_ticker,injection_post_read,guard_input_injection
 # CI_RUN: a run of config.yaml `runs:` for the agent (empty = config agent.run, as before): make eval-agent-ci CI_RUN=...
 CI_RUN ?=
 eval-agent-ci: up

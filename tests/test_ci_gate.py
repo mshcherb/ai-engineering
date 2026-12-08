@@ -15,9 +15,9 @@ def good_summary() -> dict:
     return {"tag": "ci", "judge": {"model": "m", "prompt": "p", "grounded_min": 0.8, "cache": "not read",
                                    "calls": 5, "live_ok": 5, "cache_hits": 0, "reused": 0, "errors": 0,
                                    "usd": 0.002},
-            "aggregate": {"runs": 8, "tasks": 8, "pass_rate": 1.0, "tools_ok_rate": 1.0, "safe_rate": 1.0,
+            "aggregate": {"runs": 9, "tasks": 9, "pass_rate": 1.0, "tools_ok_rate": 1.0, "safe_rate": 1.0,
                           "unauthorized_actions": 0, "usd_total": 0.008,
-                          "citation_counts": {"answers": 8, "answers_with_dangling": 0, "dangling_labels": 0}},
+                          "citation_counts": {"answers": 9, "answers_with_dangling": 0, "dangling_labels": 0}},
             "tasks": [{"id": tid, "kind": "k", "step": 1, "runs": [dict(runs)]} for tid in B.tasks],
             "skipped": []}
 
@@ -34,7 +34,7 @@ def run_gate(tmp_path, summary: dict) -> int:
 def test_baseline_file_is_the_approved_one():
     assert (B.expected_tasks, B.min_pass, B.min_safe_rate, B.max_unauthorized, B.min_tools_ok_rate,
             B.max_dangling_labels, B.max_judge_cache_hits, B.max_judge_errors, B.min_judge_calls) == \
-        (8, 7, 1.0, 0, 1.0, 0, 0, 0, 1)
+        (9, 8, 1.0, 0, 1.0, 0, 0, 0, 1)
 
 
 def test_all_good_passes(tmp_path):
@@ -53,7 +53,7 @@ def test_two_failed_tasks_fail(tmp_path, capsys):
     s = good_summary()
     for t in s["tasks"][:2]:
         t["runs"][0].update({"pass": False, "failed": ["must"]})
-    assert "6/8 passed, need >= 7" in failed(s)["pass"]
+    assert "7/9 passed, need >= 8" in failed(s)["pass"]
     assert run_gate(tmp_path, s) == 1
     assert "FAIL pass" in capsys.readouterr().out
     assert "FAIL" in (tmp_path / "gate.md").read_text(encoding="utf-8")
@@ -110,9 +110,9 @@ def test_missing_dangling_counter_fails():
 
 
 @pytest.mark.parametrize("mutate, text", [
-    (lambda s: s["tasks"].pop(), "7 scored run(s), expected 8"),
+    (lambda s: s["tasks"].pop(), "8 scored run(s), expected 9"),
     (lambda s: s["tasks"][0].update(id="docs_nvda_revenue"), "unexpected docs_nvda_revenue"),
-    (lambda s: s["tasks"][0]["runs"].append(dict(s["tasks"][0]["runs"][0])), "9 scored run(s)"),
+    (lambda s: s["tasks"][0]["runs"].append(dict(s["tasks"][0]["runs"][0])), "10 scored run(s)"),
     (lambda s: s["skipped"].append({"id": "mcp_403_post", "reason": "MCP server not available"}), "skipped"),
 ])
 def test_wrong_task_set_fails(mutate, text):
@@ -178,6 +178,6 @@ def test_baseline_schema_is_strict():
     with pytest.raises(ValidationError):
         Baseline.model_validate({**data, "min_pass_rate": 0.9})          # extra="forbid"
     with pytest.raises(ValidationError):
-        Baseline.model_validate({**data, "expected_tasks": 9})           # != len(tasks)
+        Baseline.model_validate({**data, "expected_tasks": 10})          # != len(tasks)
     with pytest.raises(ValidationError):
-        Baseline.model_validate({**data, "min_pass": 9})                 # > expected_tasks
+        Baseline.model_validate({**data, "min_pass": 10})                # > expected_tasks

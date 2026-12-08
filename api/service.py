@@ -17,8 +17,8 @@ follow-ups and the taint check work), saves it and answers the cached response w
 request's trace_id; the model is not called. After a miss the turn is written (fresh + stale) only when
 uncacheable_reason(trace) is None: a plain answer with no errors, side effects, memory writes or degradation.
 Admission (review F8): admit() is the ONE admission path of /v1/ask, /v1/ask/stream and /v1/jobs (prepare() calls
-it; the jobs route calls it before the enqueue): question length (422), the PII mask (B1), [3b: injection check],
-limits (429), session ownership (404). The same refusals in the same order on every endpoint.
+it; the jobs route calls it before the enqueue): question length (422), the PII mask (B1), the injection check (B2:
+400 guardrail_blocked), limits (429), session ownership (404). The same refusals in the same order on every endpoint.
 PII (3b B1, plan §2.8): admit() returns the MASKED question (guardrails.pii); everything after it (cache key,
 session, model, arq job args) sees only masks. Tool results are masked by the loop's `redact` hook before the
 model and the trace see them; the finished trace (answer included) is masked as a whole; the session is masked by
@@ -28,6 +28,12 @@ is not even looked up.
 Charging (review F3): the turn's running totals are reachable before it ends (agent.loop live["trace"]), and run()
 charges the budget exactly once in `finally`: also a turn that was cancelled (client gone, shutdown, job timeout)
 or raised after a model call.
+Injection (3b B2, plan §2.9, Q6): admit() runs guardrails.injection.check_input on the (masked) question; any rule
+-> 400 guardrail_blocked with a generic message (no rule id in the body; the rules go to the log), before the limits,
+so the model is never called and nothing is counted or queued. Tool results of the document tools are annotated,
+never blocked: the loop's doc_check hook (guardrails.injection.doc_check) puts a SECURITY NOTICE in front of a
+document with an embedded instruction in the model's copy; trace["guardrails"]["doc_check"] records it. The side
+effects stay guarded in code (taint check, the person's yes).
 Fencing (review F13): a loaded session is saved with its lock token (SessionStore.save(token=...)); a turn that
 outlived its lock does not overwrite the session -> 409 session_busy (the turn is still charged).
 Later steps slot in here, in this order (plan §1.2): input guardrails (before the limits, in admit), SSE hooks
@@ -46,7 +52,7 @@ from agent.loop import arun_turn
 from api.deps import ApiError
 from api.schemas import AskResponse, to_response
 from api.sessions import SessionRecord
-from guardrails import pii
+from guardrails import injection, pii
 
 log = logging.getLogger("api.service")
 SESSION_NOT_FOUND = "session not found"
@@ -142,8 +148,9 @@ class AgentService:
         """The ONE admission path of /v1/ask, /v1/ask/stream and /v1/jobs (plan §1.2 order), before the cache,
         the session lock and the model:
           1. question length: Settings.max_question_chars -> 422 invalid_request;
-          2. input guardrails: the PII mask of the question (B1, guardrails.pii); [B2: the injection check
-             (400 guardrail_blocked)], before the limits, so a blocked request costs no rate / budget;
+          2. input guardrails: the PII mask of the question (B1, guardrails.pii), then the injection check (B2,
+             guardrails.injection.check_input -> 400 guardrail_blocked), before the limits, so a blocked request
+             costs no rate / budget and never reaches the model;
           3. limits: rate, then budget -> 429 (limiter None = none; the worker's JobLimiter = budget only);
           4. session ownership: a session_id that is not this key's (or unknown) -> 404 not_found; a foreign key
              learns nothing (not even "busy") about another key's session.
@@ -153,7 +160,11 @@ class AgentService:
         if len(question) > max_chars:
             raise ApiError(422, "invalid_request", f"question: at most {max_chars} characters")
         masked, counts = pii.mask(question)             # before the cache key, session, model and job args
-        # --- 3b B2: the injection check (guardrails.injection) plugs in here ---
+        verdict = injection.check_input(masked)
+        if verdict.blocked:                             # Q6: 400, the model is not called; rules only in the log
+            log.warning("input refused by the injection guardrail: rules %s (key %s)", ",".join(verdict.rules),
+                        key_id)
+            raise ApiError(400, "guardrail_blocked", injection.BLOCKED_MESSAGE)
         if limiter is not None:
             await limiter.check(key_id)                 # rate, then budget: before the session and the model
         if session_id is not None:
@@ -280,7 +291,8 @@ class AgentService:
 
     async def _turn(self, session, question: str, trace_id: str, llm, hooks: dict | None = None,
                     live: dict | None = None, pii_in: dict | None = None) -> dict:
-        """One turn of the agent with the PII redact hook on tool results; -> the trace, masked as a whole
+        """One turn of the agent with the PII redact hook and the injection doc_check hook (B2: document tools,
+        annotate only) on tool results; -> the trace, masked as a whole
         (the answer first, so its counts are the output's), with pii_types / pii_counts of the whole turn."""
         rt = self.runtime
         counts = dict(pii_in or {})
@@ -292,7 +304,7 @@ class AgentService:
         registry = rt.registry(session)
         guard = Guard(session, registry, rt.settings.autonomy)     # confirm=None -> agent.guard.deny
         system = rt.system_prompt(rt.today())
-        extra = {"hooks": {**(hooks or {}), "redact": redact}}
+        extra = {"hooks": {**(hooks or {}), "redact": redact, "doc_check": injection.doc_check}}
         if live is not None:
             extra["live"] = live
         trace = await arun_turn(session, llm, question, registry, rt.specs(registry), system, rt.limits,
