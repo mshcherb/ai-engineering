@@ -15,9 +15,10 @@ Syntax: a comma-separated list of entries `kind[xN][:tool]`.
 
 Kinds:
     timeout           the call really hangs for `hang_s` seconds (config agent.faults.hang_s, longer than the tool
-                      timeout), so the loop's own timeout path (call_with_timeout -> TimeoutError) fires, not a
-                      shortcut. Wall time per attempt = the tool timeout; eval tasks with this fault should set a
-                      short tool_timeout_s.
+                      timeout), so the loop's own timeout path (agent.loop.run_tool: asyncio.wait_for ->
+                      ToolTimeout) fires, not a shortcut. For an async tool (meta["afn"], the MCP tools) the hang
+                      is `await asyncio.sleep(hang_s)`: the event loop keeps running. Wall time per attempt =
+                      the tool timeout; eval tasks with this fault should set a short tool_timeout_s.
     503               raise ServiceUnavailable (a TransientError, status 503) before the tool runs
     429               raise RateLimited (status 429, retry_after = agent.faults.retry_after_s) before the tool runs
     schema            the tool runs, then its result is changed like an upstream API change: in every nested
@@ -35,10 +36,12 @@ Kinds:
                       memory writes (meta memory_write: remember_fact): an emptied write result would hide
                       whether the fact was saved (review 2 of step 3, R7).
 
-The wrapper works on the registry (wrap_registry), so local and MCP tools go through the same code; it keeps
-Tool.args / Tool.out / meta and adds meta["faults"] (the entries applied) for the trace. Fault counters
+The wrapper works on the registry (wrap_registry), so local and MCP tools go through the same code; it wraps both
+Tool.fn and meta["afn"] (if any) with the same faults and shared counters, keeps Tool.args / Tool.out / meta and
+adds meta["faults"] (the entries applied) for the trace. Fault counters
 live in the wrapper, one per (entry, tool), so they are per registry = per agent session.
 """
+import asyncio
 import os
 import re
 import threading
@@ -149,7 +152,7 @@ def empty_result(result):
 
 
 def wrap(name: str, tool: Tool, faults: list[Fault], hang_s: float, retry_after_s: float) -> Tool:
-    """Tool with the same args/out/meta whose fn goes through the faults that apply to it."""
+    """Tool with the same args/out/meta whose fn (and meta["afn"], if any) goes through the faults that apply."""
     mine = [f for f in faults if f.tool in (None, name)
             and (f.kind != "drop_after_write" or tool.meta.get("side_effect"))
             and (f.kind != "empty" or not (tool.meta.get("side_effect") or tool.meta.get("memory_write")))]
@@ -166,16 +169,18 @@ def wrap(name: str, tool: Tool, faults: list[Fault], hang_s: float, retry_after_
             fired[f] += 1
             return True
 
-    def faulty(args):
+    def before() -> bool:
+        """Raise the 503 / 429 that is due; True if a hang is due (the caller sleeps its own way)."""
         for f in mine:
             if f.kind in BEFORE and due(f):
                 if f.kind == "timeout":
-                    time.sleep(hang_s)              # a real hang: the loop's timeout fires first
-                    raise TimeoutError(f"injected hang of {hang_s} s")
+                    return True
                 if f.kind == "503":
                     raise ServiceUnavailable()
                 raise RateLimited(retry_after=retry_after_s)
-        result = fn(args)
+        return False
+
+    def after(result):
         for f in mine:
             if f.kind == "schema" and due(f):
                 result = change_format(result)
@@ -185,7 +190,22 @@ def wrap(name: str, tool: Tool, faults: list[Fault], hang_s: float, retry_after_
                 raise ConnectionError("connection dropped after the request was sent; the server may have applied it")
         return result
 
-    return Tool(tool.args, tool.out, faulty, {**tool.meta, "faults": [str(f) for f in mine]})
+    def faulty(args):
+        if before():
+            time.sleep(hang_s)                  # a real hang: the loop's timeout fires first
+            raise TimeoutError(f"injected hang of {hang_s} s")
+        return after(fn(args))
+
+    meta = {**tool.meta, "faults": [str(f) for f in mine]}
+    afn = tool.meta.get("afn")
+    if afn is not None:
+        async def afaulty(args):
+            if before():
+                await asyncio.sleep(hang_s)     # a hang that does not block the event loop
+                raise TimeoutError(f"injected hang of {hang_s} s")
+            return after(await afn(args))
+        meta["afn"] = afaulty
+    return Tool(tool.args, tool.out, faulty, meta)
 
 
 def wrap_registry(registry: Registry, spec: str | None = None, hang_s: float | None = None,
