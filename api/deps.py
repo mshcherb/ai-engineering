@@ -9,6 +9,7 @@ import hmac
 from fastapi import Depends, Header, Request
 
 from api.settings import Settings, key_digest
+from obs import trace as obs_trace
 
 
 class ApiError(Exception):
@@ -60,16 +61,19 @@ def get_llm(request: Request, settings: Settings = Depends(get_settings)):
     return llm
 
 
-def require_key(x_api_key: str | None = Header(default=None, alias="X-API-Key"),
-                settings: Settings = Depends(get_settings)) -> str:
-    """-> key_id of a valid key; 401 unauthorized otherwise (missing, empty or unknown key)."""
-    unauthorized = ApiError(401, "unauthorized", "missing or invalid X-API-Key", {"WWW-Authenticate": "ApiKey"})
-    if not x_api_key:
-        raise unauthorized
-    digest = key_digest(x_api_key)
-    match = False
-    for known in settings.api_keys:                 # every digest is compared: no timing hint which one matched
-        match |= hmac.compare_digest(digest, known)
-    if not match:
-        raise unauthorized
-    return digest[:16]
+async def require_key(x_api_key: str | None = Header(default=None, alias="X-API-Key"),
+                      settings: Settings = Depends(get_settings)) -> str:
+    """-> key_id of a valid key; 401 unauthorized otherwise (missing, empty or unknown key). The `auth` span of the
+    trace (B5; async, so it runs in the request's own context, no thread)."""
+    with obs_trace.span("auth") as sp:
+        unauthorized = ApiError(401, "unauthorized", "missing or invalid X-API-Key", {"WWW-Authenticate": "ApiKey"})
+        if not x_api_key:
+            raise unauthorized
+        digest = key_digest(x_api_key)
+        match = False
+        for known in settings.api_keys:             # every digest is compared: no timing hint which one matched
+            match |= hmac.compare_digest(digest, known)
+        if not match:
+            raise unauthorized
+        sp.attrs["key_id"] = digest[:16]
+        return digest[:16]

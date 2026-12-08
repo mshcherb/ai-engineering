@@ -13,7 +13,7 @@ class CountingRetriever:
         self.hold_s, self.inside, self.max_inside, self.calls = hold_s, 0, 0, 0
         self.lock = threading.Lock()
 
-    def search(self, query, mode, filters=None, k=5):
+    def search(self, query, mode, filters=None, k=5, timings=None):
         with self.lock:
             self.inside += 1
             self.calls += 1

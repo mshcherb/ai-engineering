@@ -3,13 +3,13 @@
 One question with all four PII types, first via JSON /v1/ask, then via a job (POST /v1/jobs + the arq worker). A
 tool result and the model's answer carry PII too. Only the masks <PII:...> may appear in:
   - what the model got (FakeLLM.calls[*].messages);
-  - the trace of the turn (what B5 will emit to logs/trace.jsonl; TODO(B5): assert on the file under tmp_path);
+  - the trace of the turn (AgentService.run's dict) and the span FILE obs.trace writes (TRACE_PATH under tmp_path);
   - log records (caplog) and stdout / stderr (capsys);
   - every Redis value (SCAN over all keys, any type), the arq job args in arq:job:{id} included;
   - the session and the responses (JSON body, job status).
 B4: a pending action created from a request with PII (and with PII in the model's tool arguments) stores only
 masks in ae:pending:{id}; the confirm response, the action.confirm trace record and the watchlist row hold masks
-only (test_pending_action_masked).
+only (test_pending_action_masked; the action.confirm span is read from the trace file, B5).
 TODO(B7): logs/alerts.jsonl (a forced alert) is added in B7, when obs/alerts.py exists.
 Plus: the taint check is unaffected by masking (the masked user message still names its tickers).
 """
@@ -72,6 +72,14 @@ def leak_tool(monkeypatch):
 
 
 @pytest.fixture
+def trace_file(tmp_path, monkeypatch):
+    """obs.trace writes its spans here (B5)."""
+    path = tmp_path / "trace.jsonl"
+    monkeypatch.setenv("TRACE_PATH", str(path))
+    return path
+
+
+@pytest.fixture
 def traces(monkeypatch) -> list:
     """Every trace AgentService.run returns (what B5 emits)."""
     import api.service
@@ -125,7 +133,7 @@ async def run_worker(pool, ctx: dict):
         await worker.close()
 
 
-async def test_pii_masked_everywhere(settings, leak_tool, traces, caplog, capsys):
+async def test_pii_masked_everywhere(settings, leak_tool, traces, trace_file, caplog, capsys):
     import api.worker
     from arq.connections import ArqRedis
     from api.deps import get_arq
@@ -178,6 +186,11 @@ async def test_pii_masked_everywhere(settings, leak_tool, traces, caplog, capsys
         blobs[f"trace {i}"] = json.dumps(t, ensure_ascii=False, default=str)
         assert "<PII:EMAIL>" in t["answer"]                     # the answer is masked (output)
         assert set(t["pii_types"]) >= {"EMAIL", "PHONE"}
+    blobs["trace file"] = trace_file.read_text(encoding="utf-8")
+    spans = [json.loads(line) for line in blobs["trace file"].splitlines()]
+    assert {s["stage"] for s in spans} >= {"api", "guardrail.input", "model", "tool", "request", "job.queue_wait"}
+    summaries = [s["attrs"] for s in spans if s["stage"] == "request" and s["attrs"].get("stop") == "answer"]
+    assert len(summaries) == 2 and all({"EMAIL", "PHONE", "CARD", "IPN"} <= set(a["pii_types"]) for a in summaries)
     blobs["caplog"] = caplog.text + "\n".join(rec.getMessage() for rec in caplog.records)
     out = capsys.readouterr()
     blobs["stdout"], blobs["stderr"] = out.out, out.err
@@ -279,9 +292,9 @@ async def test_taint_unaffected_by_masking(settings, redis_fake, tmp_path):
     assert guard.mentioned("NVDA") and not guard.mentioned("TSLA")
 
 
-async def test_pending_action_masked(settings, redis_fake, monkeypatch, caplog, capsys):
+async def test_pending_action_masked(settings, redis_fake, monkeypatch, trace_file, caplog, capsys):
     """B4 (plan §2.4, §2.8): the pending action's args are masked before they are stored (the model put an e-mail
-    into `reason`); the confirm response, the action.confirm trace record (log) and the written row hold masks."""
+    into `reason`); the confirm response, the action.confirm span (trace file, B5) and the written row hold masks."""
     import api.runtime
     from agent.tools import Args, Out, make_tool
     from agent.watchlist import rows
@@ -325,8 +338,13 @@ async def test_pending_action_masked(settings, redis_fake, monkeypatch, caplog, 
         assert "<PII:EMAIL>" in r.json()["result"]["reason"]
         blobs["session"] = await redis_fake.get(f"ae:sess:{r.json()['session_id']}") or ""
     blobs["rows"] = json.dumps(rows(settings.watchlist_db), ensure_ascii=False)
-    confirm_logs = [rec.getMessage() for rec in caplog.records if "action.confirm" in rec.getMessage()]
-    assert confirm_logs, "no action.confirm trace record"
+    blobs["trace file"] = trace_file.read_text(encoding="utf-8")
+    confirms = [json.loads(line) for line in blobs["trace file"].splitlines()
+                if json.loads(line)["stage"] == "action.confirm"]
+    assert len(confirms) == 1, "no action.confirm span"
+    c = confirms[0]
+    assert c["trace_id"] == r.headers["X-Trace-Id"] and c["status"] == "ok"
+    assert c["attrs"]["outcome"] == "done" and "<PII:EMAIL>" in c["attrs"]["args"]["reason"], c
     blobs["caplog"] = caplog.text + "\n".join(rec.getMessage() for rec in caplog.records)
     out = capsys.readouterr()
     blobs["stdout"], blobs["stderr"] = out.out, out.err

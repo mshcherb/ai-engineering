@@ -66,6 +66,14 @@ def qdrant_filter(filters: dict | None) -> models.Filter | None:
     return models.Filter(must=must) if must else None
 
 
+def _lap(timings: dict | None, stage: str, t: float) -> float:
+    """Add the ms since t to timings[stage] (no-op without a dict); -> now, the start of the next stage."""
+    now = time.perf_counter()
+    if timings is not None:
+        timings[stage] = timings.get(stage, 0.0) + (now - t) * 1000
+    return now
+
+
 class Retriever:
     def __init__(self, chunk_set: str = "sections", extra_chunks: list[dict] | None = None,
                  extra_cache: Path | None = None):
@@ -86,10 +94,14 @@ class Retriever:
         self.bm25 = BM25Okapi([tokenize(text_for_embedding(c)) for c in self.chunks])
         self._reranker: "TextCrossEncoder | None" = None
 
-    def vector(self, query: str, k: int, filters: dict | None = None) -> list[dict]:
+    def vector(self, query: str, k: int, filters: dict | None = None, timings: dict | None = None) -> list[dict]:
         over = 5 if filters and ("period_from" in filters or "period_to" in filters) else 1
-        hits = self.client.query_points(self.collection, query=embed_queries([query])[0], limit=k * over,
+        t = time.perf_counter()
+        qvec = embed_queries([query])[0]
+        t = _lap(timings, "embed", t)
+        hits = self.client.query_points(self.collection, query=qvec, limit=k * over,
                                         query_filter=qdrant_filter(filters)).points
+        _lap(timings, "vector", t)
         found = [{**self.chunks[h.payload["idx"]], "cosine": h.score} for h in hits]
         return [c for c in found if matches(c, filters)][:k]
 
@@ -104,20 +116,33 @@ class Retriever:
                 out.append({**self.chunks[i], "bm25": float(scores[i])})
         return out
 
-    def hybrid(self, query: str, k: int, filters: dict | None = None) -> list[dict]:
+    def hybrid(self, query: str, k: int, filters: dict | None = None, timings: dict | None = None) -> list[dict]:
         """Reciprocal rank fusion: a chunk high in either list (or in both) ends up on top."""
         scores: dict[str, float] = {}
         by_id: dict[str, dict] = {}
-        for ranking in (self.vector(query, CANDIDATES, filters), self.bm25_search(query, CANDIDATES, filters)):
+        vec = self.vector(query, CANDIDATES, filters, timings)
+        t = time.perf_counter()
+        lexical = self.bm25_search(query, CANDIDATES, filters)
+        t = _lap(timings, "bm25", t)
+        for ranking in (vec, lexical):
             for rank, hit in enumerate(ranking, 1):
                 cid = hit["chunk_id"]
                 scores[cid] = scores.get(cid, 0.0) + 1 / (RRF_K + rank)
                 by_id[cid] = {**by_id.get(cid, {}), **hit}
         best = sorted(scores, key=lambda c: -scores[c])[:k]
-        return [{**by_id[c], "rrf": scores[c]} for c in best]
+        out = [{**by_id[c], "rrf": scores[c]} for c in best]
+        _lap(timings, "rrf", t)
+        return out
 
-    def rerank(self, query: str, candidates: list[dict], k: int) -> list[dict]:
+    def rerank(self, query: str, candidates: list[dict], k: int, timings: dict | None = None) -> list[dict]:
         """A cross-encoder reads query and chunk together: slower, but sees which one actually answers."""
+        t = time.perf_counter()
+        try:
+            return self._rerank(query, candidates, k)
+        finally:
+            _lap(timings, "rerank", t)
+
+    def _rerank(self, query: str, candidates: list[dict], k: int) -> list[dict]:
         if self._reranker is None:
             from fastembed.rerank.cross_encoder import TextCrossEncoder
             self._reranker = TextCrossEncoder(RERANK_MODEL, cache_dir=str(MODELS))
@@ -128,15 +153,21 @@ class Retriever:
         return [{**candidates[i], "rerank": float(scores[i])} for i in order]
 
     def search(self, query: str, mode: str = "hybrid+rerank", filters: dict | None = None,
-               k: int = 5) -> list[dict]:
+               k: int = 5, timings: dict | None = None) -> list[dict]:
+        """timings (optional, HW4 B5): a dict that gets the milliseconds of each stage run (embed, vector, bm25,
+        rrf, rerank; added to what it holds, in the order they ran). The hits are the same with or without it."""
         if mode == "vector":
-            return self.vector(query, k, filters)
+            return self.vector(query, k, filters, timings)
         if mode == "bm25":
-            return self.bm25_search(query, k, filters)
+            t = time.perf_counter()
+            try:
+                return self.bm25_search(query, k, filters)
+            finally:
+                _lap(timings, "bm25", t)
         if mode == "hybrid":
-            return self.hybrid(query, k, filters)
+            return self.hybrid(query, k, filters, timings)
         if mode == "hybrid+rerank":
-            return self.rerank(query, self.hybrid(query, CANDIDATES, filters), k)
+            return self.rerank(query, self.hybrid(query, CANDIDATES, filters, timings), k, timings)
         raise ValueError(f"unknown mode {mode!r}, expected one of {MODES}")
 
 

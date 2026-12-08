@@ -9,6 +9,7 @@ the [Sn] labels belong to the agent.session.Session of one conversation, so eval
 import json
 import re
 import threading
+import time
 from datetime import date
 from functools import lru_cache
 from typing import Annotated, Literal
@@ -18,6 +19,7 @@ from pydantic import BeforeValidator, Field, field_validator, model_validator
 from agent.session import Session
 from agent.synthetic import SYNTHETIC_CACHE, load_synthetic
 from agent.tools import Args, Out
+from obs import trace as obs_trace
 from rag.index import CHUNK_SETS
 
 MODE = "hybrid+rerank"     # the best HW2 mode (REPORT_hw2.md)
@@ -196,13 +198,36 @@ def warm_up() -> None:
     get_retriever().search("revenue", MODE, k=1)
 
 
+def timed_search(retriever, args: SearchArgs) -> list[dict]:
+    """retriever.search under the search semaphore, in the calling thread (the tool executor's: search_docs is a
+    plain tool function, so the wait never blocks the event loop). Spans of the current trace (obs.trace; the loop
+    runs tools under copy_context, so the request's trace and tool span are current here): search.wait (the
+    semaphore), then search.embed / vector / bm25 / rrf / rerank from rag.search's `timings` (starts laid end to
+    end from the search start). Nothing goes into the result (SearchResult is extra=forbid)."""
+    slots = search_slots()
+    wall, w0 = time.time(), time.perf_counter()
+    slots.acquire()
+    try:
+        waited = (time.perf_counter() - w0) * 1000
+        obs_trace.add_span("search.wait", duration_ms=waited, start=wall)
+        timings: dict = {}
+        start = time.time()
+        try:
+            return retriever.search(args.query_en, MODE, args.filters(), args.k, timings=timings)
+        finally:
+            for stage, ms in timings.items():
+                obs_trace.add_span(f"search.{stage}", duration_ms=ms, start=start, attrs={"mode": MODE})
+                start += ms / 1000
+    finally:
+        slots.release()
+
+
 def search_docs(args: SearchArgs) -> dict:
     """A plain dict WITHOUT [Sn] labels: the loop gives them (label_hits) only to a result the model gets, i.e.
     after an attempt that finished in time and kept the output contract. A timed-out attempt keeps running in
     its thread (agent.loop.run_tool) and must not take label numbers the model never sees."""
     retriever = get_retriever()
-    with search_slots():
-        hits = retriever.search(args.query_en, MODE, args.filters(), args.k)
+    hits = timed_search(retriever, args)
     out = [{"doc_id": h["doc_id"], "chunk_id": h["chunk_id"],
             "ticker": h["ticker"], "kind": h["kind"], "period": h["period"], "title": h["title"],
             "section": h["section"] or "", "url": h["url"], "text": h["text"][:TEXT_CAP],

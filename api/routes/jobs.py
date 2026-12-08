@@ -15,6 +15,7 @@ from api.deps import ApiError, get_arq, get_redis, get_service, get_settings, re
 from api.limits import Limiter
 from api.schemas import AskRequest, JobAccepted, JobStatus
 from api.sessions import SessionStore
+from obs import trace as obs_trace
 
 router = APIRouter()
 JOB_NOT_FOUND = "job not found"
@@ -29,6 +30,7 @@ async def create_job(body: AskRequest, request: Request, response: Response, key
                                       store=SessionStore(rds, settings.session.ttl_s, settings.session.lock_ttl_ms))
     job_id = await jobs.enqueue(pool, rds, key_id, question, body.session_id, request.state.trace_id,
                                 no_cache=body.no_cache)          # only the masked question reaches arq
+    obs_trace.note(stop="queued", job_id=job_id)         # the worker's spans carry the same trace_id (job args)
     response.headers["Location"] = f"/v1/jobs/{job_id}"
     return JobAccepted(job_id=job_id)
 

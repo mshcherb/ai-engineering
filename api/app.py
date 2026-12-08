@@ -13,13 +13,14 @@ create_app() got none. The lifespan builds, once per process:
 app.state.turn_tasks: the running SSE turns (a turn whose client left finishes detached); the lifespan waits for
 them at shutdown (api.routes.ask.drain_turns), then cancels the rest.
 Middleware: a trace_id (uuid4 hex) per request -> request.state.trace_id and the X-Trace-Id response header;
-request.state.t0 = time.perf_counter() when the request came in (the TTFT clocks of the SSE route start there).
+request.state.t0 = time.perf_counter() when the request came in (the TTFT clocks of the SSE route start there);
+a /v1 request is traced as spans (obs.trace: the root `api` span and the `request` summary).
+At shutdown the lifespan also shuts the tool thread pool down (agent.loop.shutdown_tool_executor).
 Errors are ErrorBody JSON: 422 invalid_request, 401 unauthorized, Redis errors 503 + Retry-After.
 Logging: create_app installs the PII log filter (obs.logging.install: every record masked, any logger).
 """
 import logging
 import time
-import uuid
 from contextlib import asynccontextmanager
 
 import redis.asyncio as aioredis
@@ -32,6 +33,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from api.deps import ApiError
 from api.schemas import ErrorBody
+from obs import trace as obs_trace
 from obs.logging import install as install_pii_logging
 
 log = logging.getLogger("api")
@@ -40,7 +42,11 @@ HTTP_ERRORS = {404: "not_found", 405: "method_not_allowed"}
 
 
 class TraceIdMiddleware:
-    """Pure ASGI (works for streaming responses too): trace_id into scope state, X-Trace-Id onto the response."""
+    """Pure ASGI (works for streaming responses too): trace_id into scope state, X-Trace-Id onto the response.
+    A /v1 request is traced (obs.trace, B5): the trace_id and a summary dict are bound for the request, the root
+    span `api` (method, route path, status_code) covers it to the last body byte, and its child `request` is the
+    summary the stages noted (stop, tokens, $, cache, ...). /healthz, /readyz, /metrics are not traced (the
+    health checks would flood the trace)."""
 
     def __init__(self, app):
         self.app = app
@@ -48,16 +54,31 @@ class TraceIdMiddleware:
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http":
             return await self.app(scope, receive, send)
-        trace_id = uuid.uuid4().hex
+        trace_id = obs_trace.new_trace_id()
         state = scope.setdefault("state", {})
         state["trace_id"], state["t0"] = trace_id, time.perf_counter()     # t0: start of the TTFT clocks
+        sent = {"status": None}
 
         async def send_with_id(message):
             if message["type"] == "http.response.start":
+                sent["status"] = message.get("status")
                 message.setdefault("headers", [])
                 message["headers"] = [*message["headers"], (b"x-trace-id", trace_id.encode())]
             await send(message)
-        await self.app(scope, receive, send_with_id)
+        if not str(scope.get("path", "")).startswith("/v1/"):
+            return await self.app(scope, receive, send_with_id)
+        summary: dict = {}
+        with obs_trace.bind(trace_id, summary=summary):
+            with obs_trace.span("api", root=True, method=scope.get("method"), path=scope.get("path")) as sp:
+                try:
+                    await self.app(scope, receive, send_with_id)
+                finally:
+                    code = sent["status"] or 500
+                    sp.attrs["status_code"] = code
+                    sp.status = "ok" if code < 400 else "error"
+                    obs_trace.add_span("request", duration_ms=sp.ms(), start=sp.start,
+                                       status=summary.get("status") or sp.status,
+                                       attrs=obs_trace.request_attrs(summary, status_code=code))
 
 
 def trace_id_of(request: Request) -> str | None:
@@ -111,6 +132,8 @@ def create_app(settings=None) -> FastAPI:
             await app.state.arq.aclose()
             from agent.llm import close_clients
             await close_clients(app.state.llm_clients)
+            from agent.loop import shutdown_tool_executor
+            shutdown_tool_executor()            # threads of tools still running are not waited for
 
     app = FastAPI(title="ai-engineering agent API", version="0.1.0", lifespan=lifespan)
     app.state.turn_tasks = set()            # SSE turns still running (detached after a disconnect)

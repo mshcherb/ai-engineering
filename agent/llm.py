@@ -69,6 +69,7 @@ class Reply:
     run: str | None = None     # the config run that produced the reply
     fallback: bool = False     # True when a backup run answered instead of the primary one
     fallback_error: str | None = None   # the primary's error class that made FallbackLLM switch (fallback only)
+    model: str | None = None   # the provider model id of the run (config runs.<run>.model), for the trace
 
 
 class OutOfTime(TimeoutError):
@@ -195,7 +196,7 @@ class LLM:
         m = r.choices[0].message
         calls = [ToolCall(c.id, c.function.name, c.function.arguments) for c in (m.tool_calls or [])]
         tin, tout, cached, cost = _usage(r.usage)
-        return Reply(m.content, calls, tin, tout, self.usd(tin, tout), cached, cost, self.run)
+        return Reply(m.content, calls, tin, tout, self.usd(tin, tout), cached, cost, self.run, model=self.model)
 
     @staticmethod
     def _cut(bound: float, deadline: float | None, e: BaseException) -> Exception:
@@ -269,7 +270,7 @@ class LLM:
         tool_calls = [ToolCall(c["id"], c["name"], c["arguments"]) for _, c in sorted(calls.items())]
         tin, tout, cached, cost = _usage(usage)
         return Reply("".join(text) if text else None, tool_calls, tin, tout, self.usd(tin, tout),
-                     cached, cost, self.run)
+                     cached, cost, self.run, model=self.model)
 
 
 async def close_stream(stream) -> None:

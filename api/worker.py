@@ -21,6 +21,7 @@ limits and the cache; arq's own ctx["redis"] is the bytes ArqRedis pool.
 import json
 import logging
 import os
+import time
 
 import redis.asyncio as aioredis
 from arq.connections import RedisSettings
@@ -30,6 +31,7 @@ from api.deps import ApiError
 from api.jobs import JobFailed, JobLimiter
 from api.schemas import AskResponse, to_response
 from api.settings import DEFAULT_REDIS_URL
+from obs import trace as obs_trace
 from obs.logging import install as install_pii_logging
 
 log = logging.getLogger("api.worker")
@@ -76,13 +78,44 @@ async def shutdown(ctx: dict) -> None:
         await own.aclose()
     from agent.llm import close_clients
     await close_clients(ctx.get("llm_clients") or {"primary": ctx.get("llm_client")})
+    from agent.loop import shutdown_tool_executor
+    shutdown_tool_executor()                    # threads of tools still running are not waited for
 
 
 async def ask_job(ctx: dict, key_id: str, question: str, session_id: str | None, trace_id: str,
                   no_cache: bool = False) -> dict:
     """One turn -> the AskResponse fields (JSON-able). A refusal or the model down -> JobFailed(error, message).
     `question` is what POST /v1/jobs enqueued: already PII-masked (AgentService.admit, api.jobs.prepare_question).
-    With an arq job id the turn runs at most once per job (ae:job:{id}:turn); without one (direct calls) as is."""
+    With an arq job id the turn runs at most once per job (ae:job:{id}:turn); without one (direct calls) as is.
+    Trace (B5): the request's trace_id (a job arg) is bound for the job; the root span `job`, its `job.queue_wait`
+    (arq's enqueue_time -> now), the stages of the turn, and the `request` summary at the end."""
+    job_id, job_try = ctx.get("job_id"), ctx.get("job_try")
+    summary: dict = {"job_id": job_id}
+    with obs_trace.bind(trace_id, summary=summary):
+        with obs_trace.span("job", root=True, job_id=job_id, job_try=job_try) as sp:
+            queue_wait(ctx)
+            try:
+                return await _run_job(ctx, key_id, question, session_id, trace_id, no_cache)
+            except JobFailed as e:
+                obs_trace.note(status="error", error=e.error)
+                raise
+            finally:
+                obs_trace.add_span("request", duration_ms=sp.ms(), start=sp.start,
+                                   status=summary.get("status") or "ok", attrs=obs_trace.request_attrs(summary))
+
+
+def queue_wait(ctx: dict) -> None:
+    """The `job.queue_wait` span: from arq's enqueue_time (a UTC datetime in ctx) to the start of this try."""
+    enq = ctx.get("enqueue_time")
+    if enq is None:
+        return
+    start = enq.timestamp()
+    obs_trace.add_span("job.queue_wait", duration_ms=(time.time() - start) * 1000, start=start,
+                       attrs={"job_id": ctx.get("job_id"), "job_try": ctx.get("job_try")})
+
+
+async def _run_job(ctx: dict, key_id: str, question: str, session_id: str | None, trace_id: str,
+                   no_cache: bool) -> dict:
     job_id, job_try = ctx.get("job_id"), ctx.get("job_try")
     log.info("job %s try %s: start (trace_id %s)", job_id, job_try, trace_id)
     rds = ctx["app_redis"]

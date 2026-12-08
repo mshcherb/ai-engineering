@@ -132,6 +132,19 @@ def anyio_backend():
     return "asyncio"
 
 
+@pytest.fixture(autouse=True, scope="session")
+def _trace_path(tmp_path_factory):
+    """obs.trace (HW4 B5) writes spans to TRACE_PATH: in tests a file of the session's temp dir, never the repo's
+    logs/trace.jsonl (a test that reads the spans sets its own TRACE_PATH under tmp_path)."""
+    old = os.environ.get("TRACE_PATH")
+    os.environ["TRACE_PATH"] = str(tmp_path_factory.mktemp("trace") / "trace.jsonl")
+    yield
+    if old is None:
+        os.environ.pop("TRACE_PATH", None)
+    else:
+        os.environ["TRACE_PATH"] = old
+
+
 @pytest.fixture(autouse=True)
 def _no_network(monkeypatch):
     """With NO_NETWORK=1 (CI) every test runs with block_network installed."""

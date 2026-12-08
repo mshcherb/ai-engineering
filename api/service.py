@@ -50,7 +50,11 @@ PII or the key's memory facts), run() answers the STALE copy of the same key (ae
 (as a hit). Active FAULTS / LLM_FAULTS skip the fresh copy (neither read nor written) but not the stale one: the
 degradation itself is what LLM_FAULTS demonstrates. No stale copy -> the trace with stop llm_error (the routes
 answer 503 model_unavailable + Retry-After, the job "failed").
-Later steps slot in here, in this order (plan §1.2): output guardrails, trace emit and metrics (3b).
+Trace (3b B5, plan §2.5): the stages open obs.trace spans (guardrail.input, limits, session, cache, guardrail.document;
+the loop: model, tool; search_docs: search.*), and note the request summary (stop, tokens, $, cache, degraded,
+pii_types, blocked_rule) that the root (API middleware / worker) writes as the `request` span; confirm() writes
+the action.confirm span. Spans are masked by obs.trace before they are written.
+Later steps slot in here, in this order (plan §1.2): output guardrails, metrics (3b).
 """
 import asyncio
 import json
@@ -67,6 +71,7 @@ from api.deps import ApiError
 from api.schemas import AskResponse, to_response
 from api.sessions import SessionRecord
 from guardrails import injection, pii
+from obs import trace as obs_trace
 
 log = logging.getLogger("api.service")
 SESSION_NOT_FOUND = "session not found"
@@ -100,6 +105,31 @@ def uncacheable_reason(trace: dict) -> str | None:
     if any(c.get("error_kind") in FAILED_TOOL_KINDS for c in trace.get("tool_calls") or []):
         return "tool failed"
     return None
+
+
+def doc_check(tool: str, text):
+    """guardrails.injection.doc_check with a `guardrail.document` span per checked document tool result (B5):
+    status "flagged" with the rules, or "ok"."""
+    if tool not in injection.DOC_TOOLS:
+        return injection.doc_check(tool, text)
+    with obs_trace.span("guardrail.document", tool=tool) as sp:
+        out, rules = injection.doc_check(tool, text)
+        sp.attrs["rules"] = list(rules)
+        sp.status = "flagged" if rules else "ok"
+    return out, rules
+
+
+def note_turn(trace: dict, turn) -> None:
+    """The turn's part of the request summary (obs.trace `request` span)."""
+    obs_trace.note(stop=trace.get("stop"), answer_source=trace.get("answer_source"),
+                   tokens={"in": trace.get("tokens_in") or 0, "out": trace.get("tokens_out") or 0,
+                           "cached": trace.get("cached_tokens") or 0},
+                   usd_config=round(trace.get("usd") or 0.0, 8), usd_real=trace.get("usd_real"),
+                   cache=trace.get("cache") or turn.cache_label, degraded=bool(trace.get("degraded")),
+                   fallback=trace.get("fallback"),
+                   pii_types=trace.get("pii_types") or sorted(turn.pii or {}),
+                   session_id=getattr(turn.session, "session_id", None), user_turn_id=trace.get("user_turn_id"),
+                   **{k: trace[k] for k in ("ttft_event_ms", "ttft_token_ms") if trace.get(k) is not None})
 
 
 def session_snapshot(session) -> dict:
@@ -179,17 +209,24 @@ class AgentService:
         max_chars = self.runtime.settings.max_question_chars
         if len(question) > max_chars:
             raise ApiError(422, "invalid_request", f"question: at most {max_chars} characters")
-        masked, counts = pii.mask(question)             # before the cache key, session, model and job args
-        verdict = injection.check_input(masked)
-        if verdict.blocked:                             # Q6: 400, the model is not called; rules only in the log
-            log.warning("input refused by the injection guardrail: rules %s (key %s)", ",".join(verdict.rules),
-                        key_id)
-            raise ApiError(400, "guardrail_blocked", injection.BLOCKED_MESSAGE)
+        with obs_trace.span("guardrail.input") as sp:
+            masked, counts = pii.mask(question)         # before the cache key, session, model and job args
+            verdict = injection.check_input(masked)
+            sp.attrs.update(pii_types=sorted(counts), rules=list(verdict.rules))
+            obs_trace.note(pii_types=sorted(counts))
+            if verdict.blocked:                         # Q6: 400, the model is not called; rules: log and trace
+                log.warning("input refused by the injection guardrail: rules %s (key %s)", ",".join(verdict.rules),
+                            key_id)
+                sp.status = "blocked"
+                obs_trace.note(blocked_rule=",".join(verdict.rules), status="blocked", stop="guardrail_input")
+                raise ApiError(400, "guardrail_blocked", injection.BLOCKED_MESSAGE)
         if limiter is not None:
-            await limiter.check(key_id)                 # rate, then budget: before the session and the model
+            with obs_trace.span("limits"):
+                await limiter.check(key_id)             # rate, then budget: before the session and the model
         if session_id is not None:
-            if store is None or await store.load(session_id, key_id) is None:
-                raise ApiError(404, "not_found", SESSION_NOT_FOUND)
+            with obs_trace.span("session", op="owner"):
+                if store is None or await store.load(session_id, key_id) is None:
+                    raise ApiError(404, "not_found", SESSION_NOT_FOUND)
         return Admitted(masked, counts)
 
     async def prepare(self, question: str, key_id: str, trace_id: str, store=None, session_id: str | None = None,
@@ -203,32 +240,43 @@ class AgentService:
                             pii=counts or pii.masks_in(question),       # a job's question comes masked already
                             pending=pending if store is not None else None)
         if session_id is None:
-            parts, fresh = await self._cache_parts(question, key_id, store, cache, no_cache)
-            if parts is not None:
-                turn.stale_cache, turn.stale_parts = cache, parts        # degradation only (D6)
-            if fresh:
-                value = await cache.get(parts)
-                if value is not None:
-                    try:
-                        turn.hit = await self._hit(value, question, key_id, trace_id, store)
-                        turn.cache_label = "hit"
-                        return turn
-                    except (ValueError, TypeError, KeyError, AttributeError) as e:   # unusable value: a miss
-                        await cache.drop(parts, type(e).__name__)
-                turn.cache, turn.parts, turn.cache_label = cache, parts, "miss"
-            turn.session = rt.new_session(key_id)       # nobody else knows its id yet: no lock needed
+            with obs_trace.span("cache") as sp:
+                parts, fresh = await self._cache_parts(question, key_id, store, cache, no_cache)
+                if parts is not None:
+                    turn.stale_cache, turn.stale_parts = cache, parts    # degradation only (D6)
+                if fresh:
+                    value = await cache.get(parts)
+                    if value is not None:
+                        try:
+                            turn.hit = await self._hit(value, question, key_id, trace_id, store)
+                            turn.cache_label = "hit"
+                        except (ValueError, TypeError, KeyError, AttributeError) as e:   # unusable value: a miss
+                            await cache.drop(parts, type(e).__name__)
+                    if turn.hit is None:
+                        turn.cache, turn.parts, turn.cache_label = cache, parts, "miss"
+                sp.attrs["result"] = turn.cache_label
+            obs_trace.note(cache=turn.cache_label)
+            if turn.hit is not None:
+                obs_trace.note(stop=turn.hit["response"].get("stop"), answer_source="cache",
+                               session_id=turn.hit["session_id"])
+                return turn
+            with obs_trace.span("session", session="new"):
+                turn.session = rt.new_session(key_id)   # nobody else knows its id yet: no lock needed
             return turn
-        token = await store.lock(session_id)
-        if token is None:
-            raise ApiError(409, "session_busy", SESSION_BUSY)
-        turn.lock_token, turn.locked_id = token, session_id
-        try:
-            session = await store.load(session_id, key_id, memory=rt.memory, today=rt.today)   # fresh, under lock
-            if session is None:                         # expired between the check and the lock
-                raise ApiError(404, "not_found", SESSION_NOT_FOUND)
-        except BaseException:
-            await self.release(turn)
-            raise
+        obs_trace.add_span("cache", duration_ms=0.0, attrs={"result": "bypass", "reason": "session turn"})
+        obs_trace.note(cache="bypass")
+        with obs_trace.span("session", session="loaded"):
+            token = await store.lock(session_id)
+            if token is None:
+                raise ApiError(409, "session_busy", SESSION_BUSY)
+            turn.lock_token, turn.locked_id = token, session_id
+            try:
+                session = await store.load(session_id, key_id, memory=rt.memory, today=rt.today)  # under lock
+                if session is None:                     # expired between the check and the lock
+                    raise ApiError(404, "not_found", SESSION_NOT_FOUND)
+            except BaseException:
+                await self.release(turn)
+                raise
         turn.session = session                          # a turn >= 2 depends on the history: never cached
         return turn
 
@@ -240,21 +288,30 @@ class AgentService:
         if turn.hit is not None:
             raise ValueError("a cache hit has no turn to run")
         live: dict = {}                     # live["trace"]: the turn's running totals (agent.loop arun_agent)
+        trace = None
         try:
             trace = await self._turn(turn.session, turn.question, turn.trace_id, llm, hooks, live=live,
                                      pii_in=turn.pii, ask_later=turn.pending is not None)
             trace["cache"] = turn.cache_label
             if trace_extra:
                 trace.update(trace_extra)
+            note_turn(trace, turn)
             await self._after_turn(turn.store, turn.session, trace, cache=turn.cache, parts=turn.parts,
                                    token=turn.lock_token)
             if str(trace.get("stop") or "").startswith("llm_error"):
                 degraded = await self._degrade(turn, trace)
                 if degraded is not None:
+                    obs_trace.note(cache="stale", degraded=True, answer_source="stale_cache",
+                                   session_id=degraded["session_id"])
                     return degraded
             await self._pending(turn, trace)
+            if trace.get("pending"):
+                obs_trace.note(pending=[p["action_id"] for p in trace["pending"]])
             return trace
         finally:
+            if trace is None:                   # cancelled or raised mid-turn: what it consumed so far
+                note_turn({**(live.get("trace") or {}), "stop": (live.get("trace") or {}).get("stop") or "aborted"},
+                          turn)
             try:
                 if turn.limiter is not None:    # exactly once, whatever happened: the money is spent either way
                     await turn.limiter.charge(turn.key_id, live.get("trace") or {})
@@ -312,8 +369,8 @@ class AgentService:
              action's turn (the idempotency key of the write), agent.loop.aexecute: the guard re-checks autonomy,
              taint and sources -> 409 action_blocked when they fail (the action is used up); a tool error ->
              503 action_failed (the action is put back: the write is idempotent, a retry is safe);
-          5. the result as a note in the history (session saved, fenced by the lock), and one action.confirm trace
-             record (log; obs.trace in B5). The session's own turn counter is not changed."""
+          5. the result as a note in the history (session saved, fenced by the lock), and one action.confirm span
+             (obs.trace, masked). The session's own turn counter is not changed."""
         rt = self.runtime
         t0 = time.perf_counter()
         rec = await pending.take(action_id, key_id)
@@ -367,12 +424,13 @@ class AgentService:
             try:
                 await store.unlock(sid, token)
             finally:
-                span = {"name": "action.confirm", "stage": "action.confirm", "trace_id": trace_id,
-                        "duration_ms": round((time.perf_counter() - t0) * 1000, 1),
-                        "attrs": {"action_id": action_id, "session_id": sid, "turn": rec["turn"],
-                                  "tool": tool_name, "args": args, "approve": approve, "outcome": outcome}}
-                # TODO(B5): emit through obs.trace (logs/trace.jsonl); until then one masked log line
-                log.info("action.confirm %s", json.dumps(pii.mask_obj(span), ensure_ascii=False))
+                obs_trace.add_span("action.confirm", duration_ms=(time.perf_counter() - t0) * 1000,
+                                   start=time.time() - (time.perf_counter() - t0),
+                                   status="ok" if outcome in ("done", "declined") else "error",
+                                   attrs={"action_id": action_id, "session_id": sid, "turn": rec["turn"],
+                                          "tool": tool_name, "args": args, "approve": approve, "outcome": outcome},
+                                   trace_id=trace_id)                  # masked by obs.trace before writing
+                obs_trace.note(stop=f"action_{outcome}", action_id=action_id, session_id=sid)
         return {"action_id": action_id, "status": "done" if approve else "declined", "tool": tool_name,
                 "args": args, "result": result, "session_id": sid, "trace_id": trace_id}
 
@@ -452,7 +510,7 @@ class AgentService:
         # ask_later (B4): the person answers through POST /v1/actions/{id}/confirm; else agent.guard.deny
         guard = Guard(session, registry, rt.settings.autonomy, confirm=(lambda *_: PENDING) if ask_later else None)
         system = rt.system_prompt(rt.today())
-        extra = {"hooks": {**(hooks or {}), "redact": redact, "doc_check": injection.doc_check}}
+        extra = {"hooks": {**(hooks or {}), "redact": redact, "doc_check": doc_check}}
         if live is not None:
             extra["live"] = live
         trace = await arun_turn(session, llm, question, registry, rt.specs(registry), system, rt.limits,

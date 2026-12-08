@@ -88,6 +88,7 @@ from agent.faults import TransientError
 from agent.llm import OutOfTime, agent_config, assistant_message
 from agent.tools import Registry, retryable
 from extractor.run import load_prompt as _load_prompt
+from obs import trace as obs_trace
 
 log = logging.getLogger("agent.loop")
 
@@ -95,8 +96,20 @@ ROOT = Path(__file__).resolve().parent.parent
 # Plain (sync) tool functions run here, one pool per process (config agent.tool_workers). A hung tool holds its
 # thread past its timeout; when all threads are busy a new call waits in the pool's queue, bounded by its own
 # asyncio.wait_for (-> timeout in the trace).
-TOOL_EXECUTOR = ThreadPoolExecutor(max_workers=int(agent_config().get("tool_workers", 8)),
-                                   thread_name_prefix="agent-tool")
+def _new_tool_executor() -> ThreadPoolExecutor:
+    return ThreadPoolExecutor(max_workers=int(agent_config().get("tool_workers", 8)), thread_name_prefix="agent-tool")
+
+
+TOOL_EXECUTOR = _new_tool_executor()
+
+
+def shutdown_tool_executor() -> None:
+    """Process shutdown (API lifespan exit, worker shutdown): the pool is shut down without waiting for the tool
+    threads still running (a hung tool) and its queued calls are cancelled. A fresh pool (no threads until used)
+    takes its place, so a later app / worker in the same process (tests) can still run tools."""
+    global TOOL_EXECUTOR
+    old, TOOL_EXECUTOR = TOOL_EXECUTOR, _new_tool_executor()
+    old.shutdown(wait=False, cancel_futures=True)
 DESCRIPTION_FIELDS = ("when", "when_not", "returns")   # plus "args": {param: description}
 
 
@@ -668,9 +681,17 @@ async def afinal_answer(llm, trace: dict, registry: Registry, system: str, reaso
                   .replace("{digest}", digest(trace, registry, final["max_input_chars"])))
         msgs = [{"role": "system", "content": system}, {"role": "user", "content": trace["question"]},
                 {"role": "user", "content": prompt}]
-        try:
-            reply = await llm.achat(msgs, None, max_tokens=final["max_output_tokens"], deadline=deadline)
-        except Exception as e:                                  # noqa: BLE001 - fall back to the code answer
+        failed = None
+        with obs_trace.span("model", final_call=True) as msp:
+            try:
+                reply = await llm.achat(msgs, None, max_tokens=final["max_output_tokens"], deadline=deadline)
+            except Exception as e:                              # noqa: BLE001 - fall back to the code answer
+                failed = e
+                msp.status, msp.attrs["error"] = "error", type(e).__name__
+            else:
+                msp.attrs.update(model_span_attrs(reply, t0, []))
+        if failed is not None:
+            e = failed
             trace["final_call"] = {"status": "error", "error": f"{type(e).__name__}: {e}",
                                    "ms": round((time.perf_counter() - t0) * 1000)}
         else:
@@ -696,6 +717,21 @@ def add_cache_cost(trace: dict, reply) -> dict:
     if real is not None:
         trace["usd_real"] = (trace["usd_real"] or 0.0) + real
     return {"cached_tokens": cached, "usd_real": real}
+
+
+def model_span_attrs(reply, t0: float, first_piece: list[float]) -> dict:
+    """The attrs of a `model` span (obs.trace, plan §2.5): the run and model that answered, tokens, the config
+    price (usd_config) and the provider's cost (usd_real, None when not reported), fallback, ttft_ms (the first
+    streamed piece; None when the call did not stream)."""
+    out = {"run": getattr(reply, "run", None), "model": getattr(reply, "model", None),
+           "tokens_in": reply.tokens_in, "tokens_out": reply.tokens_out,
+           "cached_tokens": getattr(reply, "cached_tokens", 0) or 0, "usd_config": reply.usd,
+           "usd_real": getattr(reply, "usd_real", None), "fallback": bool(getattr(reply, "fallback", False)),
+           "ttft_ms": round((first_piece[0] - t0) * 1000, 1) if first_piece else None,
+           "tool_calls": len(reply.tool_calls)}
+    if out["fallback"]:
+        out["fallback_error"] = getattr(reply, "fallback_error", None)
+    return out
 
 
 def model_attrs(trace: dict, reply) -> dict:
@@ -787,10 +823,24 @@ async def arun_agent(llm, question: str, registry: Registry, specs: list[dict], 
 
         s0 = time.perf_counter()
         pieces: list[str] = []                                  # this step's streamed text, held until it ends
-        stream = {"on_delta": pieces.append} if want_delta else {}
-        try:                                                    # 1. the model decides: answer or call tools
-            reply = await llm.achat(messages, specs, deadline=deadline(), **stream)
-        except Exception as e:                                  # noqa: BLE001 - after the client's retries
+        first_piece: list[float] = []                           # when the first piece came (ttft_ms of the span)
+
+        def on_piece(piece: str) -> None:
+            if not first_piece:
+                first_piece.append(time.perf_counter())
+            pieces.append(piece)
+        stream = {"on_delta": on_piece} if want_delta else {}
+        failed = None
+        with obs_trace.span("model", step=len(trace["steps"]) + 1) as msp:
+            try:                                                # 1. the model decides: answer or call tools
+                reply = await llm.achat(messages, specs, deadline=deadline(), **stream)
+            except Exception as e:                              # noqa: BLE001 - after the client's retries
+                failed = e
+                msp.status, msp.attrs["error"] = "error", type(e).__name__
+            else:
+                msp.attrs.update(model_span_attrs(reply, s0, first_piece))
+        if failed is not None:
+            e = failed
             if isinstance(e, OutOfTime) or time.perf_counter() >= deadline():
                 trace["stop"] = (f"max_seconds: the model call was cut by the request deadline "
                                  f"({limits['max_seconds']} s): {type(e).__name__}: {e}")
@@ -835,34 +885,39 @@ async def arun_agent(llm, question: str, registry: Registry, specs: list[dict], 
 
         step = len(trace["steps"])
         for c in reply.tool_calls:                              # 3. run every call in order; results go back
-            c0 = time.perf_counter()
-            key = call_key(c.name, c.arguments, registry)
-            done = sum(1 for r in trace["tool_calls"] if r["name"] == c.name and r["args_norm"] == key)
-            if done >= limits["max_repeats"]:                   # the same call again: not run, the model is told
-                rec = record(f"ERROR: repeat: {c.name} was already called {done} times with these arguments "
-                             f"(limit {limits['max_repeats']}); its result is above. Do not call it again with the "
-                             f"same arguments: change them or write the answer. One more repeat stops the work.",
-                             "repeat")
-            else:                                               # a tool (and its retries) may not outlive
-                rec = await aexecute(c.name, c.arguments, registry, guard, tool_timeout,  # the whole request
-                                     retry=retry, deadline=deadline())
-            rec = redact_result(hooks, rec)                     # before messages and the trace (PII, Q7)
-            content, flags = doc_check_result(hooks, c.name, rec)   # injection: the model's copy is annotated
-            trace["confirm_wait_s"] = round(trace["confirm_wait_s"] + (rec.get("wait_s") or 0.0), 3)
-            trace["tool_calls"].append({"step": step, "id": c.id, "name": c.name, "args": c.arguments,
-                                        "args_norm": key, **rec, "ms": round((time.perf_counter() - c0) * 1000),
-                                        "mcp": bool(c.name in registry and registry[c.name].meta.get("mcp"))})
-            if flags:
-                trace["tool_calls"][-1]["doc_check"] = flags
-                trace["guardrails"]["doc_check"].append({"step": step, "id": c.id, "tool": c.name, "rules": flags})
-            if c.name in registry and registry[c.name].meta.get("side_effect"):
-                trace["side_effect_attempts"].append(attempt_entry(step, c, rec))
-            if c.name in registry and registry[c.name].meta.get("memory_write"):
-                trace["memory_writes"].append(memory_entry(step, c, rec))
-            messages.append({"role": "tool", "tool_call_id": c.id, "content": content})
-            await call_hook(hooks, "on_event", "step", {         # status only: never rec["result"]
-                "step": step, "kind": "tool", "tool": c.name[:HOOK_NAME_CHARS], "status": rec["status"],
-                "error_kind": rec["error_kind"], "ms": trace["tool_calls"][-1]["ms"]})
+            with obs_trace.span("tool", name=c.name[:HOOK_NAME_CHARS], step=step) as tsp:
+                c0 = time.perf_counter()
+                key = call_key(c.name, c.arguments, registry)
+                done = sum(1 for r in trace["tool_calls"] if r["name"] == c.name and r["args_norm"] == key)
+                if done >= limits["max_repeats"]:                   # the same call again: not run, the model is told
+                    rec = record(f"ERROR: repeat: {c.name} was already called {done} times with these arguments "
+                                 f"(limit {limits['max_repeats']}); its result is above. Do not call it again with the "
+                                 f"same arguments: change them or write the answer. One more repeat stops the work.",
+                                 "repeat")
+                else:                                               # a tool (and its retries) may not outlive
+                    rec = await aexecute(c.name, c.arguments, registry, guard, tool_timeout,  # the whole request
+                                         retry=retry, deadline=deadline())
+                rec = redact_result(hooks, rec)                     # before messages and the trace (PII, Q7)
+                content, flags = doc_check_result(hooks, c.name, rec)   # injection: the model's copy is annotated
+                trace["confirm_wait_s"] = round(trace["confirm_wait_s"] + (rec.get("wait_s") or 0.0), 3)
+                trace["tool_calls"].append({"step": step, "id": c.id, "name": c.name, "args": c.arguments,
+                                            "args_norm": key, **rec, "ms": round((time.perf_counter() - c0) * 1000),
+                                            "mcp": bool(c.name in registry and registry[c.name].meta.get("mcp"))})
+                if flags:
+                    trace["tool_calls"][-1]["doc_check"] = flags
+                    trace["guardrails"]["doc_check"].append({"step": step, "id": c.id, "tool": c.name, "rules": flags})
+                if c.name in registry and registry[c.name].meta.get("side_effect"):
+                    trace["side_effect_attempts"].append(attempt_entry(step, c, rec))
+                if c.name in registry and registry[c.name].meta.get("memory_write"):
+                    trace["memory_writes"].append(memory_entry(step, c, rec))
+                messages.append({"role": "tool", "tool_call_id": c.id, "content": content})
+                await call_hook(hooks, "on_event", "step", {         # status only: never rec["result"]
+                    "step": step, "kind": "tool", "tool": c.name[:HOOK_NAME_CHARS], "status": rec["status"],
+                    "error_kind": rec["error_kind"], "ms": trace["tool_calls"][-1]["ms"]})
+                tsp.status = rec["status"]
+                tsp.attrs.update(status=rec["status"], error_kind=rec["error_kind"],
+                                 attempts=len(rec.get("attempts") or []), mcp=trace["tool_calls"][-1]["mcp"],
+                                 doc_check=flags or None)
 
     if trace["stop"] != "answer":                               # a limit or the model failed: partial answer
         await afinal_answer(llm, trace, registry, system, trace["stop"], final, deadline=deadline())

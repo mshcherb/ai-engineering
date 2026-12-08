@@ -57,3 +57,6 @@ evals/agent/results/review2_fix/
 
 # HW3: SQLite of the MCP server, built by `make mcp-db`
 data/mcp/
+
+# HW4: runtime logs (trace spans logs/trace.jsonl, alerts); PII-masked, but never committed
+logs/
