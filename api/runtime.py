@@ -141,11 +141,23 @@ class AgentRuntime:
         if self.mcp is not None:
             await asyncio.to_thread(self.mcp.close)
 
+    async def wait_ready(self) -> tuple[bool, str]:
+        """Wait for the start (MCP server, index warm-up) to finish, ok or not -> status(). The worker awaits this
+        before it takes a job."""
+        task = self._task
+        if task is not None and not task.done():
+            await asyncio.shield(task)          # a cancelled waiter does not cancel the warm-up itself
+        return self.status()
+
     def status(self) -> tuple[bool, str]:
+        """(ready, a GENERIC reason): what /readyz and the 503 of /v1/ask say. The details of a failed start are only
+        in the log (self.error), never in a response."""
         if self.error:
-            return False, f"start failed: {self.error}"
+            return False, "runtime: start failed"
         if not self.ready.is_set():
-            return False, "warming up"
+            return False, "runtime: warming up"
+        if self.mcp is not None and self.mcp.client is None:     # its restart in McpServer.acall failed
+            return False, "mcp: unavailable"
         return True, "ok"
 
     def compute_cache_digests(self) -> dict:

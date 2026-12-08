@@ -16,10 +16,20 @@ NEW session of the requesting key from the cached snapshot (the requester's own 
 follow-ups and the taint check work), saves it and answers the cached response with the new session_id and this
 request's trace_id; the model is not called. After a miss the turn is written (fresh + stale) only when
 uncacheable_reason(trace) is None: a plain answer with no errors, side effects, memory writes or degradation.
-Later steps slot in here, in this order (plan §1.2): input guardrails (before the limits), SSE hooks on_event /
-on_delta (A10: handle = prepare + run; the SSE route runs them apart), FallbackLLM, output guardrails, pending actions, trace emit and metrics (3b).
+Admission (review F8): admit() is the ONE admission path of /v1/ask, /v1/ask/stream and /v1/jobs (prepare() calls
+it; the jobs route calls it before the enqueue): question length (422), [3b: input guardrails + PII mask], limits
+(429), session ownership (404). The same refusals in the same order on every endpoint.
+Charging (review F3): the turn's running totals are reachable before it ends (agent.loop live["trace"]), and run()
+charges the budget exactly once in `finally`: also a turn that was cancelled (client gone, shutdown, job timeout)
+or raised after a model call.
+Fencing (review F13): a loaded session is saved with its lock token (SessionStore.save(token=...)); a turn that
+outlived its lock does not overwrite the session -> 409 session_busy (the turn is still charged).
+Later steps slot in here, in this order (plan §1.2): input guardrails (before the limits, in admit), SSE hooks
+on_event / on_delta (A10: handle = prepare + run; the SSE route runs them apart), FallbackLLM, output guardrails,
+pending actions, trace emit and metrics (3b).
 """
 import asyncio
+import logging
 import os
 from dataclasses import dataclass
 from typing import Any
@@ -28,11 +38,13 @@ import api.cache
 from agent.guard import Guard
 from agent.loop import arun_turn
 from api.deps import ApiError
-from api.schemas import to_response
+from api.schemas import AskResponse, to_response
 from api.sessions import SessionRecord
 
+log = logging.getLogger("api.service")
 SESSION_NOT_FOUND = "session not found"
 SESSION_BUSY = "the session is answering another question; retry when it is done"
+SESSION_LOST = "the session was taken over by another request during this turn; this turn was not saved"
 FAILED_TOOL_KINDS = {"timeout", "unavailable", "schema", "exception"}
 # fields of a cached response that belong to the request, not to the answer: set anew on every hit
 REQUEST_FIELDS = ("session_id", "trace_id", "user_turn_id")
@@ -109,29 +121,48 @@ class AgentService:
             return turn.hit
         return await self.run(turn, llm, hooks=hooks)
 
-    async def prepare(self, question: str, key_id: str, trace_id: str, store=None, session_id: str | None = None,
-                      limiter=None, cache=None, no_cache: bool = False) -> PreparedTurn:
-        """Everything before the model: limits (429), cache lookup (a hit is answered here: its new session is
-        saved), the session (new; or loaded with an ownership check 404 and locked 409)."""
-        rt = self.runtime
-        turn = PreparedTurn(question, key_id, trace_id, store=store, limiter=limiter)
+    async def admit(self, question: str, key_id: str, session_id: str | None = None, *, limiter=None,
+                    store=None) -> None:
+        """The ONE admission path of /v1/ask, /v1/ask/stream and /v1/jobs (plan §1.2 order), before the cache,
+        the session lock and the model:
+          1. question length: Settings.max_question_chars -> 422 invalid_request;
+          2. [3b] input guardrails go HERE: the PII mask of the question and the injection check
+             (400 guardrail_blocked), before the limits, so a blocked request costs no rate / budget;
+          3. limits: rate, then budget -> 429 (limiter None = none; the worker's JobLimiter = budget only);
+          4. session ownership: a session_id that is not this key's (or unknown) -> 404 not_found; a foreign key
+             learns nothing (not even "busy") about another key's session.
+        Raises ApiError (or a RedisError -> 503); returns None when the request is admitted."""
+        max_chars = self.runtime.settings.max_question_chars
+        if len(question) > max_chars:
+            raise ApiError(422, "invalid_request", f"question: at most {max_chars} characters")
+        # --- 3b: input guardrails / PII mask (guardrails.input) plug in here ---
         if limiter is not None:
             await limiter.check(key_id)                 # rate, then budget: before the session and the model
+        if session_id is not None:
+            if store is None or await store.load(session_id, key_id) is None:
+                raise ApiError(404, "not_found", SESSION_NOT_FOUND)
+
+    async def prepare(self, question: str, key_id: str, trace_id: str, store=None, session_id: str | None = None,
+                      limiter=None, cache=None, no_cache: bool = False) -> PreparedTurn:
+        """Everything before the model: admit() (length 422, limits 429, ownership 404), cache lookup (a hit is
+        answered here: its new session is saved), the session (new; or loaded and locked 409)."""
+        rt = self.runtime
+        turn = PreparedTurn(question, key_id, trace_id, store=store, limiter=limiter)
+        await self.admit(question, key_id, session_id, limiter=limiter, store=store)
         if session_id is None:
             parts = await self._cache_parts(question, key_id, store, cache, no_cache)
             if parts is not None:
                 value = await cache.get(parts)
                 if value is not None:
-                    turn.hit, turn.cache_label = await self._hit(value, question, key_id, trace_id, store), "hit"
-                    return turn
+                    try:
+                        turn.hit = await self._hit(value, question, key_id, trace_id, store)
+                        turn.cache_label = "hit"
+                        return turn
+                    except (ValueError, TypeError, KeyError, AttributeError) as e:   # unusable value: a miss
+                        await cache.drop(parts, type(e).__name__)
                 turn.cache, turn.parts, turn.cache_label = cache, parts, "miss"
             turn.session = rt.new_session(key_id)       # nobody else knows its id yet: no lock needed
             return turn
-        if store is None:
-            raise ApiError(404, "not_found", SESSION_NOT_FOUND)
-        # ownership first, so a foreign key learns nothing (not even "busy") about another key's session
-        if await store.load(session_id, key_id) is None:
-            raise ApiError(404, "not_found", SESSION_NOT_FOUND)
         token = await store.lock(session_id)
         if token is None:
             raise ApiError(409, "session_busy", SESSION_BUSY)
@@ -153,16 +184,21 @@ class AgentService:
         trace_extra: fields merged into the trace before the after-turn work (the SSE route's TTFT)."""
         if turn.hit is not None:
             raise ValueError("a cache hit has no turn to run")
+        live: dict = {}                     # live["trace"]: the turn's running totals (agent.loop arun_agent)
         try:
-            trace = await self._turn(turn.session, turn.question, turn.trace_id, llm, hooks)
+            trace = await self._turn(turn.session, turn.question, turn.trace_id, llm, hooks, live=live)
             trace["cache"] = turn.cache_label
             if trace_extra:
                 trace.update(trace_extra)
-            await self._after_turn(turn.store, turn.limiter, turn.key_id, turn.session, trace,
-                                   cache=turn.cache, parts=turn.parts)
+            await self._after_turn(turn.store, turn.session, trace, cache=turn.cache, parts=turn.parts,
+                                   token=turn.lock_token)
             return trace
         finally:
-            await self.release(turn)
+            try:
+                if turn.limiter is not None:    # exactly once, whatever happened: the money is spent either way
+                    await turn.limiter.charge(turn.key_id, live.get("trace") or {})
+            finally:
+                await self.release(turn)
 
     @staticmethod
     async def release(turn: PreparedTurn) -> None:
@@ -199,33 +235,36 @@ class AgentService:
         session = rt.new_session(key_id)
         record = SessionRecord.model_validate({**snap, "session_id": session.session_id, "key_id": key_id})
         session = record.session(memory=rt.memory, today=rt.today)
-        await store.save(session)
         response = {**value["response"], "session_id": session.session_id, "trace_id": trace_id,
                     "user_turn_id": session.user_turn_id}
+        AskResponse.model_validate(response)        # an unusable cached response is a miss, before any save
+        await store.save(session)
         return {"cache": "hit", "response": response, "session_id": session.session_id}
 
     @staticmethod
-    async def _after_turn(store, limiter, key_id: str, session, trace: dict, cache=None, parts=None) -> None:
-        """Session save (not after llm_error), then the cache write (a cacheable miss only), then the budget
-        charge, which runs even if the save failed: the money is spent either way."""
-        try:
-            if store is not None and not str(trace.get("stop") or "").startswith("llm_error"):
-                await store.save(session)
-            if cache is not None and parts is not None and uncacheable_reason(trace) is None:
-                response = to_response(trace, trace.get("trace_id") or "").model_dump()
-                for k in REQUEST_FIELDS:
-                    response.pop(k, None)
-                await cache.set(parts, {"response": response, "session_snapshot": session_snapshot(session)})
-        finally:
-            if limiter is not None:
-                await limiter.charge(key_id, trace)
+    async def _after_turn(store, session, trace: dict, cache=None, parts=None, token: str | None = None) -> None:
+        """Session save (not after llm_error; fenced by the lock token of a loaded session), then the cache write
+        (a cacheable miss only). The budget charge is run()'s, in its `finally`."""
+        if store is not None and not str(trace.get("stop") or "").startswith("llm_error"):
+            if not await store.save(session, token=token):
+                log.error("session %s: lock lost during the turn (trace_id %s); not saved",
+                          session.session_id, trace.get("trace_id"))
+                raise ApiError(409, "session_busy", SESSION_LOST)
+        if cache is not None and parts is not None and uncacheable_reason(trace) is None:
+            response = to_response(trace, trace.get("trace_id") or "").model_dump()
+            for k in REQUEST_FIELDS:
+                response.pop(k, None)
+            await cache.set(parts, {"response": response, "session_snapshot": session_snapshot(session)})
 
-    async def _turn(self, session, question: str, trace_id: str, llm, hooks: dict | None = None) -> dict:
+    async def _turn(self, session, question: str, trace_id: str, llm, hooks: dict | None = None,
+                    live: dict | None = None) -> dict:
         rt = self.runtime
         registry = rt.registry(session)
         guard = Guard(session, registry, rt.settings.autonomy)     # confirm=None -> agent.guard.deny
         system = rt.system_prompt(rt.today())
         extra = {"hooks": hooks} if hooks is not None else {}
+        if live is not None:
+            extra["live"] = live
         trace = await arun_turn(session, llm, question, registry, rt.specs(registry), system, rt.limits,
                                 guard=guard, **extra, **rt.turn_kwargs())
         trace["trace_id"] = trace_id

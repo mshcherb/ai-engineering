@@ -7,6 +7,8 @@ session load / lock / save, the budget charged after the turn. The per-minute ra
 The model down (stop llm_error) is a finished job: JobFailed("model_unavailable") -> status "failed", no retry
 (arq retries only Retry / cancellation; a crashed worker's job comes back once its arq:in-progress key expires,
 at most max_tries=2 runs in all).
+Idempotent per job_id (review F12): before the turn the worker takes ae:job:{id}:turn (SET NX) and stores the
+outcome there when the turn is over; a retry whose turn already ran returns that outcome (api.jobs.turn_key).
 
 startup(ctx) builds what an API process builds in its lifespan, once per worker process: the AgentRuntime (MCP
 server, index warm-up: waited for here, the worker takes no job before it is ready), the AgentService, ONE
@@ -15,6 +17,7 @@ model_unavailable) and a redis.asyncio text client (ctx["app_redis"], decode_res
 limits and the cache; arq's own ctx["redis"] is the bytes ArqRedis pool.
 """
 import inspect
+import json
 import logging
 import os
 
@@ -58,9 +61,7 @@ async def startup(ctx: dict) -> None:
     runtime = AgentRuntime(s)
     ctx["runtime"], ctx["service"] = runtime, AgentService(runtime)
     await runtime.start()
-    if runtime._task is not None:               # MCP start / index warm-up: no job before it is done
-        await runtime._task
-    ready, why = runtime.status()
+    ready, why = await runtime.wait_ready()     # MCP start / index warm-up: no job before it is done
     if not ready:
         raise RuntimeError(f"worker runtime not ready: {why}")
     log.info("worker ready (run %s)", cfg["agent"]["run"])
@@ -84,10 +85,57 @@ async def shutdown(ctx: dict) -> None:
 async def ask_job(ctx: dict, key_id: str, question: str, session_id: str | None, trace_id: str,
                   no_cache: bool = False) -> dict:
     """One turn -> the AskResponse fields (JSON-able). A refusal or the model down -> JobFailed(error, message).
-    `question` is what POST /v1/jobs enqueued (api.jobs.prepare_question: the 3b mask goes there)."""
-    from api.routes.ask import stores
+    `question` is what POST /v1/jobs enqueued (api.jobs.prepare_question: the 3b mask goes there).
+    With an arq job id the turn runs at most once per job (ae:job:{id}:turn); without one (direct calls) as is."""
     job_id, job_try = ctx.get("job_id"), ctx.get("job_try")
     log.info("job %s try %s: start (trace_id %s)", job_id, job_try, trace_id)
+    rds = ctx["app_redis"]
+    if not (job_id and jobs.valid_job_id(job_id)):
+        return await _ask(ctx, key_id, question, session_id, trace_id, no_cache)
+    key = jobs.turn_key(job_id)
+    running = json.dumps({"state": "running", "try": job_try})
+    if not await rds.set(key, running, nx=True, ex=jobs.KEEP_RESULT_S):
+        stored = _replay(job_id, await rds.get(key))      # done -> its response; failed -> JobFailed
+        if stored is not None:
+            return stored
+        await rds.set(key, running, ex=jobs.KEEP_RESULT_S)  # the try before died mid-turn: this try runs it
+    try:
+        out = await _ask(ctx, key_id, question, session_id, trace_id, no_cache)
+    except JobFailed as e:
+        await rds.set(key, json.dumps({"state": "failed", "error": e.error, "message": e.message}),
+                      ex=jobs.KEEP_RESULT_S)
+        raise
+    except Exception:                           # noqa: BLE001 - a crash: the outcome is unknown, never re-run
+        await rds.set(key, json.dumps({"state": "failed", "error": "job_failed", "message": jobs.JOB_FAILED}),
+                      ex=jobs.KEEP_RESULT_S)
+        raise
+    await rds.set(key, json.dumps({"state": "done", "response": out}, ensure_ascii=False), ex=jobs.KEEP_RESULT_S)
+    return out
+
+
+def _replay(job_id: str, raw: str | None) -> dict | None:
+    """A retry of a job whose turn already started: its stored outcome (no second turn), or None when the try
+    before died DURING its turn (state "running": the process was killed or cancelled; nothing was saved for
+    the job, what it spent was charged by AgentService.run's `finally`) -> the turn is run by this try."""
+    try:
+        stored = json.loads(raw) if raw is not None else None
+    except ValueError:
+        stored = None
+    state = stored.get("state") if isinstance(stored, dict) else None
+    if state == "done":
+        log.info("job %s: retry, the turn already ran: the stored response", job_id)
+        return AskResponse.model_validate(stored["response"]).model_dump()
+    if state == "failed":
+        log.info("job %s: retry, the turn already failed: %s", job_id, stored.get("error"))
+        raise JobFailed(str(stored.get("error") or "job_failed"), str(stored.get("message") or jobs.JOB_FAILED))
+    log.warning("job %s: retry after a try that died during its turn (state %s): running it", job_id, state)
+    return None
+
+
+async def _ask(ctx: dict, key_id: str, question: str, session_id: str | None, trace_id: str,
+               no_cache: bool) -> dict:
+    from api.routes.ask import stores
+    job_id = ctx.get("job_id")
     settings, service, rds, llm = ctx["settings"], ctx["service"], ctx["app_redis"], ctx.get("llm")
     if llm is None:
         log.info("job %s: failed, model_unavailable (no model client)", job_id)

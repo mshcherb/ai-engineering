@@ -10,9 +10,12 @@ autonomy, the corpus digest, the guardrails version and CACHE_SCHEMA. The digest
 (api.runtime.AgentRuntime.cache_digests); only `q` and `today` change per request.
 
 Values are JSON (never pickle). What is not cached and why: api.service (cacheable / bypass_reason).
+A malformed value (not JSON, not {response, session_snapshot} of two objects) is a miss: logged, the key
+deleted, never a 500.
 """
 import hashlib
 import json
+import logging
 import re
 import unicodedata
 
@@ -22,6 +25,7 @@ STALE_PREFIX = f"ae:stale:v{CACHE_SCHEMA}:"
 PART_FIELDS = ("q", "run", "model", "temperature", "top_p", "prompt", "tools", "final_call", "limits", "today",
                "mcp_group", "autonomy", "corpus", "guardrails", "schema")
 _SPACES = re.compile(r"\s+")
+log = logging.getLogger("api.cache")
 
 
 def canonical_json(obj) -> str:
@@ -78,10 +82,24 @@ class ResponseCache:
         raw = await self.redis.get(key)
         if raw is None:
             return None
-        value = json.loads(raw)
-        if not isinstance(value, dict) or set(value) != {"response", "session_snapshot"}:
-            raise ValueError("malformed cache value (expected {response, session_snapshot})")
+        try:
+            value = json.loads(raw)
+        except (TypeError, ValueError):
+            value = None
+        if not (isinstance(value, dict) and set(value) == {"response", "session_snapshot"}
+                and all(isinstance(v, dict) for v in value.values())):
+            await self.drop_key(key, "not {response, session_snapshot}")
+            return None
         return value
+
+    async def drop_key(self, key: str, why: str) -> None:
+        """A malformed value: logged (the key's hash prefix, never the value) and deleted -> the next turn rewrites it."""
+        log.error("malformed response cache value at %s...: %s; deleted (a miss)", key[:len(FRESH_PREFIX) + 12], why)
+        await self.redis.delete(key)
+
+    async def drop(self, parts: dict, why: str) -> None:
+        """Delete the fresh copy of `parts` whose value turned out unusable (e.g. a snapshot that does not validate)."""
+        await self.drop_key(cache_key(parts), why)
 
     async def get(self, parts: dict) -> dict | None:
         """The fresh value {response, session_snapshot}, None = miss."""

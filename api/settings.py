@@ -2,8 +2,11 @@
 
 Env only (never config, never a request): REDIS_URL, API_KEYS (name:key,...), MCP_CLIENT_GROUP, ALERT_WEBHOOK_URL,
 LLM_FAULTS. API keys are kept as sha256 digests only; the raw key is never stored, logged or echoed.
+A key shorter than MIN_KEY_CHARS is logged as an ERROR at load (its entry position and name only, never the key);
+the process still starts (the keys are the operator's: .env is not ours to refuse).
 """
 import hashlib
+import logging
 import os
 from pathlib import Path
 from typing import Literal
@@ -12,6 +15,8 @@ from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, SecretStr
 
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_REDIS_URL = "redis://redis:6379/0"
+MIN_KEY_CHARS = 24
+log = logging.getLogger("api.settings")
 
 
 def key_digest(key: str) -> str:
@@ -35,6 +40,16 @@ def parse_api_keys(raw: str | None) -> dict[str, str]:
             raise ValueError(f"API_KEYS entry #{i + 1} ({name}) repeats the key of {out[digest]}")
         out[digest] = name
     return out
+
+
+def weak_api_keys(raw: str | None) -> list[str]:
+    """The entries of API_KEYS whose key is shorter than MIN_KEY_CHARS, as '#position (name)' (never the key)."""
+    weak = []
+    for i, entry in enumerate(e.strip() for e in (raw or "").split(",")):
+        name, sep, key = entry.partition(":")
+        if sep and key.strip() and len(key.strip()) < MIN_KEY_CHARS:
+            weak.append(f"#{i + 1} ({name.strip()})")
+    return weak
 
 
 class SessionSettings(BaseModel):
@@ -116,6 +131,9 @@ class Settings(BaseModel):
                "llm_faults": os.environ.get("LLM_FAULTS") or None}
         values.update({k: v for k, v in env.items() if v is not None})
         values["api_keys"] = parse_api_keys(os.environ.get("API_KEYS"))
+        for entry in weak_api_keys(os.environ.get("API_KEYS")):
+            log.error("API_KEYS entry %s is shorter than %d characters: replace it with a long random key",
+                      entry, MIN_KEY_CHARS)
         values.update(overrides)
         s = cls(**values)
         s._cfg = cfg

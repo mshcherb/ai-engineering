@@ -665,7 +665,8 @@ async def arun_agent(llm, question: str, registry: Registry, specs: list[dict], 
                      guard=no_guard, tool_timeout: float = 10, final: dict | None = None,
                      chars_per_token: float = CHARS_PER_TOKEN, retry: dict | None = None,
                      history: list[dict] | None = None, past_sources: list[str] | None = None,
-                     past_user: list[str] | None = None, hooks: dict | None = None) -> dict:
+                     past_user: list[str] | None = None, hooks: dict | None = None,
+                     live: dict | None = None) -> dict:
     """One question -> trace with question, answer, stop, partial, answer_source (model | final_call | code),
     final_call, steps, tool_calls, tokens, usd (final call included), seconds, limits and messages.
 
@@ -694,7 +695,10 @@ async def arun_agent(llm, question: str, registry: Registry, specs: list[dict], 
     (labelled sentences by their fragments, the others by every source the model saw); trace["check_note"] = a
     short Russian note about them for the user ("" when all is fine; the answer itself is not edited); and
     trace["faults"] = {tool: injected faults} when FAULTS is on.
-    hooks: {"on_event", "on_delta"} (module docstring), None = none."""
+    hooks: {"on_event", "on_delta"} (module docstring), None = none.
+    live: a dict the caller holds; live["trace"] is set to this trace before the first model call, so the caller
+    can read the running totals (tokens_in / tokens_out / usd / usd_real, updated after every model call) even
+    if the turn is cancelled or raises (the API charges the budget from it in `finally`)."""
     final = {**FINAL_DEFAULTS, **(final or {})}
     t0 = time.perf_counter()
     messages = [{"role": "system", "content": system}, *(history or []), {"role": "user", "content": question}]
@@ -704,6 +708,8 @@ async def arun_agent(llm, question: str, registry: Registry, specs: list[dict], 
              "seconds": 0.0, "limits": dict(limits), "messages": messages, "unverified_numbers": None,
              "side_effect_attempts": [], "memory_writes": [], "confirm_wait_s": 0.0,
              "faults": {n: t.meta["faults"] for n, t in registry.items() if t.meta.get("faults")}}
+    if live is not None:
+        live["trace"] = trace
     max_out = getattr(llm, "max_output_tokens", 0)
     price = getattr(llm, "usd", None)
     sent = last_in = last_out = 0                               # what the last model call saw and wrote
@@ -888,8 +894,8 @@ async def arun_turn(session, llm, text: str, registry: Registry, specs: list[dic
     history, info = session.history_window(history_max_tokens, cpt, history_summary_chars)
     past, past_user = list(session.past_sources), list(session.user_messages)
     memory_info = None
-    if session.memory is not None:
-        system, memory_info = memory_prompt(session, system, cpt, memory_max_tokens)
+    if session.memory is not None:                              # SQLite reads: off the event loop
+        system, memory_info = await asyncio.to_thread(memory_prompt, session, system, cpt, memory_max_tokens)
     session.start_turn(text)
     trace = await arun_agent(llm, text, registry, specs, system, limits, guard=guard, history=history,
                              past_sources=past, past_user=past_user, hooks=hooks, **kw)

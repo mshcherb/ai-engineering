@@ -29,7 +29,9 @@ margin later (MCPTimeout cancels the request), so threads do not pile up.
 Errors (agent.mcp_client): MCPForbidden -> error_kind "forbidden" (never retried), MCPNotFound -> "not_found",
 MCPBadRequest -> "bad_args", MCPTimeout / MCPConnectionError -> transient: retried, then "unavailable".
 """
+import asyncio
 import os
+import time
 from pathlib import Path
 
 from agent.mcp_client import MCPClient, MCPConnectionError
@@ -121,15 +123,28 @@ def start_mcp(acfg: dict, group: str | None = None) -> MCPClient:
 
 
 class McpServer:
-    """A restartable MCP client for the CLI REPL and the eval runner: started by get() on first use, and
-    restarted by get() when it no longer answers a ping (the server process died). The registry may be bound to
-    the McpServer itself (call() goes to the current client), so a restart needs no new registry."""
+    """A restartable MCP client for the CLI REPL, the eval runner and the long-running API / worker processes:
+    started by get() on first use, and restarted by get() when it no longer answers a ping (the server process
+    died). The registry may be bound to the McpServer itself (call() goes to the current client), so a restart
+    needs no new registry.
+
+    acall (the async path of the API and the worker): on MCPConnectionError ONE restart (get() in a thread) and ONE
+    retry. The restart is single-flight (an asyncio.Lock: callers that failed on the same dead client share one
+    restart, a caller that finds a newer client just retries on it) and backs off after a failed restart
+    (RESTART_BACKOFF_S, doubling up to RESTART_BACKOFF_MAX_S): within the backoff a call fails at once instead
+    of spawning again. A failed restart leaves client None (api.runtime.AgentRuntime.status: "mcp: unavailable")."""
+
+    RESTART_BACKOFF_S = 1.0
+    RESTART_BACKOFF_MAX_S = 30.0
 
     def __init__(self, acfg: dict, notice=print, message: str = "MCP server does not answer: restarting it",
                  group: str | None = None):
         """group: the access group to start the server with; None = mcp_group(acfg) (env > config, the CLI)."""
         self.acfg, self.client, self.starts, self.group = acfg, None, 0, group
         self.notice, self.message = notice, message
+        self._locks: dict = {}                  # event loop -> asyncio.Lock (a Lock must not cross loops)
+        self._failed_restarts = 0
+        self._next_restart = 0.0                # time.monotonic() before which no new restart is tried
 
     def get(self) -> MCPClient:
         """The running client; raises what start_mcp raises (MCPConnectionError, a DB build error)."""
@@ -148,9 +163,39 @@ class McpServer:
         return self.client.call(name, args, timeout)
 
     async def acall(self, name: str, args: dict, timeout: float) -> dict:
-        if self.client is None:
-            raise MCPConnectionError("the MCP server is not running (its restart failed)")
-        return await self.client.acall(name, args, timeout)
+        client = self.client
+        if client is not None:
+            try:
+                return await client.acall(name, args, timeout)
+            except MCPConnectionError:
+                pass                            # the server is gone: one restart, one retry
+        client = await self._restart(client)
+        return await client.acall(name, args, timeout)
+
+    def _lock(self) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        lock = self._locks.get(loop)
+        if lock is None:
+            self._locks = {loop: (lock := asyncio.Lock())}      # the old loops are gone (one loop per process)
+        return lock
+
+    async def _restart(self, failed) -> MCPClient:
+        """Single-flight restart after `failed` (the client that raised, or None) -> the client to retry on."""
+        async with self._lock():
+            if self.client is not None and self.client is not failed:
+                return self.client                              # another caller restarted it meanwhile
+            if time.monotonic() < self._next_restart:
+                raise MCPConnectionError("the MCP server is not running (restart backing off)")
+            try:
+                client = await asyncio.to_thread(self.get)      # ping -> close -> start_mcp (blocking)
+            except Exception:
+                self._failed_restarts += 1
+                delay = min(self.RESTART_BACKOFF_MAX_S, self.RESTART_BACKOFF_S * 2 ** (self._failed_restarts - 1))
+                self._next_restart = time.monotonic() + delay
+                self.notice(f"MCP server restart failed; next try in {delay:.0f} s or later")
+                raise
+            self._failed_restarts, self._next_restart = 0, 0.0
+            return client
 
     def close(self) -> None:
         if self.client is not None:

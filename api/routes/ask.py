@@ -46,9 +46,8 @@ SSE_HEADERS = {"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
 
 
 def precheck(body: AskRequest, request: Request, settings) -> None:
-    """The route's own checks before the service: question length (422), runtime readiness (503)."""
-    if len(body.question) > settings.max_question_chars:
-        raise ApiError(422, "invalid_request", f"question: at most {settings.max_question_chars} characters")
+    """The route's own check before the service: runtime readiness (503, a generic reason only). Length, limits
+    and session ownership are AgentService.admit's (one admission path for every endpoint)."""
     ready, why = request.app.state.runtime.status()
     if not ready:
         raise ApiError(503, "not_ready", f"the service is not ready ({why})",
@@ -176,6 +175,9 @@ async def turn_events(st: StreamedTurn, turn, settings):
             yield sse(*item)
         try:
             trace = st.task.result()
+        except ApiError as e:                                   # e.g. 409: the session lock was lost in the turn
+            yield sse("error", {"error": e.error, "message": e.message, "retry_after": None})
+            return
         except RedisError as e:
             log.error("redis error in the stream (trace_id %s): %s", turn.trace_id, type(e).__name__)
             yield sse("error", {"error": "unavailable", "message": STORAGE_UNAVAILABLE,

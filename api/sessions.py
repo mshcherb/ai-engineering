@@ -7,6 +7,11 @@
                          still holds this request's token (an expired and re-taken lock is never released by the
                          old holder)
 
+Fencing: a turn saves its LOADED (locked) session with save(session, token=lock token): a Lua script SETs the
+session only while the lock still holds that token (SAVE_LUA). A turn that outlived its lock (lock_ttl_ms passed
+and another request took the session) is refused (save -> False) instead of overwriting the newer turn. A NEW
+session (nobody else knows its id yet) is saved without a token.
+
 JSON only (never pickle): a record is validated with Pydantic (extra="forbid") on load, so a malformed value raises
 instead of turning into an empty session. The session id is checked against SESSION_ID_RE before it becomes part of
 a key (the ids agent.session.Session generates: uuid4 hex). load() answers None both for an unknown id and for
@@ -32,6 +37,16 @@ RECORD_VERSION = 1
 UNLOCK_LUA = """
 if redis.call('GET', KEYS[1]) == ARGV[1] then
     return redis.call('DEL', KEYS[1])
+end
+return 0
+"""
+
+
+# KEYS[1] = the lock key, KEYS[2] = the session key, ARGV = token, JSON, ttl_s: SET only while we hold the lock
+SAVE_LUA = """
+if redis.call('GET', KEYS[1]) == ARGV[1] then
+    redis.call('SET', KEYS[2], ARGV[2], 'EX', ARGV[3])
+    return 1
 end
 return 0
 """
@@ -75,6 +90,7 @@ class SessionStore:
         self.redis, self.ttl_s, self.lock_ttl_ms = redis, int(ttl_s), int(lock_ttl_ms)
         self.mask = mask or (lambda obj: obj)        # 3b: api mask_obj (PII masks) before anything is stored
         self._unlock = redis.register_script(UNLOCK_LUA)
+        self._save_fenced = redis.register_script(SAVE_LUA)
 
     @staticmethod
     def _check(sid: str) -> str:
@@ -90,11 +106,18 @@ class SessionStore:
     def lock_key(sid: str) -> str:
         return f"{PREFIX}{SessionStore._check(sid)}:lock"
 
-    async def save(self, session: Session) -> None:
-        """SET the session JSON with the full TTL (the owner is session.user_id)."""
+    async def save(self, session: Session, token: str | None = None) -> bool:
+        """SET the session JSON with the full TTL (the owner is session.user_id). token: the lock token of the
+        turn that loaded the session -> written only while the lock still holds it (atomic, Lua); None = a new
+        session, written as is. -> True = written, False = refused (the lock is gone or another holder's)."""
         record = self.mask(SessionRecord.of(session).model_dump())
         data = SessionRecord.model_validate(record).model_dump_json()
-        await self.redis.set(self.session_key(session.session_id), data, ex=self.ttl_s)
+        sid = session.session_id
+        if token is None:
+            await self.redis.set(self.session_key(sid), data, ex=self.ttl_s)
+            return True
+        return bool(await self._save_fenced(keys=[self.lock_key(sid), self.session_key(sid)],
+                                            args=[token, data, self.ttl_s]))
 
     async def load(self, sid: str, key_id: str, memory=None, today=None) -> Session | None:
         """The session of this key, with memory and today reconnected; None = unknown id or another key's."""

@@ -133,7 +133,7 @@ class LLM:
                 api = self.client.with_options(timeout=timeout).chat.completions
                 if on_delta is None:
                     return self._reply(await api.create(**kw))
-                return await self._stream(await api.create(**kw), on_delta, sent)
+                return await self._stream_attempt(api, kw, on_delta, sent, timeout if deadline is not None else None)
             except RETRYABLE as e:
                 if deadline is not None and time.perf_counter() >= deadline:     # cut by the deadline
                     raise OutOfTime(f"model call stopped at the request deadline: {type(e).__name__}: {e}") from e
@@ -150,6 +150,27 @@ class LLM:
         calls = [ToolCall(c.id, c.function.name, c.function.arguments) for c in (m.tool_calls or [])]
         tin, tout, cached, cost = _usage(r.usage)
         return Reply(m.content, calls, tin, tout, self.usd(tin, tout), cached, cost, self.run)
+
+    async def _stream_attempt(self, api, kw: dict, on_delta, sent: list[bool], left: float | None) -> Reply:
+        """One streamed attempt: the stream is always closed (normal end, error, cancellation), and with a request
+        deadline the WHOLE attempt (connect + every chunk) is bounded by `left` seconds, not only each read: a
+        stream that trickles within the per-read timeout still ends at the deadline (OutOfTime)."""
+        async def attempt() -> Reply:
+            stream = await api.create(**kw)
+            try:
+                return await self._stream(stream, on_delta, sent)
+            finally:
+                await close_stream(stream)
+
+        if left is None:
+            return await attempt()
+        try:
+            async with asyncio.timeout(left) as cm:
+                return await attempt()
+        except TimeoutError as e:
+            if cm.expired():
+                raise OutOfTime(f"model stream stopped at the request deadline ({left:.1f} s)") from e
+            raise
 
     async def _stream(self, stream, on_delta: Callable[[str], Any], sent: list[bool]) -> Reply:
         """Consume a chat.completion.chunk stream: forward text deltas, assemble tool calls from their
@@ -183,6 +204,15 @@ class LLM:
         tin, tout, cached, cost = _usage(usage)
         return Reply("".join(text) if text else None, tool_calls, tin, tout, self.usd(tin, tout),
                      cached, cost, self.run)
+
+
+async def close_stream(stream) -> None:
+    """Close an openai AsyncStream (close / aclose; sync or async), if it has a close at all."""
+    close = getattr(stream, "close", None) or getattr(stream, "aclose", None)
+    if close is not None:
+        res = close()
+        if inspect.isawaitable(res):
+            await res
 
 
 def assistant_message(reply: Reply) -> dict:

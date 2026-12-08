@@ -2,6 +2,13 @@
 
     ae:job:{job_id}:owner   key_id of the API key that enqueued the job, SET EX = KEEP_RESULT_S (as long as arq
                             keeps the result); GET /v1/jobs/{id} of any other key is 404, as for an unknown id
+    ae:job:{job_id}:turn    the job's one turn (review F12), JSON, SET NX EX = KEEP_RESULT_S by the worker BEFORE
+                            the turn: {"state": "running", "try": n}; after it {"state": "done", "response":
+                            AskResponse fields} or {"state": "failed", "error", "message"}. A retry of the job (a
+                            worker that died before arq stored the result) returns the stored outcome: no second
+                            turn, no second charge. "running" left by a try that died mid-turn (killed or
+                            cancelled: no outcome, no session saved, what it spent already charged) -> the retry
+                            runs the turn (arq's in-progress key keeps two tries from running at once).
     arq:queue, arq:job:{id}, arq:result:{id}, arq:in-progress:{id}, arq:retry:{id}   arq's own keys
 
 job_id is a uuid4 hex (JOB_ID_RE); a path id that does not match is 404 before any Redis read, so no path value
@@ -58,6 +65,10 @@ class JobLimiter(Limiter):
 
 def owner_key(job_id: str) -> str:
     return f"ae:job:{job_id}:owner"
+
+
+def turn_key(job_id: str) -> str:
+    return f"ae:job:{job_id}:turn"
 
 
 def valid_job_id(job_id: str) -> bool:

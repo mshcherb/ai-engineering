@@ -1,13 +1,18 @@
 """Request / response bodies of the API (Pydantic, extra="forbid" both ways).
 
 The question's length cap comes from Settings.max_question_chars (config api.max_question_chars) and is checked
-in the route, so it follows the config without a schema rebuild; an over-long question is the same 422
-invalid_request as any other bad body."""
+in AgentService.admit, so it follows the config without a schema rebuild; an over-long question is the same 422
+invalid_request as any other bad body. QUESTION_MAX_CHARS is a static upper bound in the schema itself, so a
+huge body is refused by validation whatever the config says.
+
+AskResponse.stop is the stop CODE only (the text before the first ":", e.g. "max_tokens"); the full reason with
+its numbers stays in the trace and the log."""
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StrictStr, field_validator
 
 SESSION_ID_PATTERN = r"^[0-9a-f]{32}$"     # = api.sessions.SESSION_ID_RE (uuid4 hex); anything else is a 422
+QUESTION_MAX_CHARS = 20000                 # static cap; the configurable (smaller) one is api.max_question_chars
 
 
 class Strict(BaseModel):
@@ -15,7 +20,7 @@ class Strict(BaseModel):
 
 
 class AskRequest(Strict):
-    question: StrictStr = Field(min_length=1, description="the user's question")
+    question: StrictStr = Field(min_length=1, max_length=QUESTION_MAX_CHARS, description="the user's question")
     session_id: StrictStr | None = Field(None, pattern=SESSION_ID_PATTERN,
                                          description="continue this session of the same key; absent = a new one")
     no_cache: bool = Field(False, description="neither read nor write the response cache (benchmarks, alert demo)")
@@ -42,7 +47,7 @@ class AskResponse(Strict):
     session_id: str
     trace_id: str
     user_turn_id: int
-    stop: str | None = None         # None = answered within the limits; else the HW3 stop reason (partial answer)
+    stop: str | None = None         # None = answered within the limits; else the stop code (partial answer)
     partial: bool = False
     check_note: str = ""            # note of the numbers / citations check ("" = all fine)
     usage: Usage
@@ -54,12 +59,18 @@ class ErrorBody(Strict):
     trace_id: str | None = None
 
 
+def stop_code(stop: str | None) -> str | None:
+    """The code of a HW3 stop reason ("max_tokens: 1234 used ..." -> "max_tokens"); None for a plain answer."""
+    if stop is None or stop == "answer":
+        return None
+    return str(stop).split(":", 1)[0].strip() or None
+
+
 def to_response(trace: dict, trace_id: str) -> AskResponse:
-    """The JSON answer of one finished turn (the HW3 trace with session_id / user_turn_id)."""
-    stop = trace.get("stop")
+    """The JSON answer of one finished turn (the HW3 trace with session_id / user_turn_id). stop: the code only."""
     return AskResponse(
         answer=trace["answer"] or "", session_id=trace["session_id"], trace_id=trace_id,
-        user_turn_id=trace["user_turn_id"], stop=None if stop == "answer" else stop,
+        user_turn_id=trace["user_turn_id"], stop=stop_code(trace.get("stop")),
         partial=bool(trace.get("partial")), check_note=trace.get("check_note") or "",
         usage=Usage(steps=len(trace.get("steps") or []), tokens_in=trace.get("tokens_in", 0),
                     tokens_out=trace.get("tokens_out", 0), cached_tokens=trace.get("cached_tokens", 0),
