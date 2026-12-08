@@ -7,11 +7,15 @@ create_app() got none. The lifespan builds, once per process:
 - app.state.redis: a redis.asyncio client from REDIS_URL (connects lazily; /readyz pings it);
 - app.state.runtime: AgentRuntime (prompt, tool descriptions, one McpServer, memory, index warm-up);
 - app.state.service: AgentService over that runtime.
-Middleware: a trace_id (uuid4 hex) per request -> request.state.trace_id and the X-Trace-Id response header.
+app.state.turn_tasks: the running SSE turns (a turn whose client left finishes detached); the lifespan waits for
+them at shutdown (api.routes.ask.drain_turns), then cancels the rest.
+Middleware: a trace_id (uuid4 hex) per request -> request.state.trace_id and the X-Trace-Id response header;
+request.state.t0 = time.perf_counter() when the request came in (the TTFT clocks of the SSE route start there).
 Errors are ErrorBody JSON: 422 invalid_request, 401 unauthorized, Redis errors 503 + Retry-After.
 """
 import inspect
 import logging
+import time
 import uuid
 from contextlib import asynccontextmanager
 
@@ -40,7 +44,8 @@ class TraceIdMiddleware:
         if scope["type"] != "http":
             return await self.app(scope, receive, send)
         trace_id = uuid.uuid4().hex
-        scope.setdefault("state", {})["trace_id"] = trace_id
+        state = scope.setdefault("state", {})
+        state["trace_id"], state["t0"] = trace_id, time.perf_counter()     # t0: start of the TTFT clocks
 
         async def send_with_id(message):
             if message["type"] == "http.response.start":
@@ -95,6 +100,8 @@ def create_app(settings=None) -> FastAPI:
         try:
             yield
         finally:
+            from api.routes.ask import SHUTDOWN_TURNS_S, drain_turns
+            await drain_turns(app.state.turn_tasks, SHUTDOWN_TURNS_S)     # before the runtime and Redis go
             await runtime.close()
             await app.state.redis.aclose()
             close = getattr(app.state.llm_client, "close", None)
@@ -104,6 +111,7 @@ def create_app(settings=None) -> FastAPI:
                     await result
 
     app = FastAPI(title="ai-engineering agent API", version="0.1.0", lifespan=lifespan)
+    app.state.turn_tasks = set()            # SSE turns still running (detached after a disconnect)
     if settings is not None:
         app.state.settings = settings
     app.add_middleware(TraceIdMiddleware)

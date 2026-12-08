@@ -45,10 +45,26 @@ contextvars, under asyncio.wait_for. A timed-out thread is not killed (it ends o
 then unknown), the event loop goes on. Retry sleeps are asyncio.sleep; the guard runs via asyncio.to_thread (the
 CLI's confirmation blocks on stdin). The sync names (execute, run_agent, run_turn, final_answer) are shims for
 code outside an event loop: asyncio.run per call; inside a running loop they raise RuntimeError.
+
+Hooks (HW4 A10, the SSE stream of the API): arun_agent / arun_turn take hooks={"on_event", "on_delta"} (each
+optional, sync or async; hooks=None = no hook, HW3 behaviour unchanged). A hook that raises is logged and ignored:
+it never changes the turn.
+    on_event(name, data)  name "step": one per model step ({"step", "kind": "model", "tool_calls": [names], ...})
+                          and one per tool call ({"step", "kind": "tool", "tool", "status", "error_kind", "ms"});
+                          small dicts, NEVER a tool's result (it may hold PII or injected text).
+    on_delta(piece)       pieces of the FINAL answer text; their concatenation == trace["answer"].
+With on_delta every model call streams (llm.achat(..., on_delta=...)), but a step's pieces are buffered until the
+step has ended: a step with tool calls is not the answer and its text (if any) is dropped, so nothing has to be
+taken back from the client. Only the pieces of a tool-less step (stop "answer") are handed on, right after that
+step. Trade-off: the first token reaches the client when the last model call has finished (TTFT of the token =
+the whole final step), not while it is generated. A partial answer (final_call / code, after a limit) is not
+handed to on_delta: the caller sends trace["answer"] itself.
 """
 import asyncio
 import contextvars
+import inspect
 import json
+import logging
 import time
 from concurrent.futures import ThreadPoolExecutor
 from collections import Counter
@@ -61,6 +77,8 @@ from agent.faults import TransientError
 from agent.llm import OutOfTime, agent_config, assistant_message
 from agent.tools import Registry, retryable
 from extractor.run import load_prompt as _load_prompt
+
+log = logging.getLogger("agent.loop")
 
 ROOT = Path(__file__).resolve().parent.parent
 # Plain (sync) tool functions run here, one pool per process (config agent.tool_workers). A hung tool holds its
@@ -320,6 +338,23 @@ def failure(name: str, tool, err: Exception, timeout: float, attempts: list) -> 
     return record(f"ERROR: exception: {name} failed: {type(err).__name__}: {err}. Do not repeat the same call "
                   f"unchanged: change the arguments or tell the user the data is unavailable.", "exception",
                   attempts=attempts)
+
+
+HOOK_NAME_CHARS = 64           # a tool name in a step event is what the model wrote: cut it
+
+
+async def call_hook(hooks: dict | None, name: str, *args) -> None:
+    """hooks[name](*args), awaited if it returns an awaitable; a missing hook does nothing, a raising one is logged
+    and ignored (the turn goes on). Cancellation passes through."""
+    fn = (hooks or {}).get(name)
+    if fn is None:
+        return
+    try:
+        res = fn(*args)
+        if inspect.isawaitable(res):
+            await res
+    except Exception as e:                      # noqa: BLE001 - a hook never breaks the turn
+        log.warning("hook %s failed: %s: %s", name, type(e).__name__, e)
 
 
 def _sync(coro):
@@ -630,7 +665,7 @@ async def arun_agent(llm, question: str, registry: Registry, specs: list[dict], 
                      guard=no_guard, tool_timeout: float = 10, final: dict | None = None,
                      chars_per_token: float = CHARS_PER_TOKEN, retry: dict | None = None,
                      history: list[dict] | None = None, past_sources: list[str] | None = None,
-                     past_user: list[str] | None = None) -> dict:
+                     past_user: list[str] | None = None, hooks: dict | None = None) -> dict:
     """One question -> trace with question, answer, stop, partial, answer_source (model | final_call | code),
     final_call, steps, tool_calls, tokens, usd (final call included), seconds, limits and messages.
 
@@ -658,7 +693,8 @@ async def arun_agent(llm, question: str, registry: Registry, specs: list[dict], 
     against the fragments it cites only; trace["unverified_numbers"] = all unverified numbers of the answer
     (labelled sentences by their fragments, the others by every source the model saw); trace["check_note"] = a
     short Russian note about them for the user ("" when all is fine; the answer itself is not edited); and
-    trace["faults"] = {tool: injected faults} when FAULTS is on."""
+    trace["faults"] = {tool: injected faults} when FAULTS is on.
+    hooks: {"on_event", "on_delta"} (module docstring), None = none."""
     final = {**FINAL_DEFAULTS, **(final or {})}
     t0 = time.perf_counter()
     messages = [{"role": "system", "content": system}, *(history or []), {"role": "user", "content": question}]
@@ -671,6 +707,7 @@ async def arun_agent(llm, question: str, registry: Registry, specs: list[dict], 
     max_out = getattr(llm, "max_output_tokens", 0)
     price = getattr(llm, "usd", None)
     sent = last_in = last_out = 0                               # what the last model call saw and wrote
+    want_delta = (hooks or {}).get("on_delta") is not None
 
     def deadline() -> float:                                    # moves with the person's confirmation time
         return t0 + trace["confirm_wait_s"] + limits["max_seconds"]
@@ -685,14 +722,19 @@ async def arun_agent(llm, question: str, registry: Registry, specs: list[dict], 
             break
 
         s0 = time.perf_counter()
+        pieces: list[str] = []                                  # this step's streamed text, held until it ends
+        stream = {"on_delta": pieces.append} if want_delta else {}
         try:                                                    # 1. the model decides: answer or call tools
-            reply = await llm.achat(messages, specs, deadline=deadline())
+            reply = await llm.achat(messages, specs, deadline=deadline(), **stream)
         except Exception as e:                                  # noqa: BLE001 - after the client's retries
             if isinstance(e, OutOfTime) or time.perf_counter() >= deadline():
                 trace["stop"] = (f"max_seconds: the model call was cut by the request deadline "
                                  f"({limits['max_seconds']} s): {type(e).__name__}: {e}")
             else:
                 trace["stop"] = f"llm_error: {type(e).__name__}: {e}"
+            await call_hook(hooks, "on_event", "step", {
+                "step": len(trace["steps"]) + 1, "kind": "model", "status": "error", "error": type(e).__name__,
+                "ms": round((time.perf_counter() - s0) * 1000)})
             break
         sent, last_in, last_out = len(messages), reply.tokens_in, reply.tokens_out
         trace["tokens_in"] += reply.tokens_in
@@ -704,10 +746,16 @@ async def arun_agent(llm, question: str, registry: Registry, specs: list[dict], 
                                "tool_calls": [{"id": c.id, "name": c.name, "args": c.arguments}
                                               for c in reply.tool_calls]})
         messages.append(assistant_message(reply))               # the model must see its own request next time
+        await call_hook(hooks, "on_event", "step", {
+            "step": len(trace["steps"]), "kind": "model", "status": "ok",
+            "tool_calls": [c.name[:HOOK_NAME_CHARS] for c in reply.tool_calls], "ms": trace["steps"][-1]["ms"]})
 
         if not reply.tool_calls:                                # 2. no tool calls = the final answer
             trace["answer"] = reply.content or ""               # (kept even if it came just after the deadline)
             trace["stop"], trace["answer_source"] = "answer", "model"
+            if want_delta and trace["answer"]:                  # the held pieces of this step, now known final
+                for piece in pieces if "".join(pieces) == trace["answer"] else [trace["answer"]]:
+                    await call_hook(hooks, "on_delta", piece)
             break
         if time.perf_counter() >= deadline():                   # tool calls, but the request time is over
             step = len(trace["steps"])
@@ -742,6 +790,9 @@ async def arun_agent(llm, question: str, registry: Registry, specs: list[dict], 
             if c.name in registry and registry[c.name].meta.get("memory_write"):
                 trace["memory_writes"].append(memory_entry(step, c, rec))
             messages.append({"role": "tool", "tool_call_id": c.id, "content": rec["result"]})
+            await call_hook(hooks, "on_event", "step", {         # status only: never rec["result"]
+                "step": step, "kind": "tool", "tool": c.name[:HOOK_NAME_CHARS], "status": rec["status"],
+                "error_kind": rec["error_kind"], "ms": trace["tool_calls"][-1]["ms"]})
 
     if trace["stop"] != "answer":                               # a limit or the model failed: partial answer
         await afinal_answer(llm, trace, registry, system, trace["stop"], final, deadline=deadline())
@@ -818,7 +869,8 @@ def run_turn(*args, **kw) -> dict:
 
 async def arun_turn(session, llm, text: str, registry: Registry, specs: list[dict], system: str, limits: dict,
                     guard=no_guard, history_max_tokens: int | None = HISTORY_MAX_TOKENS,
-                    history_summary_chars: int | None = None, memory_max_tokens: int | None = None, **kw) -> dict:
+                    history_summary_chars: int | None = None, memory_max_tokens: int | None = None,
+                    hooks: dict | None = None, **kw) -> dict:
     """One user message of a multi-turn conversation (agent.session.Session): a new user_turn_id, the earlier
     turns as history (user messages and final answers only, the newest whole turns within history_max_tokens;
     None = no cap), then the question and the answer kept in the session for the next turn and the taint
@@ -830,7 +882,8 @@ async def arun_turn(session, llm, text: str, registry: Registry, specs: list[dic
     ones appended to the system prompt as a block marked as data (agent.memory.render_block, at most
     memory_max_tokens; None = the store's prompt_max_tokens) -> trace["memory"] = {facts, omitted, est_tokens,
     purged}. The numbers and citations check also sees the earlier turns' tool results (session.past_sources:
-    their [Sn] / [P:id] fragments stay citable) and user messages, which the model does not get again."""
+    their [Sn] / [P:id] fragments stay citable) and user messages, which the model does not get again.
+    hooks: as in arun_agent (on_event / on_delta for the API's SSE stream), None = none."""
     cpt = kw.get("chars_per_token", CHARS_PER_TOKEN)
     history, info = session.history_window(history_max_tokens, cpt, history_summary_chars)
     past, past_user = list(session.past_sources), list(session.user_messages)
@@ -839,7 +892,7 @@ async def arun_turn(session, llm, text: str, registry: Registry, specs: list[dic
         system, memory_info = memory_prompt(session, system, cpt, memory_max_tokens)
     session.start_turn(text)
     trace = await arun_agent(llm, text, registry, specs, system, limits, guard=guard, history=history,
-                             past_sources=past, past_user=past_user, **kw)
+                             past_sources=past, past_user=past_user, hooks=hooks, **kw)
     trace["history"] = info
     trace["memory"] = memory_info
     session.end_turn(trace)
