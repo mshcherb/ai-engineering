@@ -54,7 +54,11 @@ Trace (3b B5, plan §2.5): the stages open obs.trace spans (guardrail.input, lim
 the loop: model, tool; search_docs: search.*), and note the request summary (stop, tokens, $, cache, degraded,
 pii_types, blocked_rule) that the root (API middleware / worker) writes as the `request` span; confirm() writes
 the action.confirm span. Spans are masked by obs.trace before they are written.
-Later steps slot in here, in this order (plan §1.2): output guardrails, metrics (3b).
+Metrics (3b B6, plan §2.5): the stages note what the request metrics need into the request summary (pii_counts,
+limit_rejected = rate | budget, answer_kind = obs.metrics.answer_kind); the document guardrail counts its hits
+(ae_guardrail_blocks_total{stage="document"}); the root (API middleware / worker) records and flushes them
+(obs.metrics.finish), then the alert is evaluated (B7).
+Later steps slot in here, in this order (plan §1.2): output guardrails (3b).
 """
 import asyncio
 import json
@@ -71,6 +75,7 @@ from api.deps import ApiError
 from api.schemas import AskResponse, to_response
 from api.sessions import SessionRecord
 from guardrails import injection, pii
+from obs import metrics as obs_metrics
 from obs import trace as obs_trace
 
 log = logging.getLogger("api.service")
@@ -116,11 +121,19 @@ def doc_check(tool: str, text):
         out, rules = injection.doc_check(tool, text)
         sp.attrs["rules"] = list(rules)
         sp.status = "flagged" if rules else "ok"
+    for rule in rules:
+        obs_metrics.inc("ae_guardrail_blocks_total", stage="document", rule=rule)
     return out, rules
 
 
 def note_turn(trace: dict, turn) -> None:
-    """The turn's part of the request summary (obs.trace `request` span)."""
+    """The turn's part of the request summary (obs.trace `request` span; obs.metrics: pii_counts = the masks put
+    in during this request, answer_kind)."""
+    counts = dict(trace.get("pii_counts") or turn.pii or {})
+    if turn.pii_premasked:                      # a job's question came masked: its masks were counted at enqueue
+        counts = {k: n - (turn.pii or {}).get(k, 0) for k, n in counts.items()}
+        counts = {k: n for k, n in counts.items() if n > 0}
+    obs_trace.note(pii_counts=counts, answer_kind=obs_metrics.answer_kind(trace))
     obs_trace.note(stop=trace.get("stop"), answer_source=trace.get("answer_source"),
                    tokens={"in": trace.get("tokens_in") or 0, "out": trace.get("tokens_out") or 0,
                            "cached": trace.get("cached_tokens") or 0},
@@ -158,6 +171,7 @@ class PreparedTurn:
     stale_parts: dict | None = None
     hit: dict | None = None
     pii: dict | None = None                     # {type: count} masked in the question (admit, or masks it holds)
+    pii_premasked: bool = False                 # the question came masked (a job): its masks are not new
     pending: Any = None                         # api.pending.PendingStore: side effects wait for the person
 
     @property
@@ -213,7 +227,7 @@ class AgentService:
             masked, counts = pii.mask(question)         # before the cache key, session, model and job args
             verdict = injection.check_input(masked)
             sp.attrs.update(pii_types=sorted(counts), rules=list(verdict.rules))
-            obs_trace.note(pii_types=sorted(counts))
+            obs_trace.note(pii_types=sorted(counts), pii_counts=dict(counts))
             if verdict.blocked:                         # Q6: 400, the model is not called; rules: log and trace
                 log.warning("input refused by the injection guardrail: rules %s (key %s)", ",".join(verdict.rules),
                             key_id)
@@ -222,7 +236,12 @@ class AgentService:
                 raise ApiError(400, "guardrail_blocked", injection.BLOCKED_MESSAGE)
         if limiter is not None:
             with obs_trace.span("limits"):
-                await limiter.check(key_id)             # rate, then budget: before the session and the model
+                try:
+                    await limiter.check(key_id)         # rate, then budget: before the session and the model
+                except ApiError as e:
+                    if e.status == 429:                 # B6: ae_ratelimit_rejections_total{reason}
+                        obs_trace.note(limit_rejected="budget" if e.error == "budget_exhausted" else "rate")
+                    raise
         if session_id is not None:
             with obs_trace.span("session", op="owner"):
                 if store is None or await store.load(session_id, key_id) is None:
@@ -238,6 +257,7 @@ class AgentService:
         question, counts = await self.admit(question, key_id, session_id, limiter=limiter, store=store)
         turn = PreparedTurn(question, key_id, trace_id, store=store, limiter=limiter,
                             pii=counts or pii.masks_in(question),       # a job's question comes masked already
+                            pii_premasked=not counts and bool(pii.masks_in(question)),
                             pending=pending if store is not None else None)
         if session_id is None:
             with obs_trace.span("cache") as sp:
@@ -258,7 +278,8 @@ class AgentService:
             obs_trace.note(cache=turn.cache_label)
             if turn.hit is not None:
                 obs_trace.note(stop=turn.hit["response"].get("stop"), answer_source="cache",
-                               session_id=turn.hit["session_id"])
+                               session_id=turn.hit["session_id"],
+                               answer_kind=obs_metrics.answer_kind({**turn.hit["response"], "answer_source": "cache"}))
                 return turn
             with obs_trace.span("session", session="new"):
                 turn.session = rt.new_session(key_id)   # nobody else knows its id yet: no lock needed
@@ -302,7 +323,7 @@ class AgentService:
                 degraded = await self._degrade(turn, trace)
                 if degraded is not None:
                     obs_trace.note(cache="stale", degraded=True, answer_source="stale_cache",
-                                   session_id=degraded["session_id"])
+                                   session_id=degraded["session_id"], answer_kind="degraded")
                     return degraded
             await self._pending(turn, trace)
             if trace.get("pending"):

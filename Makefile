@@ -17,8 +17,14 @@ smoke-api: up
 test-nonet: up
 	docker compose exec -T -e NO_NETWORK=1 -e HF_HUB_OFFLINE=1 api python -m pytest -q tests
 
-# HW4: not implemented yet (stages 3b / 3c)
-alert-demo bench opt-compare:
+# HW4: the llm_provider_degraded alert at $0 (scripts/alert_demo.py): an in-process app in the api container with
+# LLM_FAULTS=503 on both runs, its own demo key, Redis db 15 (flushed) and logs/alert-demo/; the running stack and .env
+# are not touched. 12 concurrent requests -> 503, the ALERT line on stderr and in logs/alert-demo/alerts.jsonl
+alert-demo: up
+	docker compose exec -T api python scripts/alert_demo.py 2>&1
+
+# HW4: not implemented yet (stage 3c)
+bench opt-compare:
 	@echo "make $@: not implemented yet (HW4 stage 3b/3c)" >&2; exit 1
 
 # HW3: agent CLI (REPL or --ask): local tools + the MCP server as a subprocess (its SQLite built on start, ensure_db); make run ARGS="..."

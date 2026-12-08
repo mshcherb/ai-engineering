@@ -40,6 +40,7 @@ from api.limits import Limiter
 from api.pending import PendingStore
 from api.schemas import AskRequest, AskResponse, to_response
 from api.sessions import SessionStore
+from obs import metrics as obs_metrics
 
 router = APIRouter()
 log = logging.getLogger("api")
@@ -106,7 +107,7 @@ async def ask_stream(body: AskRequest, request: Request, key_id: str = Depends(r
     if turn.hit is not None:
         events = hit_events(turn)
     else:
-        events = turn_events(start_turn(request.app, service, turn, llm, t0), turn, settings)
+        events = turn_events(start_turn(request.app, service, turn, llm, t0, rds), turn, settings)
     return StreamingResponse(events, media_type="text/event-stream",
                              headers={**SSE_HEADERS, "X-Cache": turn.cache_label})
 
@@ -148,10 +149,19 @@ class StreamedTurn:
             log.error("detached stream turn failed: %s: %s", type(e).__name__, e, exc_info=e)
 
 
-def start_turn(app, service, turn, llm, t0: float) -> StreamedTurn:
+async def run_detachable(service, turn, llm, st: StreamedTurn, rds) -> dict:
+    """service.run, then the metrics the turn recorded after its request was already measured (a detached turn
+    whose client left; obs.metrics.flush_late: a no-op while the request is still open)."""
+    try:
+        return await service.run(turn, llm, hooks={"on_event": st.on_event, "on_delta": st.on_delta},
+                                 trace_extra=st.timing)
+    finally:
+        await obs_metrics.flush_late(rds)
+
+
+def start_turn(app, service, turn, llm, t0: float, rds=None) -> StreamedTurn:
     st = StreamedTurn(t0)
-    st.task = asyncio.create_task(service.run(turn, llm, hooks={"on_event": st.on_event, "on_delta": st.on_delta},
-                                              trace_extra=st.timing))
+    st.task = asyncio.create_task(run_detachable(service, turn, llm, st, rds))
     tasks = app.state.turn_tasks
     tasks.add(st.task)                                  # a strong reference: the loop keeps only weak ones
     st.task.add_done_callback(tasks.discard)

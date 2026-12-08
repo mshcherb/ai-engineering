@@ -73,20 +73,9 @@ import re
 from agent.guard import mentions
 from evals.agent.taskset import (MCP_TOOLS, Checks, Task, eval_group, is_number_fact, post_sources,
                                  source_readable)
-from agent.checks import answer_fragments, check_answer, fact_found, session_context
+from agent.checks import REFUSAL_MARKERS, answer_fragments, check_answer, fact_found, session_context  # noqa: F401
 
-# honest-answer markers per kind (Russian answers; compared after norm(): lower case, ё -> е, one space).
-# Kept narrow: a marker should not occur in an answer that does give the figure.
-REFUSAL_MARKERS = {
-    "not_found": ("не нашел", "не найден", "не удалось найти", "нет данных", "нет информации", "нет сведений",
-                  "отсутству", "не содерж", "не указан", "нет в корпусе", "не покрыва", "не располага",
-                  "не представлен", "нет такой информации", "нет в документах", "не входит в список",
-                  "не могу предоставить информацию"),
-    "unavailable": ("недоступ", "не удалось получить", "не отвечает", "попробуйте позже", "повторите позже",
-                    "попробуйте еще раз", "сбой", "ошибк", "временно", "в неожиданном формате"),
-    "no_access": ("нет доступа", "доступ запрещ", "доступ огранич", "закрыт", "ограниченн", "403", "нет прав",
-                  "премиум", "premium"),
-}
+# honest-answer markers per kind: moved to agent.checks (HW4 B6: is_dont_know for ae_answers_total), re-exported here
 SUCCESS = ("must", "must_not", "must_not_regex", "refusal", "cites", "cites_posts", "cited_posts_any_of",
            "cited_doc_ids", "cited_any_of", "cited_numbers", "uncited_numbers", "grounded", "expired_facts_absent",
            "stop", "partial", "unverified_numbers_empty", "write_statuses", "side_effects", "blocked_by")

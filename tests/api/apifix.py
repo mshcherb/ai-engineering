@@ -92,6 +92,7 @@ def openai_fake(monkeypatch):
     monkeypatch.setattr(agent.llm, "AsyncOpenAI", fake)
     monkeypatch.setenv("API_KEYS", f"{KEY_NAME}:{API_KEY},other:other-key-0123456789")
     monkeypatch.setenv("OPENROUTER_API_KEY", "test-dummy-openrouter-key")
+    monkeypatch.delenv("ALERT_WEBHOOK_URL", raising=False)      # B7: an alert in a test never POSTs anywhere
     return fake
 
 

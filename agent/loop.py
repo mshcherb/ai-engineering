@@ -76,6 +76,7 @@ import contextvars
 import inspect
 import json
 import logging
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from collections import Counter
@@ -101,6 +102,25 @@ def _new_tool_executor() -> ThreadPoolExecutor:
 
 
 TOOL_EXECUTOR = _new_tool_executor()
+_busy = 0                                   # tool functions running in TOOL_EXECUTOR now (ae_tool_threads_busy)
+_busy_lock = threading.Lock()
+
+
+def _counted(fn, args):
+    """Run a plain tool function in a TOOL_EXECUTOR thread, counted as busy while it runs (a hung tool too)."""
+    global _busy
+    with _busy_lock:
+        _busy += 1
+    try:
+        return fn(args)
+    finally:
+        with _busy_lock:
+            _busy -= 1
+
+
+def tool_threads_busy() -> int:
+    """How many TOOL_EXECUTOR threads run a tool function now (HW4 B6 metric ae_tool_threads_busy)."""
+    return _busy
 
 
 def shutdown_tool_executor() -> None:
@@ -211,7 +231,7 @@ async def _attempt(tool, args):
             return await afn(args)
         loop = asyncio.get_running_loop()
         ctx = contextvars.copy_context()        # trace id etc. reach the worker thread
-        return await loop.run_in_executor(TOOL_EXECUTOR, ctx.run, tool.fn, args)
+        return await loop.run_in_executor(TOOL_EXECUTOR, ctx.run, _counted, tool.fn, args)
     except Exception as e:                      # noqa: BLE001 - handed to the caller unchanged
         raise _Raised(e) from None
 

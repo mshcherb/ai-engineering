@@ -17,6 +17,9 @@ server, index warm-up: waited for here, the worker takes no job before it is rea
 AsyncOpenAI client per provider behind an agent.llm.FallbackLLM (ctx["llm"]; None without a provider key -> every
 job fails model_unavailable; each job gets its own LLM_FAULTS counters: FallbackLLM.for_request) and a redis.asyncio text client (ctx["app_redis"], decode_responses=True, lazy) for sessions,
 limits and the cache; arq's own ctx["redis"] is the bytes ArqRedis pool.
+Metrics (3b B6 / B7): a job is measured like a request (obs.metrics Recorder bound for the job, endpoint "job",
+status ok | error), flushed into the same Redis hashes the API renders at /metrics (ae_tool_threads_busy with
+proc="worker"), then the alert rule is evaluated (obs.alerts).
 """
 import json
 import logging
@@ -31,6 +34,7 @@ from api.deps import ApiError
 from api.jobs import JobFailed, JobLimiter
 from api.schemas import AskResponse, to_response
 from api.settings import DEFAULT_REDIS_URL
+from obs import metrics as obs_metrics
 from obs import trace as obs_trace
 from obs.logging import install as install_pii_logging
 
@@ -91,17 +95,26 @@ async def ask_job(ctx: dict, key_id: str, question: str, session_id: str | None,
     (arq's enqueue_time -> now), the stages of the turn, and the `request` summary at the end."""
     job_id, job_try = ctx.get("job_id"), ctx.get("job_try")
     summary: dict = {"job_id": job_id}
-    with obs_trace.bind(trace_id, summary=summary):
-        with obs_trace.span("job", root=True, job_id=job_id, job_try=job_try) as sp:
-            queue_wait(ctx)
-            try:
-                return await _run_job(ctx, key_id, question, session_id, trace_id, no_cache)
-            except JobFailed as e:
-                obs_trace.note(status="error", error=e.error)
-                raise
-            finally:
-                obs_trace.add_span("request", duration_ms=sp.ms(), start=sp.start,
-                                   status=summary.get("status") or "ok", attrs=obs_trace.request_attrs(summary))
+    recorder = obs_metrics.Recorder()
+    status, seconds = "error", 0.0
+    try:
+        with obs_trace.bind(trace_id, summary=summary), obs_metrics.bind(recorder):
+            with obs_trace.span("job", root=True, job_id=job_id, job_try=job_try) as sp:
+                queue_wait(ctx)
+                try:
+                    out = await _run_job(ctx, key_id, question, session_id, trace_id, no_cache)
+                    status = "ok"
+                    return out
+                except JobFailed as e:
+                    obs_trace.note(status="error", error=e.error)
+                    raise
+                finally:
+                    seconds = sp.ms() / 1000
+                    obs_trace.add_span("request", duration_ms=sp.ms(), start=sp.start,
+                                       status=summary.get("status") or "ok", attrs=obs_trace.request_attrs(summary))
+    finally:                                    # B6 / B7: the job's metrics into the shared Redis, then the alert
+        await obs_metrics.finish(ctx.get("app_redis"), recorder, summary, "job", status, seconds,
+                                 ctx.get("settings"), proc="worker", trace_id=trace_id)
 
 
 def queue_wait(ctx: dict) -> None:

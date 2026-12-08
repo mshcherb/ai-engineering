@@ -14,6 +14,7 @@ written: span() still yields its attrs dict, add_span() returns None.
 summary() is the request's summary dict (bind(..., summary={})): the stages note into it (note(**fields)) and the
 root writes it as the `request` span at the end.
 Writes are small appends under a lock (one line each); a failure to write is logged, never raised.
+Every span written also feeds obs.metrics.on_span (B6: ae_stage_duration_seconds, model tokens / $, search wait).
 """
 import contextvars
 import json
@@ -27,6 +28,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from guardrails.pii import mask_obj
+from obs import metrics
 
 log = logging.getLogger("obs.trace")
 
@@ -126,6 +128,7 @@ def add_span(name: str, stage: str | None = None, *, duration_ms: float, start: 
               "start": round(start if start is not None else now - duration_ms / 1000, 6),
               "duration_ms": round(max(0.0, duration_ms), 3), "status": status, "attrs": attrs or {}}
     _write(record)
+    metrics.on_span(record["stage"], record["duration_ms"], record["attrs"])    # B6: stage durations, tokens, $
     return record
 
 

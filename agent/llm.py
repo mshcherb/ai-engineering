@@ -24,12 +24,28 @@ import httpx
 from openai import AsyncOpenAI
 
 from extractor.client import RETRYABLE
+from obs import metrics as obs_metrics
 from rag.rewrite import load_config
 
 log = logging.getLogger("agent.llm")
 # errors that switch to the backup run (before the first streamed piece): the client's transient errors and a
 # transport error of a stream that broke (httpx.ReadError & co. are not wrapped by the SDK while iterating)
 FALLBACK_ON = RETRYABLE + (httpx.TransportError,)
+
+
+def call_status(e: BaseException) -> str:
+    """The status of a failed model call attempt for ae_llm_responses_total (B6) and the alert (B7):
+    429 | 5xx | timeout | conn (provider failures) | error (anything else, e.g. a 400)."""
+    import openai
+    if isinstance(e, openai.RateLimitError):
+        return "429"
+    if isinstance(e, openai.APIStatusError):
+        return "5xx" if e.status_code >= 500 else "error"
+    if isinstance(e, (openai.APITimeoutError, httpx.TimeoutException, TimeoutError)):
+        return "timeout"
+    if isinstance(e, (openai.APIConnectionError, httpx.TransportError)):
+        return "conn"
+    return "error"
 
 
 def agent_config(cfg: dict | None = None) -> dict:
@@ -172,16 +188,13 @@ class LLM:
                 timeout = min(timeout, left)
             sent = [False]
             try:
-                if self.faults:
-                    self.faults.fire(self.role)                   # LLM_FAULTS: before anything is sent
-                api = self.client.with_options(timeout=timeout).chat.completions
-                bound = timeout if (deadline is not None or self.wall_bound) else None
-                if on_delta is None:
-                    if not self.wall_bound:
-                        return self._reply(await api.create(**kw))
-                    return self._reply(await self._bounded(api.create(**kw), timeout, deadline))
-                return await self._stream_attempt(api, kw, on_delta, sent, bound, deadline)
-            except RETRYABLE as e:
+                reply = await self._attempt(kw, on_delta, sent, timeout, deadline)
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                obs_metrics.llm_call(self.run, call_status(e))  # B6: every attempt; the alert window (B7)
+                if not isinstance(e, RETRYABLE):
+                    raise
                 if deadline is not None and time.perf_counter() >= deadline:     # cut by the deadline
                     raise OutOfTime(f"model call stopped at the request deadline: {type(e).__name__}: {e}") from e
                 if attempt == self.max_retries or sent[0]:
@@ -190,7 +203,22 @@ class LLM:
                 if deadline is not None and time.perf_counter() + sleep >= deadline:
                     raise OutOfTime(f"no time left for another attempt after {type(e).__name__}: {e}") from e
                 await asyncio.sleep(sleep)
+                continue
+            obs_metrics.llm_call(self.run, "ok")
+            return reply
         raise AssertionError("unreachable")
+
+    async def _attempt(self, kw: dict, on_delta, sent: list[bool], timeout: float, deadline: float | None) -> Reply:
+        """One attempt: the LLM_FAULTS due for this role first (before anything is sent), then the call."""
+        if self.faults:
+            self.faults.fire(self.role)
+        api = self.client.with_options(timeout=timeout).chat.completions
+        bound = timeout if (deadline is not None or self.wall_bound) else None
+        if on_delta is None:
+            if not self.wall_bound:
+                return self._reply(await api.create(**kw))
+            return self._reply(await self._bounded(api.create(**kw), timeout, deadline))
+        return await self._stream_attempt(api, kw, on_delta, sent, bound, deadline)
 
     def _reply(self, r) -> Reply:
         m = r.choices[0].message
@@ -359,6 +387,7 @@ class FallbackLLM:
             first = e
         log.warning("model run %s failed (%s); the backup run %s answers", self.primary.run,
                     type(first).__name__, self.backup.run)
+        obs_metrics.inc("ae_llm_fallback_total", **{"from": self.primary.run, "to": self.backup.run})
         reply = await self.backup.achat(messages, specs, max_tokens, deadline, on_delta)
         reply.run, reply.fallback, reply.fallback_error = self.backup.run, True, type(first).__name__
         return reply

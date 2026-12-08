@@ -10,7 +10,8 @@ tool result and the model's answer carry PII too. Only the masks <PII:...> may a
 B4: a pending action created from a request with PII (and with PII in the model's tool arguments) stores only
 masks in ae:pending:{id}; the confirm response, the action.confirm trace record and the watchlist row hold masks
 only (test_pending_action_masked; the action.confirm span is read from the trace file, B5).
-TODO(B7): logs/alerts.jsonl (a forced alert) is added in B7, when obs/alerts.py exists.
+B7: an alert forced during the PII request (the primary run's alert window seeded with failed calls before it):
+the ALERTS_PATH file (logs/alerts.jsonl; under tmp_path here) holds its line, masks only.
 Plus: the taint check is unaffected by masking (the masked user message still names its tickers).
 """
 import asyncio
@@ -133,13 +134,22 @@ async def run_worker(pool, ctx: dict):
         await worker.close()
 
 
-async def test_pii_masked_everywhere(settings, leak_tool, traces, trace_file, caplog, capsys):
+async def test_pii_masked_everywhere(settings, leak_tool, traces, trace_file, caplog, capsys, tmp_path,
+                                     monkeypatch):
     import api.worker
     from arq.connections import ArqRedis
     from api.deps import get_arq
+    from obs import metrics
     caplog.set_level(logging.DEBUG)
+    alerts_file = tmp_path / "alerts.jsonl"
+    monkeypatch.setenv("ALERTS_PATH", str(alerts_file))
     server = fakeredis.FakeServer()
     rds = fakeredis.aioredis.FakeRedis(server=server, decode_responses=True)
+    rec = metrics.Recorder()                    # force the alert: the primary run's window already failing
+    with metrics.bind(rec):
+        for _ in range(10):
+            metrics.llm_call(settings.cfg["agent"]["run"], "5xx")
+    await rec.flush(rds)
     pool = ArqRedis(connection_pool=fakeredis.aioredis.FakeRedis(server=server).connection_pool)
     llm = FakeLLM(turn_script() * 2)
     app = make_app(settings, redis=rds, llm=llm)
@@ -187,6 +197,8 @@ async def test_pii_masked_everywhere(settings, leak_tool, traces, trace_file, ca
         assert "<PII:EMAIL>" in t["answer"]                     # the answer is masked (output)
         assert set(t["pii_types"]) >= {"EMAIL", "PHONE"}
     blobs["trace file"] = trace_file.read_text(encoding="utf-8")
+    blobs["alerts file"] = alerts_file.read_text(encoding="utf-8")
+    assert [json.loads(x)["level"] for x in blobs["alerts file"].splitlines()] == ["ALERT"]   # fired once
     spans = [json.loads(line) for line in blobs["trace file"].splitlines()]
     assert {s["stage"] for s in spans} >= {"api", "guardrail.input", "model", "tool", "request", "job.queue_wait"}
     summaries = [s["attrs"] for s in spans if s["stage"] == "request" and s["attrs"].get("stop") == "answer"]

@@ -14,7 +14,9 @@ app.state.turn_tasks: the running SSE turns (a turn whose client left finishes d
 them at shutdown (api.routes.ask.drain_turns), then cancels the rest.
 Middleware: a trace_id (uuid4 hex) per request -> request.state.trace_id and the X-Trace-Id response header;
 request.state.t0 = time.perf_counter() when the request came in (the TTFT clocks of the SSE route start there);
-a /v1 request is traced as spans (obs.trace: the root `api` span and the `request` summary).
+a /v1 request is traced as spans (obs.trace: the root `api` span and the `request` summary) and measured (obs.metrics,
+B6: a Recorder bound for the request, ae:inflight INCR / DECR, at the end the request metrics + one flush to Redis,
+then the alert rule, obs.alerts, B7; never an error for the client). GET /metrics renders them (api.routes.ops).
 At shutdown the lifespan also shuts the tool thread pool down (agent.loop.shutdown_tool_executor).
 Errors are ErrorBody JSON: 422 invalid_request, 401 unauthorized, Redis errors 503 + Retry-After.
 Logging: create_app installs the PII log filter (obs.logging.install: every record masked, any logger).
@@ -33,6 +35,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from api.deps import ApiError
 from api.schemas import ErrorBody
+from obs import metrics as obs_metrics
 from obs import trace as obs_trace
 from obs.logging import install as install_pii_logging
 
@@ -68,17 +71,56 @@ class TraceIdMiddleware:
         if not str(scope.get("path", "")).startswith("/v1/"):
             return await self.app(scope, receive, send_with_id)
         summary: dict = {}
-        with obs_trace.bind(trace_id, summary=summary):
-            with obs_trace.span("api", root=True, method=scope.get("method"), path=scope.get("path")) as sp:
-                try:
-                    await self.app(scope, receive, send_with_id)
-                finally:
-                    code = sent["status"] or 500
-                    sp.attrs["status_code"] = code
-                    sp.status = "ok" if code < 400 else "error"
-                    obs_trace.add_span("request", duration_ms=sp.ms(), start=sp.start,
-                                       status=summary.get("status") or sp.status,
-                                       attrs=obs_trace.request_attrs(summary, status_code=code))
+        app = scope.get("app")
+        rds = metrics_redis(app)
+        recorder = obs_metrics.Recorder()
+        inflight = await _safe_redis(rds.incr(obs_metrics.INFLIGHT_KEY)) if rds is not None else None
+        code, seconds = 500, 0.0
+        try:
+            with obs_trace.bind(trace_id, summary=summary), obs_metrics.bind(recorder):
+                with obs_trace.span("api", root=True, method=scope.get("method"), path=scope.get("path")) as sp:
+                    try:
+                        await self.app(scope, receive, send_with_id)
+                    finally:
+                        code = sent["status"] or 500
+                        seconds = sp.ms() / 1000
+                        sp.attrs["status_code"] = code
+                        sp.status = "ok" if code < 400 else "error"
+                        obs_trace.add_span("request", duration_ms=sp.ms(), start=sp.start,
+                                           status=summary.get("status") or sp.status,
+                                           attrs=obs_trace.request_attrs(summary, status_code=code))
+        finally:
+            if inflight is not None:
+                await _safe_redis(rds.decr(obs_metrics.INFLIGHT_KEY))
+            route = scope.get("route")
+            endpoint = getattr(route, "path", None) or "unmatched"      # the template, never the raw path
+            await obs_metrics.finish(rds, recorder, summary, endpoint, code, seconds,
+                                     getattr(getattr(app, "state", None), "settings", None), proc="api",
+                                     trace_id=trace_id)
+
+
+async def _safe_redis(coro):
+    """A metrics Redis call that may fail (logged, None) without touching the request."""
+    try:
+        return await coro
+    except Exception as e:                          # noqa: BLE001 - metrics never break a request
+        log.warning("metrics: redis call failed: %s", type(e).__name__)
+        return None
+
+
+def metrics_redis(app):
+    """The redis.asyncio client the metrics use: the one get_redis gives the routes (app.dependency_overrides
+    first, the test seam; else app.state.redis from the lifespan); None when there is none yet."""
+    if app is None:
+        return None
+    from api.deps import get_redis
+    override = app.dependency_overrides.get(get_redis)
+    if override is not None:
+        try:
+            return override()
+        except TypeError:                           # an override that wants the request: use the app's client
+            pass
+    return getattr(app.state, "redis", None)
 
 
 def trace_id_of(request: Request) -> str | None:
