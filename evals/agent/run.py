@@ -618,8 +618,8 @@ def resolve_config(cfg: dict, args) -> dict:
     if run not in (cfg.get("runs") or {}):
         raise SystemExit(f"--run {run}: no such run in config.yaml `runs:` ({', '.join(cfg.get('runs') or {})})")
     acfg["run"] = run
-    if cfg["runs"][run].get("prices"):
-        acfg["prices"] = dict(cfg["runs"][run]["prices"])
+    from agent.llm import run_prices                    # the one source of a run's prices (LLM.usd uses it too)
+    acfg["prices"] = run_prices(cfg, run)
     acfg["prompt_version"] = prompt_version(getattr(args, "prompt", None) or acfg["prompt_version"])
     tools = getattr(args, "tools", None) or acfg["tools_version"]
     if not (REPO / "prompts" / f"tools-{tools}.json").is_file():

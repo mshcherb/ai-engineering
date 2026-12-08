@@ -42,9 +42,15 @@ guard's confirm answers agent.guard.PENDING: a side-effect call that passes the 
 and trace["pending"] = [PendingAction fields] -> AskResponse.pending_action(s). Such a turn is never cached
 (uncacheable_reason: side effect). Without a store (a throwaway session) the guard declines as before. confirm()
 is the second phase (POST /v1/actions/{id}/confirm).
-Later steps slot in here, in this order (plan §1.2): input guardrails (before the limits, in admit), SSE hooks
-on_event / on_delta (A10: handle = prepare + run; the SSE route runs them apart), FallbackLLM, output guardrails,
-trace emit and metrics (3b).
+Fallback (3b B8, plan §2.7, D6): the routes hand in an agent.llm.FallbackLLM (primary run, then the backup run on a
+transient error); a backup answer is trace["fallback"] = "backup" (never cached). When both runs failed (stop
+llm_error) and the request could have been answered from the cache (a first turn of a new session without no_cache,
+PII or the key's memory facts), run() answers the STALE copy of the same key (ae:stale:v1:{h}) instead:
+{"cache": "stale", "degraded": True, "response": ..., "session_id": ...} with a new session of the requesting key
+(as a hit). Active FAULTS / LLM_FAULTS skip the fresh copy (neither read nor written) but not the stale one: the
+degradation itself is what LLM_FAULTS demonstrates. No stale copy -> the trace with stop llm_error (the routes
+answer 503 model_unavailable + Retry-After, the job "failed").
+Later steps slot in here, in this order (plan §1.2): output guardrails, trace emit and metrics (3b).
 """
 import asyncio
 import json
@@ -117,7 +123,9 @@ class PreparedTurn:
     session: Any = None
     lock_token: str | None = None               # held on the session `locked_id` until release()
     locked_id: str | None = None
-    cache_label: str = "bypass"                 # X-Cache: hit | miss | bypass
+    cache_label: str = "bypass"                 # X-Cache: hit | miss | bypass (| stale: run() degraded)
+    stale_cache: Any = None                     # where run() looks for the stale copy when both models are down
+    stale_parts: dict | None = None
     hit: dict | None = None
     pii: dict | None = None                     # {type: count} masked in the question (admit, or masks it holds)
     pending: Any = None                         # api.pending.PendingStore: side effects wait for the person
@@ -195,8 +203,10 @@ class AgentService:
                             pii=counts or pii.masks_in(question),       # a job's question comes masked already
                             pending=pending if store is not None else None)
         if session_id is None:
-            parts = await self._cache_parts(question, key_id, store, cache, no_cache)
+            parts, fresh = await self._cache_parts(question, key_id, store, cache, no_cache)
             if parts is not None:
+                turn.stale_cache, turn.stale_parts = cache, parts        # degradation only (D6)
+            if fresh:
                 value = await cache.get(parts)
                 if value is not None:
                     try:
@@ -238,6 +248,10 @@ class AgentService:
                 trace.update(trace_extra)
             await self._after_turn(turn.store, turn.session, trace, cache=turn.cache, parts=turn.parts,
                                    token=turn.lock_token)
+            if str(trace.get("stop") or "").startswith("llm_error"):
+                degraded = await self._degrade(turn, trace)
+                if degraded is not None:
+                    return degraded
             await self._pending(turn, trace)
             return trace
         finally:
@@ -246,6 +260,26 @@ class AgentService:
                     await turn.limiter.charge(turn.key_id, live.get("trace") or {})
             finally:
                 await self.release(turn)
+
+    async def _degrade(self, turn: PreparedTurn, trace: dict) -> dict | None:
+        """Both models failed: the stale copy of this request's cache key as a degraded answer (a new session of the
+        key from its snapshot, as a hit), None = no usable stale copy (-> 503). trace: the failed turn (kept for the
+        trace emit of B5 under "failed_trace")."""
+        if turn.stale_cache is None or turn.stale_parts is None:
+            return None
+        value = await turn.stale_cache.get_stale(turn.stale_parts)
+        if value is None:
+            return None
+        try:
+            out = await self._hit(value, turn.question, turn.key_id, turn.trace_id, turn.store)
+        except (ValueError, TypeError, KeyError, AttributeError) as e:      # an unusable stale value: 503 as without
+            log.error("stale cache copy unusable (%s; trace_id %s): 503", type(e).__name__, turn.trace_id)
+            return None
+        log.warning("both models down (%s): the stale cache copy answers (trace_id %s)",
+                    str(trace.get("stop"))[:120], turn.trace_id)
+        out["response"].update(degraded=True, fallback=None)
+        out.update(cache="stale", degraded=True, failed_trace=trace)
+        return out
 
     @staticmethod
     async def _pending(turn: PreparedTurn, trace: dict) -> None:
@@ -349,18 +383,22 @@ class AgentService:
         if token is not None:
             await turn.store.unlock(turn.locked_id, token)
 
-    async def _cache_parts(self, question: str, key_id: str, store, cache, no_cache: bool) -> dict | None:
-        """The cache key parts of a first turn, None = bypass (neither read nor written)."""
+    async def _cache_parts(self, question: str, key_id: str, store, cache, no_cache: bool
+                           ) -> tuple[dict | None, bool]:
+        """(the cache key parts of a first turn, whether the FRESH copy may be read and written). (None, False) =
+        bypass (nothing read or written, no stale copy either); (parts, False) with active FAULTS / LLM_FAULTS:
+        the fresh copy is bypassed, the stale copy may still answer when both models are down (D6 demo)."""
         rt = self.runtime
         if cache is None or store is None or no_cache:
-            return None
+            return None, False
         if api.cache.contains_pii(question):        # PII or its masks (the question is masked by admit)
-            return None
-        if os.environ.get("FAULTS") or rt.settings.llm_faults:
-            return None
+            return None, False
         if rt.memory is not None and await asyncio.to_thread(rt.memory.active, key_id):
-            return None                             # the answer may use the key's personal facts
-        return api.cache.cache_parts(rt, question)
+            return None, False                      # the answer may use the key's personal facts
+        parts = api.cache.cache_parts(rt, question)
+        if os.environ.get("FAULTS") or rt.settings.llm_faults:
+            return parts, False
+        return parts, True
 
     async def _hit(self, value: dict, question: str, key_id: str, trace_id: str, store) -> dict:
         """A new session of this key from the cached snapshot, saved; the cached response with its id."""

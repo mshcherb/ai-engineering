@@ -50,9 +50,10 @@ eval-agent-ci: up
 	docker compose exec -T api python -m evals.agent.run --only $(CI_TASKS) --tag ci --judge-no-cache$(if $(strip $(CI_RUN)), --run $(strip $(CI_RUN)))
 	docker compose exec -T api python -m evals.agent.ci_gate
 
-# HW4: the same smoke and gate on the backup model: make eval-agent-ci-backup BACKUP_RUN=<run of config.yaml `runs:`>
+# HW4: the same smoke and gate on the backup model (config agent.fallback_run: gpt-4o-mini through another
+# OpenRouter upstream); another run: make eval-agent-ci-backup BACKUP_RUN=<run of config.yaml `runs:`>
 # -> results/ci_backup/ (gitignored, replaced each run)
-BACKUP_RUN ?=
+BACKUP_RUN ?= gpt4o_mini_t0_azure
 require-backup-run:
 	@test -n "$(strip $(BACKUP_RUN))" || { echo "BACKUP_RUN is empty: make eval-agent-ci-backup BACKUP_RUN=<run of config.yaml runs:>" >&2; exit 2; }
 

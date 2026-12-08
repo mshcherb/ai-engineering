@@ -62,6 +62,8 @@ class AskResponse(Strict):
     usage: Usage
     pending_action: PendingAction | None = None         # the (first) action waiting for confirmation
     pending_actions: list[PendingAction] = Field(default_factory=list)  # all of them (several distinct calls)
+    fallback: Literal["backup"] | None = None   # "backup": the primary model failed, the backup run answered
+    degraded: bool = False          # both models down: the stale copy of a cached answer (X-Degraded: stale-cache)
 
 
 class ConfirmRequest(Strict):
@@ -100,7 +102,8 @@ def to_response(trace: dict, trace_id: str) -> AskResponse:
         usage=Usage(steps=len(trace.get("steps") or []), tokens_in=trace.get("tokens_in", 0),
                     tokens_out=trace.get("tokens_out", 0), cached_tokens=trace.get("cached_tokens", 0),
                     usd=trace.get("usd", 0.0), usd_real=trace.get("usd_real")),
-        pending_action=(trace.get("pending") or [None])[0], pending_actions=trace.get("pending") or [])
+        pending_action=(trace.get("pending") or [None])[0], pending_actions=trace.get("pending") or [],
+        fallback=trace.get("fallback"), degraded=bool(trace.get("degraded")))
 
 
 class JobAccepted(Strict):

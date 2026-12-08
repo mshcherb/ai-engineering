@@ -676,7 +676,7 @@ async def afinal_answer(llm, trace: dict, registry: Registry, system: str, reaso
         else:
             trace["final_call"] = {"status": "ok" if (reply.content or "").strip() else "empty",
                                    "tokens_in": reply.tokens_in, "tokens_out": reply.tokens_out, "usd": reply.usd,
-                                   **add_cache_cost(trace, reply),
+                                   **add_cache_cost(trace, reply), **model_attrs(trace, reply),
                                    "input_chars": len(prompt), "ms": round((time.perf_counter() - t0) * 1000)}
             trace["tokens_in"] += reply.tokens_in
             trace["tokens_out"] += reply.tokens_out
@@ -696,6 +696,18 @@ def add_cache_cost(trace: dict, reply) -> dict:
     if real is not None:
         trace["usd_real"] = (trace["usd_real"] or 0.0) + real
     return {"cached_tokens": cached, "usd_real": real}
+
+
+def model_attrs(trace: dict, reply) -> dict:
+    """The run that answered one model call and whether it was the backup (agent.llm.FallbackLLM), for the step /
+    final_call record (B5: the `model` stage attrs). A backup answer marks the turn: trace["fallback"] = "backup"
+    (the API answers X-Fallback: backup; such a turn is never cached)."""
+    fallback = bool(getattr(reply, "fallback", False))
+    out = {"run": getattr(reply, "run", None), "fallback": fallback}
+    if fallback:
+        out["fallback_error"] = getattr(reply, "fallback_error", None)
+        trace["fallback"] = "backup"
+    return out
 
 
 # ---------------------------------------------------------------- the agent loop (starter TODO 3)
@@ -793,7 +805,8 @@ async def arun_agent(llm, question: str, registry: Registry, specs: list[dict], 
         trace["tokens_out"] += reply.tokens_out
         trace["usd"] += reply.usd
         trace["steps"].append({"content": reply.content, "tokens_in": reply.tokens_in, "tokens_out": reply.tokens_out,
-                               "usd": reply.usd, **add_cache_cost(trace, reply), "est_tokens_in": next_in,
+                               "usd": reply.usd, **add_cache_cost(trace, reply), **model_attrs(trace, reply),
+                               "est_tokens_in": next_in,
                                "ms": round((time.perf_counter() - s0) * 1000),
                                "tool_calls": [{"id": c.id, "name": c.name, "args": c.arguments}
                                               for c in reply.tool_calls]})

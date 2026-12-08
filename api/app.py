@@ -2,8 +2,10 @@
 
 Importing this module does no I/O: Settings (config.yaml + .env + env) are loaded in the lifespan when
 create_app() got none. The lifespan builds, once per process:
-- app.state.llm_client: the ONE AsyncOpenAI (agent.llm.make_async_client) every request's LLM shares;
-  without a provider key it is None and /v1/ask answers 503 model_unavailable (the process still starts);
+- app.state.llm_clients: {provider: AsyncOpenAI | None} (agent.llm.model_clients), ONE client per provider of
+  agent.run / agent.fallback_run, shared by every request's FallbackLLM (api.deps.get_llm); app.state.llm_client =
+  the primary run's client. Without a provider key it is None and /v1/ask answers 503 model_unavailable (the
+  process still starts);
 - app.state.redis: a redis.asyncio client from REDIS_URL (connects lazily; /readyz pings it);
 - app.state.arq: the arq pool (ArqRedis, bytes) on the same REDIS_URL for /v1/jobs (connects lazily);
 - app.state.runtime: AgentRuntime (prompt, tool descriptions, one McpServer, memory, index warm-up);
@@ -15,7 +17,6 @@ request.state.t0 = time.perf_counter() when the request came in (the TTFT clocks
 Errors are ErrorBody JSON: 422 invalid_request, 401 unauthorized, Redis errors 503 + Retry-After.
 Logging: create_app installs the PII log filter (obs.logging.install: every record masked, any logger).
 """
-import inspect
 import logging
 import time
 import uuid
@@ -81,7 +82,7 @@ def create_app(settings=None) -> FastAPI:
     install_pii_logging()                   # every log record of the process is PII-masked (obs.logging)
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        from agent.llm import make_async_client
+        from agent.llm import model_clients
         from api.runtime import AgentRuntime
         from api.service import AgentService
         from api.settings import Settings
@@ -90,12 +91,8 @@ def create_app(settings=None) -> FastAPI:
             log.warning("API_KEYS is empty: every /v1 request will be 401")
         app.state.settings = s
         cfg = s.cfg
-        run_cfg = cfg["runs"][cfg["agent"]["run"]]
-        try:
-            app.state.llm_client = make_async_client(cfg, run_cfg)
-        except RuntimeError as e:               # no provider key: the process runs, /v1/ask answers 503
-            log.error("model client not built: %s", e)
-            app.state.llm_client = None
+        app.state.llm_clients = model_clients(cfg)      # no provider key: None, the process runs, /v1/ask 503
+        app.state.llm_client = app.state.llm_clients.get(cfg["runs"][cfg["agent"]["run"]]["provider"])
         app.state.redis = aioredis.from_url(s.redis_url, decode_responses=True,
                                             socket_timeout=s.redis_timeout_s,
                                             socket_connect_timeout=s.redis_timeout_s)
@@ -112,11 +109,8 @@ def create_app(settings=None) -> FastAPI:
             await runtime.close()
             await app.state.redis.aclose()
             await app.state.arq.aclose()
-            close = getattr(app.state.llm_client, "close", None)
-            if close is not None:
-                result = close()
-                if inspect.isawaitable(result):
-                    await result
+            from agent.llm import close_clients
+            await close_clients(app.state.llm_clients)
 
     app = FastAPI(title="ai-engineering agent API", version="0.1.0", lifespan=lifespan)
     app.state.turn_tasks = set()            # SSE turns still running (detached after a disconnect)

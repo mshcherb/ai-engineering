@@ -3,19 +3,33 @@
 Model, provider, sampling, timeouts and retries come from config.yaml (`agent.run` -> `runs:` -> `providers:`).
 One AsyncOpenAI client per LLM object, built by `make_async_client` (or handed in, e.g. a test client or the
 process-wide client of the API). Retries are ours (the SDK's max_retries=0) and wait with `asyncio.sleep`.
+
+HW4 B8 (plan §2.7, D6): FallbackLLM(primary, backup) = agent.run with its own retries, then on a transient error
+agent.fallback_run (the same model through another OpenRouter upstream: runs.<run>.provider_routing ->
+extra_body.provider). build_llm() makes it from the config and the process's clients. LLM_FAULTS
+(agent.faults.LlmFaults) fire at the start of every attempt. Prices: run_prices() is the one source (the run's own
+`prices`, else agent.prices) for LLM.usd and the eval runner's estimate.
 """
 import asyncio
 import inspect
 import os
+import copy
+import logging
 import time
 from dataclasses import dataclass, field
 from datetime import date
 from typing import Any, Callable
 
+import httpx
 from openai import AsyncOpenAI
 
 from extractor.client import RETRYABLE
 from rag.rewrite import load_config
+
+log = logging.getLogger("agent.llm")
+# errors that switch to the backup run (before the first streamed piece): the client's transient errors and a
+# transport error of a stream that broke (httpx.ReadError & co. are not wrapped by the SDK while iterating)
+FALLBACK_ON = RETRYABLE + (httpx.TransportError,)
 
 
 def agent_config(cfg: dict | None = None) -> dict:
@@ -26,6 +40,14 @@ def agent_config(cfg: dict | None = None) -> dict:
 def today(agent_cfg: dict) -> str:
     """Frozen date from config (evals), or the real date when it is null."""
     return agent_cfg.get("today") or date.today().isoformat()
+
+
+def run_prices(cfg: dict, run: str) -> dict:
+    """USD per 1M tokens of a run: its own `prices` in config `runs:`, else agent.prices. The ONE source of the
+    config price: LLM.usd and evals.agent.run.resolve_config (the $ estimate) both use it."""
+    own = (cfg["runs"][run] or {}).get("prices")
+    prices = own or cfg["agent"]["prices"]
+    return {"input": prices["input"], "output": prices["output"]}
 
 
 @dataclass
@@ -46,6 +68,7 @@ class Reply:
     usd_real: float | None = None   # usage.cost reported by the provider (OpenRouter), None when absent
     run: str | None = None     # the config run that produced the reply
     fallback: bool = False     # True when a backup run answered instead of the primary one
+    fallback_error: str | None = None   # the primary's error class that made FallbackLLM switch (fallback only)
 
 
 class OutOfTime(TimeoutError):
@@ -87,17 +110,33 @@ class LLM:
     With one (the agent's max_seconds), every attempt gets min(timeout, time left) and no backoff sleep goes
     past it: then OutOfTime is raised instead of another attempt."""
 
-    def __init__(self, run: str | None = None, cfg: dict | None = None, client: Any = None):
+    def __init__(self, run: str | None = None, cfg: dict | None = None, client: Any = None,
+                 faults: Any = None, role: str = "primary"):
+        """faults: agent.faults.LlmFaults (LLM_FAULTS) or None = off; role: "primary" | "backup", the target of
+        the faults. runs.<run>.provider_routing (OpenRouter only) -> extra_body.provider of every request."""
         cfg = cfg or load_config()
         acfg = agent_config(cfg)
         self.run = run or acfg["run"]
         self.run_cfg = cfg["runs"][self.run]
         self.provider, self.model = self.run_cfg["provider"], self.run_cfg["model"]
+        self.routing = self.run_cfg.get("provider_routing")
+        if self.routing is not None and self.provider != "openrouter":
+            raise ValueError(f"run {self.run}: provider_routing is an OpenRouter option, provider is {self.provider}")
+        self.faults, self.role = faults, role
+        self.wall_bound = False    # True (the primary of a FallbackLLM): EVERY attempt, streamed or not, with or
+                                   # without a deadline, ends after its timeout by our own clock, not only the SDK's
         self.client = client if client is not None else make_async_client(cfg, self.run_cfg)  # raises w/o key
         self.max_retries, self.backoff_base_s = cfg["max_retries"], cfg["backoff_base_s"]
         self.timeout_s = provider_timeout(cfg, self.run_cfg)
         self.max_output_tokens = acfg.get("max_output_tokens", 600)
-        self.price_in, self.price_out = acfg["prices"]["input"], acfg["prices"]["output"]
+        prices = run_prices(cfg, self.run)
+        self.price_in, self.price_out = prices["input"], prices["output"]
+
+    def with_faults(self, faults: Any) -> "LLM":
+        """The same run and client with other fault counters (a new request / job)."""
+        other = copy.copy(self)
+        other.faults = faults
+        return other
 
     def usd(self, tokens_in: int, tokens_out: int) -> float:
         return (tokens_in * self.price_in + tokens_out * self.price_out) / 1_000_000
@@ -110,6 +149,8 @@ class LLM:
             kw["tools"] = specs
         if self.provider == "openrouter":
             kw["extra_body"] = {"usage": {"include": True}}       # real cost and cached tokens in usage
+            if self.routing:
+                kw["extra_body"]["provider"] = dict(self.routing)  # the upstream(s) OpenRouter may use
         if stream:
             kw["stream"] = True
             kw["stream_options"] = {"include_usage": True}
@@ -130,10 +171,15 @@ class LLM:
                 timeout = min(timeout, left)
             sent = [False]
             try:
+                if self.faults:
+                    self.faults.fire(self.role)                   # LLM_FAULTS: before anything is sent
                 api = self.client.with_options(timeout=timeout).chat.completions
+                bound = timeout if (deadline is not None or self.wall_bound) else None
                 if on_delta is None:
-                    return self._reply(await api.create(**kw))
-                return await self._stream_attempt(api, kw, on_delta, sent, timeout if deadline is not None else None)
+                    if not self.wall_bound:
+                        return self._reply(await api.create(**kw))
+                    return self._reply(await self._bounded(api.create(**kw), timeout, deadline))
+                return await self._stream_attempt(api, kw, on_delta, sent, bound, deadline)
             except RETRYABLE as e:
                 if deadline is not None and time.perf_counter() >= deadline:     # cut by the deadline
                     raise OutOfTime(f"model call stopped at the request deadline: {type(e).__name__}: {e}") from e
@@ -151,10 +197,30 @@ class LLM:
         tin, tout, cached, cost = _usage(r.usage)
         return Reply(m.content, calls, tin, tout, self.usd(tin, tout), cached, cost, self.run)
 
-    async def _stream_attempt(self, api, kw: dict, on_delta, sent: list[bool], left: float | None) -> Reply:
-        """One streamed attempt: the stream is always closed (normal end, error, cancellation), and with a request
-        deadline the WHOLE attempt (connect + every chunk) is bounded by `left` seconds, not only each read: a
-        stream that trickles within the per-read timeout still ends at the deadline (OutOfTime)."""
+    @staticmethod
+    def _cut(bound: float, deadline: float | None, e: BaseException) -> Exception:
+        """What an attempt cut by our own clock raises: OutOfTime when the deadline has come, else a read timeout
+        (RETRYABLE: retried, or the switch to the backup run)."""
+        if deadline is not None and time.perf_counter() >= deadline - 1e-3:
+            return OutOfTime(f"model call stopped at the request deadline ({bound:.1f} s)")
+        return httpx.ReadTimeout(f"model attempt exceeded its {bound:.1f} s bound")
+
+    async def _bounded(self, coro, bound: float, deadline: float | None):
+        """await coro, ended after `bound` seconds by the event loop's clock (a hang the SDK does not end)."""
+        try:
+            async with asyncio.timeout(bound) as cm:
+                return await coro
+        except TimeoutError as e:
+            if cm.expired():
+                raise self._cut(bound, deadline, e) from e
+            raise
+
+    async def _stream_attempt(self, api, kw: dict, on_delta, sent: list[bool], left: float | None,
+                              deadline: float | None = None) -> Reply:
+        """One streamed attempt: the stream is always closed (normal end, error, cancellation), and with a bound
+        (`left`: a request deadline, or wall_bound) the WHOLE attempt (connect + every chunk) is bounded by `left`
+        seconds, not only each read: a stream that trickles within the per-read timeout still ends then
+        (OutOfTime at the deadline, a retryable read timeout before it)."""
         async def attempt() -> Reply:
             stream = await api.create(**kw)
             try:
@@ -169,7 +235,7 @@ class LLM:
                 return await attempt()
         except TimeoutError as e:
             if cm.expired():
-                raise OutOfTime(f"model stream stopped at the request deadline ({left:.1f} s)") from e
+                raise self._cut(left, deadline, e) from e
             raise
 
     async def _stream(self, stream, on_delta: Callable[[str], Any], sent: list[bool]) -> Reply:
@@ -222,3 +288,143 @@ def assistant_message(reply: Reply) -> dict:
         msg["tool_calls"] = [{"id": c.id, "type": "function", "function": {"name": c.name, "arguments": c.arguments}}
                              for c in reply.tool_calls]
     return msg
+
+
+class FallbackLLM:
+    """The model chain of the API and the worker (plan §2.7, D6): the primary run with its own retries; when it
+    fails with a transient error (FALLBACK_ON: timeout, connection, 429, 5xx) the backup run answers the SAME
+    call (Reply.run = the backup's run, Reply.fallback = True, Reply.fallback_error = the primary's error class).
+    If the backup fails too, its error propagates (agent.loop: stop llm_error -> stale copy or 503).
+
+    No switch (the primary's error propagates): a non-transient error (400, 401, ...: the backup would refuse the
+    same request), OutOfTime (the request deadline: no time for another run), no backup run, and a streamed call
+    whose primary already handed out a piece of text (§2.7 item 4: after the first token the caller gets the
+    error, never a second text). The last one is decided HERE, by counting the pieces this object relayed to the
+    caller's on_delta, not by any flag inside LLM.
+
+    The primary's budget (config agent.fallback, applied by build_llm only when there is a backup, so the switch
+    comes in time): every primary attempt is wall-bounded (primary_timeout_s, LLM.wall_bound: also a hang the SDK
+    does not end), at most primary_max_retries retries with primary_backoff_s backoff; with a request deadline the
+    primary's calls end at deadline - reserve_s (backup_reserve_s), but get at least half of the time left. A
+    primary cut by that earlier end (OutOfTime before the request deadline) switches too.
+
+    Same interface as LLM for agent.loop: achat, max_output_tokens, usd (the higher price of the two runs: the
+    forecast must hold whichever answers), run (the primary's)."""
+
+    def __init__(self, primary: LLM, backup: LLM | None = None, reserve_s: float = 0.0):
+        self.primary, self.backup, self.reserve_s = primary, backup, reserve_s
+        self.run = primary.run
+        self.max_output_tokens = primary.max_output_tokens
+
+    @property
+    def faults(self):
+        return self.primary.faults
+
+    def usd(self, tokens_in: int, tokens_out: int) -> float:
+        return max(m.usd(tokens_in, tokens_out) for m in (self.primary, self.backup) if m is not None)
+
+    def for_request(self) -> "FallbackLLM":
+        """The same runs and clients with fresh LLM_FAULTS counters (xN counts per request / job)."""
+        faults = self.faults.fresh() if self.faults else self.faults
+        return FallbackLLM(self.primary.with_faults(faults),
+                           self.backup.with_faults(faults) if self.backup is not None else None, self.reserve_s)
+
+    async def achat(self, messages: list[dict], specs: list[dict] | None = None, max_tokens: int | None = None,
+                    deadline: float | None = None, on_delta: Callable[[str], Any] | None = None) -> Reply:
+        relayed = 0
+
+        async def relay(piece: str):
+            nonlocal relayed
+            relayed += 1
+            res = on_delta(piece)
+            if inspect.isawaitable(res):
+                await res
+
+        primary_deadline = deadline
+        if deadline is not None and self.backup is not None:
+            left = deadline - time.perf_counter()
+            primary_deadline = deadline - max(0.0, min(self.reserve_s, left / 2))   # the backup's share
+        try:
+            return await self.primary.achat(messages, specs, max_tokens, primary_deadline,
+                                            relay if on_delta is not None else None)
+        except OutOfTime as e:              # the request deadline: propagate; only the primary's share: switch
+            if (self.backup is None or relayed or deadline is None or primary_deadline >= deadline
+                    or time.perf_counter() >= deadline):
+                raise
+            first = e
+        except FALLBACK_ON as e:
+            if self.backup is None or relayed:
+                raise
+            first = e
+        log.warning("model run %s failed (%s); the backup run %s answers", self.primary.run,
+                    type(first).__name__, self.backup.run)
+        reply = await self.backup.achat(messages, specs, max_tokens, deadline, on_delta)
+        reply.run, reply.fallback, reply.fallback_error = self.backup.run, True, type(first).__name__
+        return reply
+
+
+# config agent.fallback: the primary's budget when a backup run exists (FallbackLLM docstring)
+FALLBACK_DEFAULTS = {"primary_timeout_s": 20.0, "primary_max_retries": 1, "primary_backoff_s": 0.5,
+                     "backup_reserve_s": 20.0}
+
+
+def build_llm(cfg: dict, clients: dict, faults_spec: str | None = None) -> FallbackLLM | None:
+    """FallbackLLM of config agent.run and agent.fallback_run (absent = no backup) over the process's clients
+    ({provider: AsyncOpenAI | None}: one client per provider, shared by every request); faults_spec = LLM_FAULTS.
+    None when the primary run has no client (no provider key): the caller answers 503 model_unavailable."""
+    from agent.faults import LlmFaults
+    acfg = agent_config(cfg)
+    primary_run, backup_run = acfg["run"], acfg.get("fallback_run")
+    policy = {**FALLBACK_DEFAULTS, **(acfg.get("fallback") or {})}
+    faults = LlmFaults(faults_spec) if faults_spec else None
+    client = clients.get(cfg["runs"][primary_run]["provider"])
+    if client is None:
+        return None
+    primary = LLM(primary_run, cfg, client=client, faults=faults, role="primary")
+    backup = None
+    if backup_run:
+        bclient = clients.get(cfg["runs"][backup_run]["provider"])
+        if bclient is not None:
+            backup = LLM(backup_run, cfg, client=bclient, faults=faults, role="backup")
+        else:
+            log.error("backup run %s has no client (provider key missing): no fallback", backup_run)
+    if backup is None:
+        return FallbackLLM(primary, None)               # no backup: the primary keeps the global retry policy
+    primary.timeout_s = min(primary.timeout_s, float(policy["primary_timeout_s"]))
+    primary.max_retries = int(policy["primary_max_retries"])
+    primary.backoff_base_s = float(policy["primary_backoff_s"])
+    primary.wall_bound = True
+    return FallbackLLM(primary, backup, float(policy["backup_reserve_s"]))
+
+
+def model_clients(cfg: dict) -> dict:
+    """{provider: AsyncOpenAI | None} for the providers of agent.run and agent.fallback_run: ONE client per
+    provider (both runs on OpenRouter share it); None when the provider's key is missing (logged)."""
+    acfg = agent_config(cfg)
+    clients: dict = {}
+    for run in (acfg["run"], acfg.get("fallback_run")):
+        if not run:
+            continue
+        run_cfg = cfg["runs"][run]
+        if run_cfg["provider"] in clients:
+            continue
+        try:
+            clients[run_cfg["provider"]] = make_async_client(cfg, run_cfg)
+        except RuntimeError as e:
+            log.error("model client not built: %s", e)
+            clients[run_cfg["provider"]] = None
+    return clients
+
+
+async def close_clients(clients: dict) -> None:
+    """Close every distinct model client (sync or async close)."""
+    seen = set()
+    for client in clients.values():
+        if client is None or id(client) in seen:
+            continue
+        seen.add(id(client))
+        close = getattr(client, "close", None)
+        if close is not None:
+            result = close()
+            if inspect.isawaitable(result):
+                await result

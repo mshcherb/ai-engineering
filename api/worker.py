@@ -4,7 +4,9 @@
 ask_job runs ONE turn through the same pipeline as /v1/ask (AgentService.handle = prepare + run): response cache,
 session load / lock / save, the budget charged after the turn. The per-minute rate limit is NOT counted again
 (POST /v1/jobs counted it at the enqueue): api.jobs.JobLimiter only re-reads the budget before the turn.
-The model down (stop llm_error) is a finished job: JobFailed("model_unavailable") -> status "failed", no retry
+Model fallback (3b B8, plan §2.7): the same agent.llm.FallbackLLM as the API (backup run, then the stale copy of the
+cache key); a job answered by the backup or from the stale copy is "done" (result.fallback / result.degraded).
+The model down (stop llm_error, no stale copy) is a finished job: JobFailed("model_unavailable") -> status "failed", no retry
 (arq retries only Retry / cancellation; a crashed worker's job comes back once its arq:in-progress key expires,
 at most max_tries=2 runs in all).
 Idempotent per job_id (review F12): before the turn the worker takes ae:job:{id}:turn (SET NX) and stores the
@@ -12,11 +14,10 @@ outcome there when the turn is over; a retry whose turn already ran returns that
 
 startup(ctx) builds what an API process builds in its lifespan, once per worker process: the AgentRuntime (MCP
 server, index warm-up: waited for here, the worker takes no job before it is ready), the AgentService, ONE
-AsyncOpenAI client behind an agent.llm.LLM (ctx["llm"]; None without a provider key -> every job fails
-model_unavailable) and a redis.asyncio text client (ctx["app_redis"], decode_responses=True, lazy) for sessions,
+AsyncOpenAI client per provider behind an agent.llm.FallbackLLM (ctx["llm"]; None without a provider key -> every
+job fails model_unavailable; each job gets its own LLM_FAULTS counters: FallbackLLM.for_request) and a redis.asyncio text client (ctx["app_redis"], decode_responses=True, lazy) for sessions,
 limits and the cache; arq's own ctx["redis"] is the bytes ArqRedis pool.
 """
-import inspect
 import json
 import logging
 import os
@@ -41,7 +42,7 @@ def _logging() -> None:
 
 
 async def startup(ctx: dict) -> None:
-    from agent.llm import LLM, make_async_client
+    from agent.llm import build_llm, model_clients
     from api.runtime import AgentRuntime
     from api.service import AgentService
     from api.settings import Settings
@@ -50,13 +51,9 @@ async def startup(ctx: dict) -> None:
     s = ctx.get("settings") or Settings.load()
     ctx["settings"] = s
     cfg = s.cfg
-    run_cfg = cfg["runs"][cfg["agent"]["run"]]
-    try:
-        ctx["llm_client"] = make_async_client(cfg, run_cfg)
-        ctx["llm"] = LLM(None, cfg, client=ctx["llm_client"])
-    except RuntimeError as e:                   # no provider key: the worker runs, every job is model_unavailable
-        log.error("model client not built: %s", e)
-        ctx["llm_client"] = ctx["llm"] = None
+    ctx["llm_clients"] = model_clients(cfg)     # no provider key: None, the worker runs, every job model_unavailable
+    ctx["llm_client"] = ctx["llm_clients"].get(cfg["runs"][cfg["agent"]["run"]]["provider"])
+    ctx["llm"] = build_llm(cfg, ctx["llm_clients"], s.llm_faults)
     ctx["app_redis"] = ctx["_own_redis"] = aioredis.from_url(
         s.redis_url, decode_responses=True, socket_timeout=s.redis_timeout_s,
         socket_connect_timeout=s.redis_timeout_s)
@@ -77,11 +74,8 @@ async def shutdown(ctx: dict) -> None:
     own = ctx.get("_own_redis")
     if own is not None:
         await own.aclose()
-    close = getattr(ctx.get("llm_client"), "close", None)
-    if close is not None:
-        result = close()
-        if inspect.isawaitable(result):
-            await result
+    from agent.llm import close_clients
+    await close_clients(ctx.get("llm_clients") or {"primary": ctx.get("llm_client")})
 
 
 async def ask_job(ctx: dict, key_id: str, question: str, session_id: str | None, trace_id: str,
@@ -142,6 +136,8 @@ async def _ask(ctx: dict, key_id: str, question: str, session_id: str | None, tr
     if llm is None:
         log.info("job %s: failed, model_unavailable (no model client)", job_id)
         raise JobFailed("model_unavailable", jobs.MODEL_UNAVAILABLE)
+    if hasattr(llm, "for_request"):
+        llm = llm.for_request()                 # this job's own LLM_FAULTS counters
     parts = {**stores(rds, settings), "limiter": JobLimiter(rds, settings)}
     try:
         trace = await service.handle(question, key_id, trace_id, llm, session_id=session_id, no_cache=no_cache,
@@ -149,7 +145,7 @@ async def _ask(ctx: dict, key_id: str, question: str, session_id: str | None, tr
     except ApiError as e:                       # 404 / 409 session, 429 budget: the job's answer, not a crash
         log.info("job %s: failed, %s", job_id, e.error)
         raise JobFailed(e.error, e.message) from None
-    if trace.get("cache") == "hit":
+    if trace.get("cache") in ("hit", "stale"):  # stale: both runs down, the stale copy answers (degraded)
         out = AskResponse.model_validate(trace["response"]).model_dump()
     elif str(trace.get("stop") or "").startswith("llm_error"):     # 3b: fallback run / stale copy first
         log.info("job %s: failed, model_unavailable (stop %s)", job_id, trace.get("stop"))

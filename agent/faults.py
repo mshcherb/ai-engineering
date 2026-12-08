@@ -40,6 +40,8 @@ The wrapper works on the registry (wrap_registry), so local and MCP tools go thr
 Tool.fn and meta["afn"] (if any) with the same faults and shared counters, keeps Tool.args / Tool.out / meta and
 adds meta["faults"] (the entries applied) for the trace. Fault counters
 live in the wrapper, one per (entry, tool), so they are per registry = per agent session.
+
+The model provider has its own switch, LLM_FAULTS (HW4 B8): parse_llm / LlmFaults at the end of this module.
 """
 import asyncio
 import os
@@ -218,3 +220,102 @@ def wrap_registry(registry: Registry, spec: str | None = None, hang_s: float | N
     hang = DEFAULTS["hang_s"] if hang_s is None else hang_s
     after = DEFAULTS["retry_after_s"] if retry_after_s is None else retry_after_s
     return {name: wrap(name, t, faults, hang, after) for name, t in registry.items()}
+
+
+# ---------------------------------------------------------------- LLM_FAULTS: faults of the model provider (HW4 B8)
+#
+#     LLM_FAULTS=503                      both runs: every model call fails with a 503 (-> stale copy or 503)
+#     LLM_FAULTS=503:primary              the primary run fails, the backup run answers (X-Fallback: backup)
+#     LLM_FAULTS=429x2:primary            the primary's first 2 attempts get a 429, its own retry then works
+#     LLM_FAULTS=timeout:primary,conn:backup
+#
+# Syntax: a comma-separated list of `kind[xN][:primary|backup]`; kind 503 | 429 | timeout | conn. Without a target
+# the entry applies to both runs; xN = the first N calls of that run (every attempt, retries included, is a call),
+# counted per entry and run. An unknown kind or target raises ValueError (a typo must not silently test nothing).
+# The fault fires at the start of an attempt in agent.llm.LLM.achat, before anything is sent (so also before the
+# first token of a stream) and raises what the openai SDK raises for that failure (all of them RETRYABLE):
+#     503 -> InternalServerError (status 503)   429 -> RateLimitError (status 429)
+#     timeout -> APITimeoutError (at once: no real hang, the request deadline stays free for the backup)
+#     conn -> APIConnectionError
+# Read by api.settings.Settings (env LLM_FAULTS, validated at start); off when empty. Counters live in an
+# LlmFaults object: one per request in the API (get_llm) and per job in the worker (FallbackLLM.for_request).
+
+LLM_KINDS = ("503", "429", "timeout", "conn")
+LLM_TARGETS = ("primary", "backup")
+LLM_ENTRY_RE = re.compile(r"^(?P<kind>[0-9a-z]+?)(?:x(?P<n>\d+))?(?::(?P<target>[a-z]+))?$")
+_FAKE_REQUEST_URL = "http://llm-faults.invalid/v1/chat/completions"
+
+
+@dataclass(frozen=True)
+class LlmFault:
+    kind: str
+    times: int | None = None       # None = every call
+    target: str | None = None      # None = both runs
+
+    def __str__(self):
+        return self.kind + (f"x{self.times}" if self.times is not None else "") + \
+            (f":{self.target}" if self.target else "")
+
+
+def parse_llm(spec: str | None) -> list[LlmFault]:
+    """'503x2:primary,conn' -> [LlmFault('503', 2, 'primary'), LlmFault('conn')]; '' / None -> []."""
+    out = []
+    for raw in (spec or "").split(","):
+        raw = raw.strip()
+        if not raw:
+            continue
+        m = LLM_ENTRY_RE.match(raw)
+        if not m or m["kind"] not in LLM_KINDS or (m["target"] is not None and m["target"] not in LLM_TARGETS):
+            raise ValueError(f"LLM_FAULTS: bad entry {raw!r}; expected kind[xN][:primary|backup], kind one of "
+                             f"{', '.join(LLM_KINDS)}")
+        out.append(LlmFault(m["kind"], int(m["n"]) if m["n"] else None, m["target"]))
+    return out
+
+
+def llm_error(kind: str) -> Exception:
+    """The exception the openai SDK raises for this provider failure (no network: a synthetic request)."""
+    import httpx
+    import openai
+    request = httpx.Request("POST", _FAKE_REQUEST_URL)
+    if kind == "503":
+        return openai.InternalServerError("injected fault LLM_FAULTS=503: 503 Service Unavailable",
+                                          response=httpx.Response(503, request=request), body=None)
+    if kind == "429":
+        return openai.RateLimitError("injected fault LLM_FAULTS=429: 429 Too Many Requests",
+                                     response=httpx.Response(429, request=request), body=None)
+    if kind == "timeout":
+        return openai.APITimeoutError(request=request)
+    if kind == "conn":
+        return openai.APIConnectionError(message="injected fault LLM_FAULTS=conn: connection error", request=request)
+    raise ValueError(f"LLM_FAULTS: unknown kind {kind!r}")
+
+
+class LlmFaults:
+    """The parsed LLM_FAULTS with their counters (per entry and run role). Falsy when there is no entry."""
+
+    def __init__(self, spec: str | list[LlmFault] | None = None):
+        self.entries = list(spec) if isinstance(spec, list) else parse_llm(spec)
+        self._fired: dict[tuple[LlmFault, str], int] = {}
+        self._lock = threading.Lock()
+
+    def __bool__(self) -> bool:
+        return bool(self.entries)
+
+    def __str__(self) -> str:
+        return ",".join(str(f) for f in self.entries)
+
+    def fresh(self) -> "LlmFaults":
+        """The same entries with zeroed counters (a new request / job)."""
+        return LlmFaults(list(self.entries))
+
+    def fire(self, role: str) -> None:
+        """Raise the provider error that is due for this run role ("primary" | "backup"), else return."""
+        for f in self.entries:
+            if f.target not in (None, role):
+                continue
+            with self._lock:
+                n = self._fired.get((f, role), 0)
+                if f.times is not None and n >= f.times:
+                    continue
+                self._fired[(f, role)] = n + 1
+            raise llm_error(f.kind)

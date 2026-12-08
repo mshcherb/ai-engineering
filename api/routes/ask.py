@@ -1,7 +1,11 @@
 """POST /v1/ask: one question -> one answer (JSON). POST /v1/ask/stream: the same as Server-Sent Events (A10).
 
 X-Cache on every 200: hit (answered from the response cache, the model not called), miss (looked up, not found)
-or bypass (not looked up: a session turn, PII, faults, no_cache, ...).
+or bypass (not looked up: a session turn, PII, faults, no_cache, ...), stale (both models down: the stale copy).
+Fallback (3b B8, plan §2.7): the model is api.deps.get_llm's FallbackLLM. The primary failed and the backup run
+answered -> 200 with "fallback": "backup" and X-Fallback: backup; both failed -> the stale copy of the cache key
+(200, "degraded": true, X-Degraded: stale-cache, X-Cache: stale) or 503 model_unavailable + Retry-After. On the
+stream both are fields of `done`; without a stale copy it is `event: error` with retry_after.
 
 The stream runs the same pipeline (AgentService.prepare + run = handle). Everything that can refuse the request
 (401 key, 422 body / length, 503 not ready / Redis, 429 rate / budget, 404 / 409 session) and the cache lookup
@@ -10,9 +14,9 @@ text/event-stream, one `event: <name>` + one `data: <json>` line per event, blan
     meta     {trace_id, session_id, cache}; the TTFT of the event ends here (plan §2.11)
     step     one per model step / tool call (agent.loop hooks: names and statuses, never a tool's output)
     token    {"text": piece} of the final answer; joined == done.answer. The TTFT of the token ends at the first
-    done     the AskResponse fields + "warnings": [..]
-    error    instead of done: {error, message, retry_after}; the model down -> model_unavailable (3a: no fallback,
-             so also before the first token)
+    done     the AskResponse fields (fallback, degraded included) + "warnings": [..]
+    error    instead of done: {error, message, retry_after}; both models down and no stale copy, or the primary's
+             stream broke after its first piece (§2.7 item 4: no switch then) -> model_unavailable
 The turn is started as a task before the response (StreamedTurn) and feeds an asyncio.Queue through the hooks; the
 after-turn work (session save, cache write, budget charge, unlock) is the service's, as for /v1/ask. When the client
 goes away the turn is NOT cancelled (the tokens are spent; the budget, session and cache must stay consistent): its
@@ -75,12 +79,16 @@ async def ask(body: AskRequest, request: Request, response: Response, key_id: st
     trace_id = request.state.trace_id
     trace = await service.handle(body.question, key_id, trace_id, llm, session_id=body.session_id,
                                  no_cache=body.no_cache, **stores(rds, settings))
-    if trace.get("cache") == "hit":
-        response.headers["X-Cache"] = "hit"
+    if trace.get("cache") in ("hit", "stale"):                 # stale: both models down, degraded answer
+        response.headers["X-Cache"] = trace["cache"]
+        if trace.get("degraded"):
+            response.headers["X-Degraded"] = "stale-cache"
         return AskResponse.model_validate(trace["response"])
-    if str(trace.get("stop") or "").startswith("llm_error"):   # both runs failed (fallback / stale cache: 3b)
+    if str(trace.get("stop") or "").startswith("llm_error"):   # both runs failed and no stale copy
         raise ApiError(503, "model_unavailable", MODEL_UNAVAILABLE, {"Retry-After": str(settings.retry_after_s)})
     response.headers["X-Cache"] = trace.get("cache") or "bypass"
+    if trace.get("fallback"):
+        response.headers["X-Fallback"] = trace["fallback"]
     return to_response(trace, trace_id)
 
 
@@ -194,8 +202,13 @@ async def turn_events(st: StreamedTurn, turn, settings):
             log.exception("unhandled error in the stream (trace_id %s)", turn.trace_id)
             yield sse("error", {"error": "internal_error", "message": "internal error", "retry_after": None})
             return
+        if trace.get("cache") == "stale":                      # both models down: the stale copy, as one token
+            response = AskResponse.model_validate(trace["response"])
+            yield sse("token", {"text": response.answer})
+            yield done(response, ["both models are unavailable: this is an earlier cached answer"])
+            return
         trace["ttft_event_ms"] = st.timing["ttft_event_ms"]    # the turn may have ended before meta went out
-        if str(trace.get("stop") or "").startswith("llm_error"):   # 3b: backup run / stale cache first
+        if str(trace.get("stop") or "").startswith("llm_error"):   # both runs failed (backup tried), no stale copy
             yield sse("error", {"error": "model_unavailable", "message": MODEL_UNAVAILABLE,
                                 "retry_after": settings.retry_after_s})
             return

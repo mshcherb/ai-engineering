@@ -12,6 +12,9 @@ x-app: &app
   environment:
     REDIS_URL: redis://redis:6379/0
     OLLAMA_BASE_URL: http://ollama:11434/v1
+    # model fault injection (agent/faults.py, off when empty): from the shell or .env, e.g.
+    #   LLM_FAULTS=503:primary docker compose up -d api worker
+    LLM_FAULTS: ${LLM_FAULTS:-}
   volumes:
     # code, data/agent/*.sqlite, data/mcp, .models (the embedding/reranker cache), logs/
     - .:/workspace

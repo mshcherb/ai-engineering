@@ -11,7 +11,7 @@ import os
 from pathlib import Path
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, SecretStr
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, SecretStr, field_validator
 
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_REDIS_URL = "redis://redis:6379/0"
@@ -106,9 +106,17 @@ class Settings(BaseModel):
     api_keys: dict[str, str] = Field(default_factory=dict, repr=False)   # sha256(key) -> name
     mcp_client_group: str | None = None
     alert_webhook_url: SecretStr | None = None
-    llm_faults: str | None = None
+    llm_faults: str | None = None       # LLM_FAULTS (agent.faults.parse_llm), validated: a typo stops the start
 
     _cfg: dict = PrivateAttr(default_factory=dict)
+
+    @field_validator("llm_faults")
+    @classmethod
+    def valid_llm_faults(cls, v: str | None) -> str | None:
+        from agent.faults import parse_llm
+        if v is None or not v.strip():
+            return None
+        return ",".join(str(f) for f in parse_llm(v))      # ValueError names LLM_FAULTS and the bad entry
 
     @property
     def cfg(self) -> dict:

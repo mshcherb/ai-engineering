@@ -40,6 +40,14 @@ runs:
     model: openai/gpt-4o-mini
     temperature: 0.7
     top_p: 0.9
+  gpt4o_mini_t0_azure:     # HW4 backup run (D6, Q1): gpt4o_mini_t0 through ANOTHER upstream provider of OpenRouter
+    provider: openrouter
+    model: openai/gpt-4o-mini
+    temperature: 0.0
+    top_p: 1.0
+    provider_routing:      # -> extra_body.provider (agent/llm.py); OpenRouter's provider routing object
+      order: [azure]       # Azure OpenAI instead of OpenAI's own API (the usual upstream of the primary run)
+      allow_fallbacks: false   # never silently back to the primary's upstream: if Azure is down, this run fails
   haiku55_t0:              # HW2 judge: another model family than the bot (gpt-4o-mini)
     provider: openrouter
     model: anthropic/claude-haiku-5.5
@@ -77,6 +85,14 @@ judge:
 # HW3 agent (agent/): own tool-calling loop ported from the lesson 11 starter
 agent:
   run: gpt4o_mini_t0            # model + sampling from `runs:`; native tool calling
+  fallback_run: gpt4o_mini_t0_azure   # HW4 API / worker (agent.llm.FallbackLLM): answers when `run` fails with a
+                                # transient error (5xx, 429, timeout, connection, a hang past its bound)
+  fallback:                     # the primary's budget when fallback_run is set (without it: the global policy)
+    primary_timeout_s: 20       # wall bound of ONE primary attempt (our own clock: also a hang the SDK never ends)
+    primary_max_retries: 1      # instead of max_retries (3, backoff 2+4+8 s): switch after ~1 short retry
+    primary_backoff_s: 0.5      # instead of backoff_base_s
+    backup_reserve_s: 20        # of the request deadline (limits.max_seconds) kept for the backup run; the
+                                # primary still gets at least half of what is left
   prompt_version: agent_v7      # system prompt prompts/agent_v7.md = agent_v6 + policy versions, one label per fact, explicit comparison (v1-v6 kept)
   tools_version: v6             # tool descriptions prompts/tools-v6.json = v5 + search_docs `versions` field (v1-v5 kept)
   today: "2026-11-22"           # frozen date of the EVAL RUNNER (TTL, "latest version"); the CLI uses the real date or --today

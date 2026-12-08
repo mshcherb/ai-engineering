@@ -42,14 +42,22 @@ def get_service(request: Request):
 
 
 def get_llm(request: Request, settings: Settings = Depends(get_settings)):
-    """An agent.llm.LLM of the configured run over the process's one AsyncOpenAI (app.state.llm_client). LLM()
-    itself is cheap (no client, no I/O); the client and its connection pool are shared."""
-    client = request.app.state.llm_client
-    if client is None:
+    """agent.llm.FallbackLLM (agent.run, backup agent.fallback_run) over the process's clients
+    (app.state.llm_clients), with this request's own LLM_FAULTS counters (Settings.llm_faults). Building it is
+    cheap (no client, no I/O); the clients and their connection pools are shared.
+    No model client at all (no provider key) -> 503 model_unavailable + Retry-After. A dependency of the route,
+    so it answers BEFORE the route's readiness check and before the cache: a process without a model serves
+    nothing, not even a cached answer."""
+    from agent.llm import build_llm
+    clients = getattr(request.app.state, "llm_clients", None)
+    if clients is None:
+        client = request.app.state.llm_client
+        clients = {settings.cfg["runs"][settings.cfg["agent"]["run"]]["provider"]: client}
+    llm = build_llm(settings.cfg, clients, settings.llm_faults)
+    if llm is None:
         raise ApiError(503, "model_unavailable", "Сервіс моделі тимчасово недоступний, спробуйте пізніше",
                        {"Retry-After": str(settings.retry_after_s)})
-    from agent.llm import LLM
-    return LLM(None, settings.cfg, client=client)
+    return llm
 
 
 def require_key(x_api_key: str | None = Header(default=None, alias="X-API-Key"),
