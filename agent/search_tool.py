@@ -177,6 +177,20 @@ def get_retriever():
         return _retriever
 
 
+_search_slots = None
+
+
+def search_slots() -> threading.BoundedSemaphore:
+    """At most agent.search_parallel searches inside the shared retriever at once (per process): the local Qdrant
+    and the one cross-encoder may not be thread-safe, and the tool executor has more threads than that."""
+    global _search_slots
+    with _lock:
+        if _search_slots is None:
+            from agent.llm import agent_config
+            _search_slots = threading.BoundedSemaphore(int(agent_config().get("search_parallel", 2)))
+        return _search_slots
+
+
 def warm_up() -> None:
     """Build the index and load the reranker before the first tool call, so it does not hit the tool timeout."""
     get_retriever().search("revenue", MODE, k=1)
@@ -185,8 +199,10 @@ def warm_up() -> None:
 def search_docs(args: SearchArgs) -> dict:
     """A plain dict WITHOUT [Sn] labels: the loop gives them (label_hits) only to a result the model gets, i.e.
     after an attempt that finished in time and kept the output contract. A timed-out attempt keeps running in
-    its thread (agent.loop.call_with_timeout) and must not take label numbers the model never sees."""
-    hits = get_retriever().search(args.query_en, MODE, args.filters(), args.k)
+    its thread (agent.loop.run_tool) and must not take label numbers the model never sees."""
+    retriever = get_retriever()
+    with search_slots():
+        hits = retriever.search(args.query_en, MODE, args.filters(), args.k)
     out = [{"doc_id": h["doc_id"], "chunk_id": h["chunk_id"],
             "ticker": h["ticker"], "kind": h["kind"], "period": h["period"], "title": h["title"],
             "section": h["section"] or "", "url": h["url"], "text": h["text"][:TEXT_CAP],

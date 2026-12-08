@@ -85,6 +85,8 @@ agent:
   watchlist_db: data/agent/watchlist.sqlite   # add_to_watchlist (gitignored); evals and tests use a temp file
   max_output_tokens: 600        # cap on one model reply (starter value)
   tool_timeout_s: 10            # seconds for one tool call; never longer than the time left of max_seconds
+  tool_workers: 8               # threads of agent.loop.TOOL_EXECUTOR for sync tools (per process); a hung tool holds one
+  search_parallel: 2            # searches inside the shared retriever at once (agent.search_tool; Qdrant + reranker)
   mcp:                          # own MCP server (mcp_server/) over the HW1 opinions; the agent starts it over stdio
     enabled: true               # false (or --no-mcp in the CLI / eval runner): no get_opinions / get_post / list_sources
     tools_version: v2           # prompts/mcp-tools-v2.json: the agent's tool specs AND the server's tools/list (env

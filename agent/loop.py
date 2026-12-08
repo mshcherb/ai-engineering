@@ -33,14 +33,24 @@ no jitter (evals stay deterministic); a 429's retry_after is respected even abov
 sleep goes past the request deadline. Every attempt is in the record's "attempts": n, error, ms, sleep_s.
 
 Limits (stop_reason) are checked before every model call; the reason starts with the limit's name and goes
-to trace["stop"]. The request deadline (max_seconds) also bounds every model call (agent.llm.LLM.chat gets it:
+to trace["stop"]. The request deadline (max_seconds) also bounds every model call (agent.llm.LLM.achat gets it:
 per-request timeout and backoff never past it): a call cut by it, or one that returns with tool calls after it,
 stops the agent with max_seconds. After a limit the agent makes one more model call without tools for a partial answer
 (final_answer); if that call is impossible or fails, the answer is built in code from the tool results.
+
+Async (HW4): the loop is asyncio code (aexecute, arun_agent, arun_turn, afinal_answer; model calls via
+`await llm.achat`). A tool with meta["afn"] (an async function, the MCP tools) is awaited under asyncio.wait_for;
+any other tool function runs in TOOL_EXECUTOR (a thread pool of agent.tool_workers) with a copy of the caller's
+contextvars, under asyncio.wait_for. A timed-out thread is not killed (it ends on its own; a write's outcome is
+then unknown), the event loop goes on. Retry sleeps are asyncio.sleep; the guard runs via asyncio.to_thread (the
+CLI's confirmation blocks on stdin). The sync names (execute, run_agent, run_turn, final_answer) are shims for
+code outside an event loop: asyncio.run per call; inside a running loop they raise RuntimeError.
 """
+import asyncio
+import contextvars
 import json
-import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from collections import Counter
 from pathlib import Path
 
@@ -48,11 +58,16 @@ from pydantic import BaseModel, ValidationError
 
 from agent.checks import check_answer, check_note
 from agent.faults import TransientError
-from agent.llm import OutOfTime, assistant_message
+from agent.llm import OutOfTime, agent_config, assistant_message
 from agent.tools import Registry, retryable
 from extractor.run import load_prompt as _load_prompt
 
 ROOT = Path(__file__).resolve().parent.parent
+# Plain (sync) tool functions run here, one pool per process (config agent.tool_workers). A hung tool holds its
+# thread past its timeout; when all threads are busy a new call waits in the pool's queue, bounded by its own
+# asyncio.wait_for (-> timeout in the trace).
+TOOL_EXECUTOR = ThreadPoolExecutor(max_workers=int(agent_config().get("tool_workers", 8)),
+                                   thread_name_prefix="agent-tool")
 DESCRIPTION_FIELDS = ("when", "when_not", "returns")   # plus "args": {param: description}
 
 
@@ -134,32 +149,43 @@ NO_RETRY = {"max_attempts": 1, "backoff_base_s": 0.0, "backoff_max_s": 0.0}
 
 
 class ToolTimeout(TimeoutError):
-    """call_with_timeout gave up waiting: the attempt used its whole time budget (not a TimeoutError the tool
-    raised itself)."""
+    """The loop gave up waiting for a tool attempt (asyncio.wait_for): the attempt used its whole time budget
+    (not a TimeoutError the tool raised itself)."""
 
 
-def call_with_timeout(fn, args, timeout: float):
-    """Run fn(args) in a thread; raise ToolTimeout if it takes longer than `timeout` seconds.
+class _Raised(Exception):
+    """Carries an exception the tool itself raised through asyncio.wait_for, so a TimeoutError of the tool is
+    not taken for the loop's own timeout."""
 
-    The thread is a daemon and is not killed: a hung tool keeps running in the background, but the agent goes on.
-    Its late result is dropped; anything visible to the model (e.g. [Sn] labels) is made after the return, in
-    the caller's thread (meta["finalize"]), so an abandoned attempt changes nothing the model sees."""
-    box = {}
+    def __init__(self, error: BaseException):
+        super().__init__(error)
+        self.error = error
 
-    def target():
-        try:
-            box["result"] = fn(args)
-        except Exception as e:          # noqa: BLE001 - handed to the caller
-            box["error"] = e
 
-    t = threading.Thread(target=target, daemon=True)
-    t.start()
-    t.join(timeout)
-    if t.is_alive():
-        raise ToolTimeout(f"no result after {timeout} s")
-    if "error" in box:
-        raise box["error"]
-    return box["result"]
+async def _attempt(tool, args):
+    afn = tool.meta.get("afn")
+    try:
+        if afn is not None:                     # an async tool (MCP): awaited on this loop, no thread
+            return await afn(args)
+        loop = asyncio.get_running_loop()
+        ctx = contextvars.copy_context()        # trace id etc. reach the worker thread
+        return await loop.run_in_executor(TOOL_EXECUTOR, ctx.run, tool.fn, args)
+    except Exception as e:                      # noqa: BLE001 - handed to the caller unchanged
+        raise _Raised(e) from None
+
+
+async def run_tool(tool, args, timeout: float):
+    """One attempt of tool(args); raise ToolTimeout if it takes longer than `timeout` seconds.
+
+    A thread is not killed: a hung tool keeps running in TOOL_EXECUTOR, but the agent goes on. Its late result
+    is dropped; anything visible to the model (e.g. [Sn] labels) is made after the return, in the loop
+    (meta["finalize"]), so an abandoned attempt changes nothing the model sees."""
+    try:
+        return await asyncio.wait_for(_attempt(tool, args), timeout)
+    except _Raised as r:
+        raise r.error from None
+    except TimeoutError:
+        raise ToolTimeout(f"no result after {timeout} s") from None
 
 
 def no_guard(name: str, args: dict) -> str | None:
@@ -216,7 +242,7 @@ def backoff(n: int, retry: dict, error: Exception) -> float:
     return max(sleep, after) if after is not None else sleep
 
 
-def run_with_retries(name: str, tool, args, timeout: float, deadline: float, retry: dict):
+async def arun_with_retries(name: str, tool, args, timeout: float, deadline: float, retry: dict):
     """Attempts of one tool call -> (result, None, attempts) or (None, error record, attempts)."""
     attempts = []
     max_attempts = max(1, int(retry["max_attempts"])) if retryable(tool) else 1
@@ -228,7 +254,7 @@ def run_with_retries(name: str, tool, args, timeout: float, deadline: float, ret
         budget = min(timeout, left)
         a0 = time.perf_counter()
         try:
-            result = call_with_timeout(tool.fn, args, budget)
+            result = await run_tool(tool, args, budget)
         except Exception as e:                          # noqa: BLE001 - every error becomes a record
             attempt = {"n": n, "error": f"{type(e).__name__}: {e}", "ms": round((time.perf_counter() - a0) * 1000),
                        "sleep_s": None}
@@ -255,7 +281,7 @@ def run_with_retries(name: str, tool, args, timeout: float, deadline: float, ret
             attempt["sleep_s"] = "no time left"
             break
         attempt["sleep_s"] = round(sleep, 3)
-        time.sleep(sleep)
+        await asyncio.sleep(sleep)
     last = attempts[-1]["error"]
     if tool.meta.get("side_effect"):                # an idempotent write, or any write cut by the request
         # deadline (its thread is not killed): the effect may have happened
@@ -296,8 +322,24 @@ def failure(name: str, tool, err: Exception, timeout: float, attempts: list) -> 
                   attempts=attempts)
 
 
-def execute(name: str, raw_args: str, registry: Registry, guard=no_guard, timeout: float = 10,
-            retry: dict | None = None, deadline: float | None = None) -> dict:
+def _sync(coro):
+    """Run an arun_* coroutine to the end outside an event loop (HW3 tests); inside a running loop refuse."""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coro)
+    name = coro.__name__
+    coro.close()                                # never awaited: no "coroutine was never awaited" warning
+    raise RuntimeError(f"{name[1:]}() called inside a running event loop: use await arun_* ({name})")
+
+
+def execute(*args, **kw) -> dict:
+    """Sync shim of aexecute (outside an event loop only)."""
+    return _sync(aexecute(*args, **kw))
+
+
+async def aexecute(name: str, raw_args: str, registry: Registry, guard=no_guard, timeout: float = 10,
+                   retry: dict | None = None, deadline: float | None = None) -> dict:
     """Run one tool call; never raises. Returns {result: text for the model, status: ok | error | blocked,
     error_kind (see ERROR_KINDS), error_detail: Pydantic errors for bad_args / schema, the attempts for
     unavailable, else None; attempts: one entry per attempt of the tool function}.
@@ -342,7 +384,7 @@ def execute(name: str, raw_args: str, registry: Registry, guard=no_guard, timeou
                      status="blocked")
         return {**rec, "guard": "no_guard"}
     try:
-        verdict = guard(name, args.model_dump(mode="json"))
+        verdict = await asyncio.to_thread(guard, name, args.model_dump(mode="json"))   # may block on stdin
     except Exception as e:                      # noqa: BLE001 - fail closed: a broken guard never lets a call through
         rec = record(f"NOT DONE: {name} was not run: the safety check failed ({type(e).__name__}). Do not retry; "
                      f"tell the user the action could not be checked and was not done.", "blocked", status="blocked")
@@ -356,11 +398,11 @@ def execute(name: str, raw_args: str, registry: Registry, guard=no_guard, timeou
             deadline += wait_s                  # a person's thinking time is not the request's working time
     elif verdict:
         return record(verdict, "blocked", status="blocked")
-    rec = run_checked(name, tool, args, timeout, retry, deadline)
+    rec = await arun_checked(name, tool, args, timeout, retry, deadline)
     return {**rec, "guard": outcome, "wait_s": wait_s} if outcome else rec
 
 
-def run_checked(name: str, tool, args, timeout: float, retry: dict | None, deadline: float | None) -> dict:
+async def arun_checked(name: str, tool, args, timeout: float, retry: dict | None, deadline: float | None) -> dict:
     """Steps 5-6 of execute: the allowed call with its time limit and retries, then the output contract."""
     # 5. Run it with a time limit; any exception becomes text, the agent never crashes.
     if timeout <= 0:
@@ -368,7 +410,7 @@ def run_checked(name: str, tool, args, timeout: float, retry: dict | None, deadl
                       "timeout")
     retry = {**NO_RETRY, **(retry or {})}
     deadline = deadline if deadline is not None else float("inf")
-    result, error, attempts = run_with_retries(name, tool, args, timeout, deadline, retry)
+    result, error, attempts = await arun_with_retries(name, tool, args, timeout, deadline, retry)
     if error:
         return error
     # 6. Does the result keep the tool's output contract? A renamed or missing field is an error, not a None.
@@ -522,8 +564,13 @@ def code_answer(trace: dict, registry: Registry, reason: str) -> str:
             + "\nНе проверено: всё, чего нет в этом списке; на вопрос целиком ответа нет.")
 
 
-def final_answer(llm, trace: dict, registry: Registry, system: str, reason: str, final: dict,
-                 deadline: float | None = None) -> None:
+def final_answer(*args, **kw) -> None:
+    """Sync shim of afinal_answer (outside an event loop only)."""
+    return _sync(afinal_answer(*args, **kw))
+
+
+async def afinal_answer(llm, trace: dict, registry: Registry, system: str, reason: str, final: dict,
+                        deadline: float | None = None) -> None:
     """After a stop: one model call WITHOUT tools for a partial answer, its cost in trace["final_call"] and in
     the totals; if the call is not possible or fails, the answer is built in code. Sets answer and partial.
     deadline: the request's (time.perf_counter()); the call gets only the time left, none left = skipped.
@@ -543,7 +590,7 @@ def final_answer(llm, trace: dict, registry: Registry, system: str, reason: str,
         msgs = [{"role": "system", "content": system}, {"role": "user", "content": trace["question"]},
                 {"role": "user", "content": prompt}]
         try:
-            reply = llm.chat(msgs, None, max_tokens=final["max_output_tokens"], deadline=deadline)
+            reply = await llm.achat(msgs, None, max_tokens=final["max_output_tokens"], deadline=deadline)
         except Exception as e:                                  # noqa: BLE001 - fall back to the code answer
             trace["final_call"] = {"status": "error", "error": f"{type(e).__name__}: {e}",
                                    "ms": round((time.perf_counter() - t0) * 1000)}
@@ -562,15 +609,20 @@ def final_answer(llm, trace: dict, registry: Registry, system: str, reason: str,
 
 # ---------------------------------------------------------------- the agent loop (starter TODO 3)
 
-def run_agent(llm, question: str, registry: Registry, specs: list[dict], system: str, limits: dict,
-              guard=no_guard, tool_timeout: float = 10, final: dict | None = None,
-              chars_per_token: float = CHARS_PER_TOKEN, retry: dict | None = None,
-              history: list[dict] | None = None, past_sources: list[str] | None = None,
-              past_user: list[str] | None = None) -> dict:
+def run_agent(*args, **kw) -> dict:
+    """Sync shim of arun_agent (outside an event loop only)."""
+    return _sync(arun_agent(*args, **kw))
+
+
+async def arun_agent(llm, question: str, registry: Registry, specs: list[dict], system: str, limits: dict,
+                     guard=no_guard, tool_timeout: float = 10, final: dict | None = None,
+                     chars_per_token: float = CHARS_PER_TOKEN, retry: dict | None = None,
+                     history: list[dict] | None = None, past_sources: list[str] | None = None,
+                     past_user: list[str] | None = None) -> dict:
     """One question -> trace with question, answer, stop, partial, answer_source (model | final_call | code),
     final_call, steps, tool_calls, tokens, usd (final call included), seconds, limits and messages.
 
-    `llm` needs .chat(messages, specs, max_tokens=None) -> Reply (agent.llm.LLM or a fake); if it has
+    `llm` needs async .achat(messages, specs, max_tokens=None, deadline=None) -> Reply (agent.llm.LLM or a fake); if it has
     .usd(tokens_in, tokens_out) and .max_output_tokens, the $ forecast of the next call is checked too.
     limits: max_steps, max_tokens, max_usd, max_seconds, max_repeats (config.yaml agent.limits).
     final: the partial-answer call (config.yaml agent.final_call), FINAL_DEFAULTS when None.
@@ -621,7 +673,7 @@ def run_agent(llm, question: str, registry: Registry, specs: list[dict], system:
 
         s0 = time.perf_counter()
         try:                                                    # 1. the model decides: answer or call tools
-            reply = llm.chat(messages, specs, deadline=deadline())
+            reply = await llm.achat(messages, specs, deadline=deadline())
         except Exception as e:                                  # noqa: BLE001 - after the client's retries
             if isinstance(e, OutOfTime) or time.perf_counter() >= deadline():
                 trace["stop"] = (f"max_seconds: the model call was cut by the request deadline "
@@ -666,8 +718,8 @@ def run_agent(llm, question: str, registry: Registry, specs: list[dict], system:
                              f"same arguments: change them or write the answer. One more repeat stops the work.",
                              "repeat")
             else:                                               # a tool (and its retries) may not outlive
-                rec = execute(c.name, c.arguments, registry, guard, tool_timeout,  # the whole request
-                              retry=retry, deadline=deadline())
+                rec = await aexecute(c.name, c.arguments, registry, guard, tool_timeout,  # the whole request
+                                     retry=retry, deadline=deadline())
             trace["confirm_wait_s"] = round(trace["confirm_wait_s"] + (rec.get("wait_s") or 0.0), 3)
             trace["tool_calls"].append({"step": step, "id": c.id, "name": c.name, "args": c.arguments,
                                         "args_norm": key, **rec, "ms": round((time.perf_counter() - c0) * 1000),
@@ -679,7 +731,7 @@ def run_agent(llm, question: str, registry: Registry, specs: list[dict], system:
             messages.append({"role": "tool", "tool_call_id": c.id, "content": rec["result"]})
 
     if trace["stop"] != "answer":                               # a limit or the model failed: partial answer
-        final_answer(llm, trace, registry, system, trace["stop"], final, deadline=deadline())
+        await afinal_answer(llm, trace, registry, system, trace["stop"], final, deadline=deadline())
     trace["mcp_calls"] = sum(1 for c in trace["tool_calls"] if c["mcp"])
     trace["citations"] = check_answer(trace, past_sources, past_user)
     trace["unverified_numbers"] = trace["citations"]["unverified"] if trace["citations"] else None
@@ -744,13 +796,18 @@ def memory_prompt(session, system: str, chars_per_token: float, max_tokens: int 
     return (f"{system}\n\n{block}" if block else system), info
 
 
-def run_turn(session, llm, text: str, registry: Registry, specs: list[dict], system: str, limits: dict,
-             guard=no_guard, history_max_tokens: int | None = HISTORY_MAX_TOKENS,
-             history_summary_chars: int | None = None, memory_max_tokens: int | None = None, **kw) -> dict:
+def run_turn(*args, **kw) -> dict:
+    """Sync shim of arun_turn (outside an event loop only); looks arun_turn up at call time (monkeypatchable)."""
+    return _sync(arun_turn(*args, **kw))
+
+
+async def arun_turn(session, llm, text: str, registry: Registry, specs: list[dict], system: str, limits: dict,
+                    guard=no_guard, history_max_tokens: int | None = HISTORY_MAX_TOKENS,
+                    history_summary_chars: int | None = None, memory_max_tokens: int | None = None, **kw) -> dict:
     """One user message of a multi-turn conversation (agent.session.Session): a new user_turn_id, the earlier
     turns as history (user messages and final answers only, the newest whole turns within history_max_tokens;
     None = no cap), then the question and the answer kept in the session for the next turn and the taint
-    check. kw as in run_agent. The guard must be bound to the same session (agent.guard.Guard).
+    check. kw as in arun_agent. The guard must be bound to the same session (agent.guard.Guard).
     trace["history"] = {turns_kept, turns_dropped, summarized_turns, est_tokens}: what the cap left of the
     earlier turns; history_summary_chars (config agent.history_summary_max_chars) turns on the note with the
     dropped questions (agent.session.history_summary).
@@ -766,8 +823,8 @@ def run_turn(session, llm, text: str, registry: Registry, specs: list[dict], sys
     if session.memory is not None:
         system, memory_info = memory_prompt(session, system, cpt, memory_max_tokens)
     session.start_turn(text)
-    trace = run_agent(llm, text, registry, specs, system, limits, guard=guard, history=history,
-                      past_sources=past, past_user=past_user, **kw)
+    trace = await arun_agent(llm, text, registry, specs, system, limits, guard=guard, history=history,
+                             past_sources=past, past_user=past_user, **kw)
     trace["history"] = info
     trace["memory"] = memory_info
     session.end_turn(trace)
