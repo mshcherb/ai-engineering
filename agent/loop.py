@@ -726,7 +726,7 @@ async def arun_agent(llm, question: str, registry: Registry, specs: list[dict], 
     sent to the model (run_turn passes the session's tool results). past_user: the user's messages of the
     earlier turns (run_turn passes session.user_messages): sources of the numbers check too.
     trace["side_effect_attempts"]: every call of a side-effect tool, blocked ones included, with its outcome
-    (agent.guard: read_only, blocked_taint, blocked_source, declined, declined_before, confirmed,
+    (agent.guard: read_only, blocked_taint, blocked_source, declined, declined_before, pending (API), confirmed,
     confirmed_before, auto, no_guard; blocked_missing, bad_args, repeat before the guard; deadline = the
     reply with the call came after the request deadline, nothing was run).
     Time a person spends answering a confirmation is not counted against max_seconds (trace["confirm_wait_s"]):

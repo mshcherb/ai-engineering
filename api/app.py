@@ -149,10 +149,11 @@ def create_app(settings=None) -> FastAPI:
         log.exception("unhandled error (trace_id %s)", trace_id_of(request))
         return error_response(request, 500, "internal_error", "internal error")
 
-    from api.routes import ask, jobs, ops
+    from api.routes import actions, ask, jobs, ops
     app.include_router(ops.router)
     app.include_router(ask.router)
     app.include_router(jobs.router)
+    app.include_router(actions.router)
     return app
 
 

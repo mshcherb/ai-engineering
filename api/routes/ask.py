@@ -33,6 +33,7 @@ from redis.exceptions import RedisError
 from api.cache import ResponseCache
 from api.deps import ApiError, get_llm, get_redis, get_service, get_settings, require_key
 from api.limits import Limiter
+from api.pending import PendingStore
 from api.schemas import AskRequest, AskResponse, to_response
 from api.sessions import SessionStore
 
@@ -48,6 +49,11 @@ SSE_HEADERS = {"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
 def precheck(body: AskRequest, request: Request, settings) -> None:
     """The route's own check before the service: runtime readiness (503, a generic reason only). Length, limits
     and session ownership are AgentService.admit's (one admission path for every endpoint)."""
+    precheck_ready(request, settings)
+
+
+def precheck_ready(request: Request, settings) -> None:
+    """503 not_ready while the runtime warms up or after its start failed (a generic reason only)."""
     ready, why = request.app.state.runtime.status()
     if not ready:
         raise ApiError(503, "not_ready", f"the service is not ready ({why})",
@@ -57,7 +63,8 @@ def precheck(body: AskRequest, request: Request, settings) -> None:
 def stores(rds, settings) -> dict:
     return dict(store=SessionStore(rds, settings.session.ttl_s, settings.session.lock_ttl_ms),
                 limiter=Limiter(rds, settings),
-                cache=ResponseCache(rds, settings.cache.ttl_s, settings.cache.stale_ttl_s))
+                cache=ResponseCache(rds, settings.cache.ttl_s, settings.cache.stale_ttl_s),
+                pending=PendingStore(rds))
 
 
 @router.post("/v1/ask", response_model=AskResponse)

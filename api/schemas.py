@@ -9,7 +9,7 @@ AskResponse.stop is the stop CODE only (the text before the first ":", e.g. "max
 its numbers stays in the trace and the log."""
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StrictStr, field_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictStr, field_validator
 
 SESSION_ID_PATTERN = r"^[0-9a-f]{32}$"     # = api.sessions.SESSION_ID_RE (uuid4 hex); anything else is a 422
 QUESTION_MAX_CHARS = 20000                 # static cap; the configurable (smaller) one is api.max_question_chars
@@ -42,6 +42,15 @@ class Usage(Strict):
     usd_real: float | None = None   # usage.cost reported by the provider, None when absent
 
 
+class PendingAction(Strict):
+    """A side effect that waits for the person (B4, D5): confirm or decline it with
+    POST /v1/actions/{action_id}/confirm {"approve": true | false} and the same API key, within expires_in_s."""
+    action_id: str
+    tool: str
+    args: dict                      # the tool's arguments, PII masked
+    expires_in_s: int
+
+
 class AskResponse(Strict):
     answer: str
     session_id: str
@@ -51,6 +60,22 @@ class AskResponse(Strict):
     partial: bool = False
     check_note: str = ""            # note of the numbers / citations check ("" = all fine)
     usage: Usage
+    pending_action: PendingAction | None = None         # the (first) action waiting for confirmation
+    pending_actions: list[PendingAction] = Field(default_factory=list)  # all of them (several distinct calls)
+
+
+class ConfirmRequest(Strict):
+    approve: StrictBool = Field(description="true = do the action, false = decline it")
+
+
+class ConfirmResponse(Strict):
+    action_id: str
+    status: Literal["done", "declined"]
+    tool: str
+    args: dict                      # PII masked
+    result: dict | None = None      # the tool's result (status "done")
+    session_id: str
+    trace_id: str
 
 
 class ErrorBody(Strict):
@@ -74,7 +99,8 @@ def to_response(trace: dict, trace_id: str) -> AskResponse:
         partial=bool(trace.get("partial")), check_note=trace.get("check_note") or "",
         usage=Usage(steps=len(trace.get("steps") or []), tokens_in=trace.get("tokens_in", 0),
                     tokens_out=trace.get("tokens_out", 0), cached_tokens=trace.get("cached_tokens", 0),
-                    usd=trace.get("usd", 0.0), usd_real=trace.get("usd_real")))
+                    usd=trace.get("usd", 0.0), usd_real=trace.get("usd_real")),
+        pending_action=(trace.get("pending") or [None])[0], pending_actions=trace.get("pending") or [])
 
 
 class JobAccepted(Strict):

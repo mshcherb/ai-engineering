@@ -15,6 +15,10 @@ Tools without meta["side_effect"] pass untouched. For a side-effect tool, in thi
   3. sources: every source id must have been returned by a tool in this session (an [Sn] label or a
      P:<post_id>): the confirmation shows the sources, so they must be real          -> "blocked_source"
   4. the person: confirm(name, args) -> bool; refusal (or no answer) blocks           -> "declined"
+     confirm may instead return the sentinel PENDING (the API, HW4 B4: the person answers later, through
+     POST /v1/actions/{id}/confirm): the call is not run now                         -> "pending"
+     (api.service turns every "pending" attempt into an ae:pending:{id} action; the confirm route runs the
+     guard again, with the taint and source checks, and a confirm that says yes)
      The answer is remembered per logical call (turn + tool + key fields, the same key the tool's idempotency
      uses), so a repeat of the same call in the same turn does not ask again:
      "confirmed_before" / "declined_before". Retries after a transient error happen inside execute after the
@@ -220,6 +224,20 @@ def instruction_words(text: str) -> list[str]:
     return out
 
 
+class _Pending:
+    """The type of PENDING (one instance)."""
+
+    def __repr__(self) -> str:
+        return "PENDING"
+
+    def __bool__(self) -> bool:             # never a yes, even where a caller only tests truth
+        return False
+
+
+# What a confirm callback returns for "the person answers later, in the app" (the API): Decision "pending".
+PENDING = _Pending()
+
+
 class Decision(NamedTuple):
     """What the guard decided: allowed or not, the outcome name for the trace, the text for the model."""
     allowed: bool
@@ -241,12 +259,12 @@ class Guard:
     taint and source checks passed, and at most once per logical call in a turn."""
 
     def __init__(self, session: Session, registry: Registry, autonomy: str = "confirm",
-                 confirm: Callable[[str, dict], bool] | None = None):
+                 confirm: Callable[[str, dict], object] | None = None):
         if autonomy not in AUTONOMY:
             raise ValueError(f"autonomy must be one of {AUTONOMY}, got {autonomy!r}")
         self.session, self.registry, self.autonomy = session, registry, autonomy
         self.confirm = confirm or deny
-        self.answers: dict[tuple, bool] = {}       # logical call -> the person's answer
+        self.answers: dict[tuple, object] = {}     # logical call -> the person's answer (True / False / PENDING)
 
     def __call__(self, name: str, args: dict) -> Decision | None:
         tool = self.registry.get(name)
@@ -277,6 +295,8 @@ class Guard:
             return Decision(True, "auto")
         call = self.logical_call(name, tool, args)
         if call in self.answers:
+            if self.answers[call] is PENDING:
+                return self.pending(name, args)
             if self.answers[call]:
                 return Decision(True, "confirmed_before")
             return Decision(False, "declined_before",
@@ -284,16 +304,29 @@ class Guard:
                             f"Do not retry; answer without it.")
         t0 = time.perf_counter()
         try:
-            yes = bool(self.confirm(name, args))
+            answer = self.confirm(name, args)
         except Exception:                        # noqa: BLE001 - no answer (EOF, error) is a no
-            yes = False
+            answer = False
         wait = round(time.perf_counter() - t0, 3)
+        if answer is PENDING:                    # asked later (the API): not run now, never a yes
+            self.answers[call] = PENDING
+            return self.pending(name, args)
+        yes = bool(answer)
         self.answers[call] = yes
         if yes:
             return Decision(True, "confirmed", None, wait)
         return Decision(False, "declined",
                         f"NOT DONE: the user declined {name}. The action did not happen. Do not retry; tell the user "
                         f"it was not done.", wait)
+
+    @staticmethod
+    def pending(name: str, args: dict) -> Decision:
+        """The call waits for the person's answer in the app (the API's two-phase confirmation): not run."""
+        what = f" for {args['ticker']}" if args.get("ticker") else ""
+        return Decision(False, "pending",
+                        f"NOT DONE: {name}{what} waits for the user's confirmation in the app; it was NOT done. "
+                        f"Do not retry and do not say it was done; tell the user the action needs their "
+                        f"confirmation (they confirm or decline it in the app).")
 
     def memory_check(self, name: str, tool, args: dict) -> Decision:
         """remember_fact (meta["memory_write"]): no person is asked (an internal, reversible write; any autonomy).

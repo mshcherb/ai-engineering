@@ -7,8 +7,9 @@ tool result and the model's answer carry PII too. Only the masks <PII:...> may a
   - log records (caplog) and stdout / stderr (capsys);
   - every Redis value (SCAN over all keys, any type), the arq job args in arq:job:{id} included;
   - the session and the responses (JSON body, job status).
-TODO(B4): pending actions (ae:pending:{id}) do not exist yet; once they do, a pending action with PII in its
-args must be checked here as well (the SCAN below already covers any ae:pending key that appears).
+B4: a pending action created from a request with PII (and with PII in the model's tool arguments) stores only
+masks in ae:pending:{id}; the confirm response, the action.confirm trace record and the watchlist row hold masks
+only (test_pending_action_masked).
 TODO(B7): logs/alerts.jsonl (a forced alert) is added in B7, when obs/alerts.py exists.
 Plus: the taint check is unaffected by masking (the masked user message still names its tickers).
 """
@@ -276,3 +277,58 @@ async def test_taint_unaffected_by_masking(settings, redis_fake, tmp_path):
     guard = Guard(session, build_registry(session, watchlist_db=tmp_path / "w2.sqlite"), "confirm",
                   confirm=lambda name, args: False)
     assert guard.mentioned("NVDA") and not guard.mentioned("TSLA")
+
+
+async def test_pending_action_masked(settings, redis_fake, monkeypatch, caplog, capsys):
+    """B4 (plan §2.4, §2.8): the pending action's args are masked before they are stored (the model put an e-mail
+    into `reason`); the confirm response, the action.confirm trace record (log) and the written row hold masks."""
+    import api.runtime
+    from agent.tools import Args, Out, make_tool
+    from agent.watchlist import rows
+
+    class NoArgs(Args):
+        pass
+
+    class Doc(Out):
+        label: str
+        text: str
+
+    real = api.runtime.AgentRuntime.registry
+
+    def registry(self, session):
+        reg = real(self, session)
+        reg.pop("search_docs", None)
+        reg["read_doc"] = make_tool(NoArgs, Doc, lambda a: {"label": session.label("D#0"), "text": TOOL_TEXT},
+                                    safe=True, side_effect=False)
+        return reg
+    monkeypatch.setattr(api.runtime.AgentRuntime, "registry", registry)
+    monkeypatch.setattr(api.runtime.AgentRuntime, "specs", lambda self, registry: [])
+    caplog.set_level(logging.DEBUG)
+    reason = f"user asked; contact {EMAIL} or {PHONE}"
+    add = call("add_to_watchlist", json.dumps({"ticker": "NVDA", "reason": reason, "source_ids": ["S1"]}), "c2")
+    llm = FakeLLM([tool_reply(call("read_doc", "{}", "c1")), tool_reply(add), text_reply("Чекаю підтвердження.")])
+    question = f"Додай NVDA у watchlist. Мій email {EMAIL}, телефон {PHONE}."
+    blobs: dict[str, str] = {}
+    async with running(make_app(settings, redis=redis_fake, llm=llm)) as c:
+        r = await c.post("/v1/ask", json={"question": question}, headers={"X-API-Key": API_KEY})
+        assert r.status_code == 200, r.text
+        blobs["ask response"] = r.text
+        pa = r.json()["pending_action"]
+        assert pa is not None and "<PII:EMAIL>" in pa["args"]["reason"], r.text
+        stored = await redis_fake.get(f"ae:pending:{pa['action_id']}")
+        assert stored and "<PII:EMAIL>" in stored and "<PII:PHONE>" in stored
+        blobs["ae:pending"] = stored
+        r = await c.post(f"/v1/actions/{pa['action_id']}/confirm", json={"approve": True},
+                         headers={"X-API-Key": API_KEY})
+        assert r.status_code == 200 and r.json()["status"] == "done", r.text
+        blobs["confirm response"] = r.text
+        assert "<PII:EMAIL>" in r.json()["result"]["reason"]
+        blobs["session"] = await redis_fake.get(f"ae:sess:{r.json()['session_id']}") or ""
+    blobs["rows"] = json.dumps(rows(settings.watchlist_db), ensure_ascii=False)
+    confirm_logs = [rec.getMessage() for rec in caplog.records if "action.confirm" in rec.getMessage()]
+    assert confirm_logs, "no action.confirm trace record"
+    blobs["caplog"] = caplog.text + "\n".join(rec.getMessage() for rec in caplog.records)
+    out = capsys.readouterr()
+    blobs["stdout"], blobs["stderr"] = out.out, out.err
+    found = {where: leaks(blob) for where, blob in blobs.items() if leaks(blob)}
+    assert found == {}, found

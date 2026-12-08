@@ -36,19 +36,27 @@ document with an embedded instruction in the model's copy; trace["guardrails"]["
 effects stay guarded in code (taint check, the person's yes).
 Fencing (review F13): a loaded session is saved with its lock token (SessionStore.save(token=...)); a turn that
 outlived its lock does not overwrite the session -> 409 session_busy (the turn is still charged).
+Pending actions (3b B4, plan §2.4, D5): with a pending store (api.pending.PendingStore) and a session store, the
+guard's confirm answers agent.guard.PENDING: a side-effect call that passes the taint and source checks is not run
+(outcome "pending"); after the session is saved, every distinct pending call becomes ae:pending:{id} (args masked)
+and trace["pending"] = [PendingAction fields] -> AskResponse.pending_action(s). Such a turn is never cached
+(uncacheable_reason: side effect). Without a store (a throwaway session) the guard declines as before. confirm()
+is the second phase (POST /v1/actions/{id}/confirm).
 Later steps slot in here, in this order (plan §1.2): input guardrails (before the limits, in admit), SSE hooks
 on_event / on_delta (A10: handle = prepare + run; the SSE route runs them apart), FallbackLLM, output guardrails,
-pending actions, trace emit and metrics (3b).
+trace emit and metrics (3b).
 """
 import asyncio
+import json
 import logging
 import os
+import time
 from dataclasses import dataclass
 from typing import Any, NamedTuple
 
 import api.cache
-from agent.guard import Guard
-from agent.loop import arun_turn
+from agent.guard import PENDING, Guard
+from agent.loop import aexecute, arun_turn
 from api.deps import ApiError
 from api.schemas import AskResponse, to_response
 from api.sessions import SessionRecord
@@ -58,6 +66,9 @@ log = logging.getLogger("api.service")
 SESSION_NOT_FOUND = "session not found"
 SESSION_BUSY = "the session is answering another question; retry when it is done"
 SESSION_LOST = "the session was taken over by another request during this turn; this turn was not saved"
+ACTION_NOT_FOUND = "action not found"
+ACTION_BLOCKED = "the action no longer passes the safety checks; it was not done"
+ACTION_FAILED = "the action could not be done now; retry later"
 FAILED_TOOL_KINDS = {"timeout", "unavailable", "schema", "exception"}
 # fields of a cached response that belong to the request, not to the answer: set anew on every hit
 REQUEST_FIELDS = ("session_id", "trace_id", "user_turn_id")
@@ -109,6 +120,7 @@ class PreparedTurn:
     cache_label: str = "bypass"                 # X-Cache: hit | miss | bypass
     hit: dict | None = None
     pii: dict | None = None                     # {type: count} masked in the question (admit, or masks it holds)
+    pending: Any = None                         # api.pending.PendingStore: side effects wait for the person
 
     @property
     def session_id(self) -> str | None:
@@ -127,7 +139,7 @@ class AgentService:
 
     async def handle(self, question: str, key_id: str, trace_id: str, llm, store=None,
                      session_id: str | None = None, limiter=None, cache=None, no_cache: bool = False,
-                     hooks: dict | None = None) -> dict:
+                     hooks: dict | None = None, pending=None) -> dict:
         """One user turn -> the HW3 trace (answer, stop, usage, ...) with session_id / user_turn_id.
         store: api.sessions.SessionStore (None = a throwaway session, nothing kept; session_id must be None then).
         limiter: api.limits.Limiter (None = no rate limit / budget, e.g. unit tests of the turn itself).
@@ -135,10 +147,10 @@ class AgentService:
         a hit is {"cache": "hit", "response": AskResponse fields} (no turn ran).
         hooks: on_event / on_delta for the turn (agent.loop.arun_agent; the SSE route), None = none.
         = prepare() then run(): the SSE route calls the two apart, so its refusals come before the stream.
-        The guard has no person to ask yet: under autonomy "confirm" a side effect is declined (pending/confirm
-        through the API comes in 3b); "read_only" refuses it outright."""
+        pending: api.pending.PendingStore. With it (and a store) a side effect under autonomy "confirm" becomes a
+        pending action (B4); without it the guard declines it; "read_only" refuses it outright."""
         turn = await self.prepare(question, key_id, trace_id, store=store, session_id=session_id,
-                                  limiter=limiter, cache=cache, no_cache=no_cache)
+                                  limiter=limiter, cache=cache, no_cache=no_cache, pending=pending)
         if turn.hit is not None:
             return turn.hit
         return await self.run(turn, llm, hooks=hooks)
@@ -173,14 +185,15 @@ class AgentService:
         return Admitted(masked, counts)
 
     async def prepare(self, question: str, key_id: str, trace_id: str, store=None, session_id: str | None = None,
-                      limiter=None, cache=None, no_cache: bool = False) -> PreparedTurn:
+                      limiter=None, cache=None, no_cache: bool = False, pending=None) -> PreparedTurn:
         """Everything before the model: admit() (length 422, PII mask, limits 429, ownership 404), cache lookup (a
         hit is answered here: its new session is saved), the session (new; or loaded and locked 409). From admit()
         on only the masked question is used."""
         rt = self.runtime
         question, counts = await self.admit(question, key_id, session_id, limiter=limiter, store=store)
         turn = PreparedTurn(question, key_id, trace_id, store=store, limiter=limiter,
-                            pii=counts or pii.masks_in(question))       # a job's question comes masked already
+                            pii=counts or pii.masks_in(question),       # a job's question comes masked already
+                            pending=pending if store is not None else None)
         if session_id is None:
             parts = await self._cache_parts(question, key_id, store, cache, no_cache)
             if parts is not None:
@@ -219,12 +232,13 @@ class AgentService:
         live: dict = {}                     # live["trace"]: the turn's running totals (agent.loop arun_agent)
         try:
             trace = await self._turn(turn.session, turn.question, turn.trace_id, llm, hooks, live=live,
-                                     pii_in=turn.pii)
+                                     pii_in=turn.pii, ask_later=turn.pending is not None)
             trace["cache"] = turn.cache_label
             if trace_extra:
                 trace.update(trace_extra)
             await self._after_turn(turn.store, turn.session, trace, cache=turn.cache, parts=turn.parts,
                                    token=turn.lock_token)
+            await self._pending(turn, trace)
             return trace
         finally:
             try:
@@ -232,6 +246,101 @@ class AgentService:
                     await turn.limiter.charge(turn.key_id, live.get("trace") or {})
             finally:
                 await self.release(turn)
+
+    @staticmethod
+    async def _pending(turn: PreparedTurn, trace: dict) -> None:
+        """After the session is saved: one ae:pending:{id} per distinct pending call of the turn (tool + ticker / args)
+        -> trace["pending"] = [PendingAction fields]. Not after llm_error (the turn was not saved)."""
+        if turn.pending is None or str(trace.get("stop") or "").startswith("llm_error"):
+            return
+        seen, out = set(), []
+        for a in trace.get("side_effect_attempts") or []:
+            if a.get("outcome") != "pending" or not isinstance(a.get("args"), dict):
+                continue
+            ident = (a["name"], json.dumps(a["args"], sort_keys=True, ensure_ascii=False))
+            if ident in seen:
+                continue
+            seen.add(ident)
+            rec = await turn.pending.create(turn.key_id, turn.session.session_id, trace["user_turn_id"], a["name"],
+                                            a["args"])
+            out.append({"action_id": rec["action_id"], "tool": rec["tool"], "args": rec["args"],
+                        "expires_in_s": turn.pending.expires_in_s(rec)})
+        if out:
+            trace["pending"] = out
+
+    async def confirm(self, action_id: str, approve: bool, key_id: str, trace_id: str, store, pending) -> dict:
+        """The second phase of a side effect (plan §2.4, D5): POST /v1/actions/{id}/confirm -> ConfirmResponse fields.
+          1. take the action (GET + GETDEL): another key's, expired, used or unknown id -> 404 not_found;
+          2. lock its session (busy -> 409 session_busy, the action is put back for a retry); the session is
+             loaded fresh under the lock (gone -> 404);
+          3. approve=false -> a decline note in the history, nothing runs;
+          4. approve=true -> agent.guard.Guard with a confirm that says yes, the session's user_turn_id set to the
+             action's turn (the idempotency key of the write), agent.loop.aexecute: the guard re-checks autonomy,
+             taint and sources -> 409 action_blocked when they fail (the action is used up); a tool error ->
+             503 action_failed (the action is put back: the write is idempotent, a retry is safe);
+          5. the result as a note in the history (session saved, fenced by the lock), and one action.confirm trace
+             record (log; obs.trace in B5). The session's own turn counter is not changed."""
+        rt = self.runtime
+        t0 = time.perf_counter()
+        rec = await pending.take(action_id, key_id)
+        if rec is None:
+            raise ApiError(404, "not_found", ACTION_NOT_FOUND)
+        sid, tool_name, args = rec["session_id"], rec["tool"], rec["args"]
+        token = await store.lock(sid)
+        if token is None:
+            await pending.put_back(rec)
+            raise ApiError(409, "session_busy", SESSION_BUSY)
+        outcome, result = "declined", None
+        try:
+            session = await store.load(sid, key_id, memory=rt.memory, today=rt.today)
+            if session is None:
+                outcome = "no_session"
+                raise ApiError(404, "not_found", ACTION_NOT_FOUND)
+            what = f"{tool_name}" + (f" (ticker {args['ticker']})" if args.get("ticker") else "")
+            if not approve:
+                note = f"[The user declined the pending action {what}; it was NOT done.]"
+            else:
+                registry = rt.registry(session)
+                tool = registry.get(tool_name)
+                if tool is None or not tool.meta.get("side_effect"):
+                    outcome = "not_an_action"
+                    raise ApiError(409, "action_blocked", ACTION_BLOCKED)
+                guard = Guard(session, registry, rt.settings.autonomy, confirm=lambda *_: True)
+                own_turn, session.user_turn_id = session.user_turn_id, rec["turn"]
+                try:
+                    r = await aexecute(tool_name, json.dumps(args, ensure_ascii=False), registry, guard=guard,
+                                       timeout=rt.acfg["tool_timeout_s"], retry=rt.acfg.get("retries"))
+                finally:
+                    session.user_turn_id = own_turn
+                if r["status"] == "blocked":
+                    outcome = r.get("guard") or r.get("error_kind") or "blocked"
+                    log.warning("action %s refused at confirm: %s (trace_id %s)", action_id, outcome, trace_id)
+                    raise ApiError(409, "action_blocked", ACTION_BLOCKED)
+                if r["status"] != "ok":
+                    outcome = f"error:{r.get('error_kind')}"
+                    await pending.put_back(rec)
+                    raise ApiError(503, "action_failed", ACTION_FAILED,
+                                   {"Retry-After": str(rt.settings.retry_after_s)})
+                result = pii.mask_obj(json.loads(r["result"]))
+                outcome = "done"
+                note = (f"[The user confirmed the pending action {what}: it was done, status "
+                        f"{result.get('status', 'ok')}.]")
+            session.history.append({"role": "assistant", "content": note})
+            if not await store.save(session, token=token):
+                log.error("session %s: lock lost during the confirm of %s (trace_id %s); note not saved",
+                          sid, action_id, trace_id)
+        finally:
+            try:
+                await store.unlock(sid, token)
+            finally:
+                span = {"name": "action.confirm", "stage": "action.confirm", "trace_id": trace_id,
+                        "duration_ms": round((time.perf_counter() - t0) * 1000, 1),
+                        "attrs": {"action_id": action_id, "session_id": sid, "turn": rec["turn"],
+                                  "tool": tool_name, "args": args, "approve": approve, "outcome": outcome}}
+                # TODO(B5): emit through obs.trace (logs/trace.jsonl); until then one masked log line
+                log.info("action.confirm %s", json.dumps(pii.mask_obj(span), ensure_ascii=False))
+        return {"action_id": action_id, "status": "done" if approve else "declined", "tool": tool_name,
+                "args": args, "result": result, "session_id": sid, "trace_id": trace_id}
 
     @staticmethod
     async def release(turn: PreparedTurn) -> None:
@@ -290,7 +399,7 @@ class AgentService:
             await cache.set(parts, {"response": response, "session_snapshot": session_snapshot(session)})
 
     async def _turn(self, session, question: str, trace_id: str, llm, hooks: dict | None = None,
-                    live: dict | None = None, pii_in: dict | None = None) -> dict:
+                    live: dict | None = None, pii_in: dict | None = None, ask_later: bool = False) -> dict:
         """One turn of the agent with the PII redact hook and the injection doc_check hook (B2: document tools,
         annotate only) on tool results; -> the trace, masked as a whole
         (the answer first, so its counts are the output's), with pii_types / pii_counts of the whole turn."""
@@ -302,7 +411,8 @@ class AgentService:
             pii.add_counts(counts, c)
             return masked
         registry = rt.registry(session)
-        guard = Guard(session, registry, rt.settings.autonomy)     # confirm=None -> agent.guard.deny
+        # ask_later (B4): the person answers through POST /v1/actions/{id}/confirm; else agent.guard.deny
+        guard = Guard(session, registry, rt.settings.autonomy, confirm=(lambda *_: PENDING) if ask_later else None)
         system = rt.system_prompt(rt.today())
         extra = {"hooks": {**(hooks or {}), "redact": redact, "doc_check": injection.doc_check}}
         if live is not None:
