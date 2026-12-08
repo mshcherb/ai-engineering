@@ -5,6 +5,7 @@ create_app() got none. The lifespan builds, once per process:
 - app.state.llm_client: the ONE AsyncOpenAI (agent.llm.make_async_client) every request's LLM shares;
   without a provider key it is None and /v1/ask answers 503 model_unavailable (the process still starts);
 - app.state.redis: a redis.asyncio client from REDIS_URL (connects lazily; /readyz pings it);
+- app.state.arq: the arq pool (ArqRedis, bytes) on the same REDIS_URL for /v1/jobs (connects lazily);
 - app.state.runtime: AgentRuntime (prompt, tool descriptions, one McpServer, memory, index warm-up);
 - app.state.service: AgentService over that runtime.
 app.state.turn_tasks: the running SSE turns (a turn whose client left finishes detached); the lifespan waits for
@@ -20,6 +21,7 @@ import uuid
 from contextlib import asynccontextmanager
 
 import redis.asyncio as aioredis
+from arq.connections import ArqRedis
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
@@ -94,6 +96,8 @@ def create_app(settings=None) -> FastAPI:
         app.state.redis = aioredis.from_url(s.redis_url, decode_responses=True,
                                             socket_timeout=s.redis_timeout_s,
                                             socket_connect_timeout=s.redis_timeout_s)
+        app.state.arq = ArqRedis.from_url(s.redis_url, socket_timeout=s.redis_timeout_s,
+                                          socket_connect_timeout=s.redis_timeout_s)    # jobs; no connect here
         runtime = AgentRuntime(s)
         app.state.runtime, app.state.service = runtime, AgentService(runtime)
         await runtime.start()
@@ -104,6 +108,7 @@ def create_app(settings=None) -> FastAPI:
             await drain_turns(app.state.turn_tasks, SHUTDOWN_TURNS_S)     # before the runtime and Redis go
             await runtime.close()
             await app.state.redis.aclose()
+            await app.state.arq.aclose()
             close = getattr(app.state.llm_client, "close", None)
             if close is not None:
                 result = close()
@@ -141,9 +146,10 @@ def create_app(settings=None) -> FastAPI:
         log.exception("unhandled error (trace_id %s)", trace_id_of(request))
         return error_response(request, 500, "internal_error", "internal error")
 
-    from api.routes import ask, ops
+    from api.routes import ask, jobs, ops
     app.include_router(ops.router)
     app.include_router(ask.router)
+    app.include_router(jobs.router)
     return app
 
 

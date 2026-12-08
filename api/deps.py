@@ -28,6 +28,11 @@ def get_redis(request: Request):
     return request.app.state.redis
 
 
+def get_arq(request: Request):
+    """The process's arq pool (arq.connections.ArqRedis, built in the lifespan; connects lazily)."""
+    return request.app.state.arq
+
+
 def get_runtime(request: Request):
     return request.app.state.runtime
 

@@ -3,6 +3,8 @@
 The question's length cap comes from Settings.max_question_chars (config api.max_question_chars) and is checked
 in the route, so it follows the config without a schema rebuild; an over-long question is the same 422
 invalid_request as any other bad body."""
+from typing import Literal
+
 from pydantic import BaseModel, ConfigDict, Field, StrictStr, field_validator
 
 SESSION_ID_PATTERN = r"^[0-9a-f]{32}$"     # = api.sessions.SESSION_ID_RE (uuid4 hex); anything else is a 422
@@ -62,3 +64,16 @@ def to_response(trace: dict, trace_id: str) -> AskResponse:
         usage=Usage(steps=len(trace.get("steps") or []), tokens_in=trace.get("tokens_in", 0),
                     tokens_out=trace.get("tokens_out", 0), cached_tokens=trace.get("cached_tokens", 0),
                     usd=trace.get("usd", 0.0), usd_real=trace.get("usd_real")))
+
+
+class JobAccepted(Strict):
+    job_id: str
+    status: Literal["queued"] = "queued"
+
+
+class JobStatus(Strict):
+    job_id: str
+    status: Literal["queued", "running", "done", "failed"]
+    result: AskResponse | None = None   # status "done"
+    error: str | None = None            # status "failed": model_unavailable, not_found, session_busy, job_failed, ...
+    message: str | None = None
