@@ -29,10 +29,11 @@ Seams (to implement):
     cache_key(parts: dict) -> str                    "ae:cache:v1:" + sha256 hex of the canonical JSON of parts
                                                      (sorted keys: dict order does not matter)
     stale_key(parts: dict) -> str                    "ae:stale:v1:" + the same hash
-    contains_pii(text: str) -> bool                  PII seam, called through the module global with the RAW
-                                                     question (before masking); True -> neither read nor written.
-                                                     Until 3b a stub (False) or a simple detector; 3b delegates to
-                                                     guardrails.pii. The test replaces it with monkeypatch.
+    contains_pii(text: str) -> bool                  PII check (3b B1: guardrails.pii.contains_pii): raw PII or
+                                                     its <PII:...> masks in the text; the question is masked on
+                                                     admission, so a masked question still says True -> the cache
+                                                     is neither read nor written. A turn whose tool results or
+                                                     answer held PII (trace["pii_types"]) is not written either.
     class ResponseCache(redis, ttl_s: int, stale_ttl_s: int)
         async get(parts) -> dict | None              the fresh value {response, session_snapshot}
         async set(parts, value: dict) -> None        SET fresh EX ttl_s and stale EX stale_ttl_s
@@ -363,23 +364,49 @@ async def test_session_turn2_not_cached(client, llm, redis_fake):
     assert len(await fresh_keys(redis_fake)) == 1
 
 
-async def test_pii_request_not_cached(client, llm, redis_fake, monkeypatch):
-    """Seam api.cache.contains_pii(raw question) (3b: guardrails.pii). A question with PII is neither read from nor
-    written to the cache; a question without PII is (control)."""
+async def test_pii_request_not_cached(client, llm, redis_fake):
+    """3b B1: the real detector (guardrails.pii). A question with PII is neither read from nor written to the
+    cache (it is masked on admission; the masks still mark it); a question without PII is (control)."""
     import api.cache
-    seen = []
-
-    def detector(text):
-        seen.append(text)
-        return "@" in text
-    monkeypatch.setattr(api.cache, "contains_pii", detector)
     pii_q = "Мій email ivan.petrenko@example.com. Що пишуть про NVDA?"
+    assert api.cache.contains_pii(pii_q) and api.cache.contains_pii("Мій email <PII:EMAIL>. Що пишуть про NVDA?")
+    assert not api.cache.contains_pii(Q)
     await assert_not_cached(client, llm, redis_fake, pii_q)
-    assert pii_q in seen
 
     r1, r2 = await ask(client), await ask(client)
     assert [xcache(r1), xcache(r2)] == ["miss", "hit"]
     assert len(llm.calls) == 3
+
+
+@pytest.mark.parametrize("where", ["answer", "tool"])
+async def test_pii_answer_or_tool_result_not_cached(settings, redis_fake, monkeypatch, where):
+    """3b B1: a question without PII whose answer (or tool result) holds PII is answered masked and not cached."""
+    import api.runtime
+    from agent.tools import Args, Out, make_tool
+
+    class NoArgs(Args):
+        pass
+
+    class Note(Out):
+        label: str
+        text: str
+
+    contact = make_tool(NoArgs, Note, lambda a: {"label": "S9", "text": "Пишіть на ivan.petrenko@example.com"})
+    monkeypatch.setattr(api.runtime.AgentRuntime, "registry", lambda self, session: {"contact": contact})
+    monkeypatch.setattr(api.runtime.AgentRuntime, "specs", lambda self, registry: [])
+    if where == "answer":
+        script = [text_reply("Пишіть на ivan.petrenko@example.com")] * 2
+    else:
+        script = [tool_reply(call("contact")), text_reply("Контакт є в нотатці.")] * 2
+    llm = FakeLLM(script)
+    async with running(make_app(settings, redis=redis_fake, llm=llm)) as c:
+        for _ in range(2):
+            r = await ask(c, Q)
+            assert r.status_code == 200, r.text
+            assert xcache(r) in NOT_HIT, r.headers
+            assert "ivan.petrenko@example.com" not in r.text
+    assert len(llm.calls) == len(script)
+    assert await fresh_keys(redis_fake) == [] and await stale_keys(redis_fake) == []
 
 
 def watchlist_turn():

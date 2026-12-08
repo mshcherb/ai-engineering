@@ -17,8 +17,8 @@ instead of turning into an empty session. The session id is checked against SESS
 a key (the ids agent.session.Session generates: uuid4 hex). load() answers None both for an unknown id and for
 another key's session, so the caller cannot tell them apart (404 not_found either way).
 
-Masking (3b): `mask` is applied to the record before it is written (plan §2.4: the session is stored after
-mask_obj). Until then it is the identity.
+Masking (3b B1): `mask` is applied to the record before it is written (plan §2.4: the session is stored after
+mask_obj); the default is guardrails.pii.mask_obj (ids are hex and never masked).
 """
 import hmac
 import re
@@ -28,6 +28,7 @@ from typing import Callable
 from pydantic import BaseModel, ConfigDict
 
 from agent.session import Session
+from guardrails.pii import mask_obj
 
 PREFIX = "ae:sess:"
 SESSION_ID_RE = re.compile(r"^[0-9a-f]{32}$")       # uuid.uuid4().hex, as agent.session.Session makes them
@@ -88,7 +89,7 @@ class SessionStore:
         if ttl_s <= 0 or lock_ttl_ms <= 0:
             raise ValueError("ttl_s and lock_ttl_ms must be positive")
         self.redis, self.ttl_s, self.lock_ttl_ms = redis, int(ttl_s), int(lock_ttl_ms)
-        self.mask = mask or (lambda obj: obj)        # 3b: api mask_obj (PII masks) before anything is stored
+        self.mask = mask or mask_obj                 # PII masks before anything is stored
         self._unlock = redis.register_script(UNLOCK_LUA)
         self._save_fenced = redis.register_script(SAVE_LUA)
 

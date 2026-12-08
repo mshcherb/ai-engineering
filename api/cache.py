@@ -19,6 +19,8 @@ import logging
 import re
 import unicodedata
 
+from guardrails import pii
+
 CACHE_SCHEMA = 1
 FRESH_PREFIX = f"ae:cache:v{CACHE_SCHEMA}:"
 STALE_PREFIX = f"ae:stale:v{CACHE_SCHEMA}:"
@@ -42,9 +44,9 @@ def normalize_question(q: str) -> str:
 
 
 def contains_pii(text: str) -> bool:
-    """PII seam, called with the RAW question: True -> the cache is neither read nor written.
-    Until 3b a stub (no detector); 3b delegates to guardrails.pii."""
-    return False
+    """True -> the cache is neither read nor written: raw PII or its <PII:...> masks in the text (guardrails.pii;
+    the question arrives masked from AgentService.admit, the masks still mark it)."""
+    return pii.contains_pii(text)
 
 
 def cache_parts(runtime, question: str) -> dict:

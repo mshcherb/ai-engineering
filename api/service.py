@@ -17,8 +17,14 @@ follow-ups and the taint check work), saves it and answers the cached response w
 request's trace_id; the model is not called. After a miss the turn is written (fresh + stale) only when
 uncacheable_reason(trace) is None: a plain answer with no errors, side effects, memory writes or degradation.
 Admission (review F8): admit() is the ONE admission path of /v1/ask, /v1/ask/stream and /v1/jobs (prepare() calls
-it; the jobs route calls it before the enqueue): question length (422), [3b: input guardrails + PII mask], limits
-(429), session ownership (404). The same refusals in the same order on every endpoint.
+it; the jobs route calls it before the enqueue): question length (422), the PII mask (B1), [3b: injection check],
+limits (429), session ownership (404). The same refusals in the same order on every endpoint.
+PII (3b B1, plan §2.8): admit() returns the MASKED question (guardrails.pii); everything after it (cache key,
+session, model, arq job args) sees only masks. Tool results are masked by the loop's `redact` hook before the
+model and the trace see them; the finished trace (answer included) is masked as a whole; the session is masked by
+SessionStore before it is written. trace["pii_types"] / trace["pii_counts"]: what was masked in the turn (input,
+tool results, answer); a turn with any PII is not cached (uncacheable_reason), a question with PII (or its masks)
+is not even looked up.
 Charging (review F3): the turn's running totals are reachable before it ends (agent.loop live["trace"]), and run()
 charges the budget exactly once in `finally`: also a turn that was cancelled (client gone, shutdown, job timeout)
 or raised after a model call.
@@ -32,7 +38,7 @@ import asyncio
 import logging
 import os
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, NamedTuple
 
 import api.cache
 from agent.guard import Guard
@@ -40,6 +46,7 @@ from agent.loop import arun_turn
 from api.deps import ApiError
 from api.schemas import AskResponse, to_response
 from api.sessions import SessionRecord
+from guardrails import pii
 
 log = logging.getLogger("api.service")
 SESSION_NOT_FOUND = "session not found"
@@ -57,6 +64,8 @@ def uncacheable_reason(trace: dict) -> str | None:
     stop = str(trace.get("stop") or "")
     if stop != "answer":
         return f"stop {stop.split(':', 1)[0] or 'none'}"
+    if trace.get("pii_types"):                  # plan §2.2 row 5: the input, a tool result or the answer held PII
+        return "pii"
     if trace.get("partial") or trace.get("answer_source") not in (None, "model"):
         return "partial"
     if trace.get("fallback") or trace.get("degraded"):
@@ -93,10 +102,17 @@ class PreparedTurn:
     locked_id: str | None = None
     cache_label: str = "bypass"                 # X-Cache: hit | miss | bypass
     hit: dict | None = None
+    pii: dict | None = None                     # {type: count} masked in the question (admit, or masks it holds)
 
     @property
     def session_id(self) -> str | None:
         return self.hit["session_id"] if self.hit is not None else self.session.session_id
+
+
+class Admitted(NamedTuple):
+    """What admit() lets through: the question with its PII masked, and {type: count} of the masks it put in."""
+    question: str
+    pii: dict
 
 
 class AgentService:
@@ -122,33 +138,38 @@ class AgentService:
         return await self.run(turn, llm, hooks=hooks)
 
     async def admit(self, question: str, key_id: str, session_id: str | None = None, *, limiter=None,
-                    store=None) -> None:
+                    store=None) -> Admitted:
         """The ONE admission path of /v1/ask, /v1/ask/stream and /v1/jobs (plan §1.2 order), before the cache,
         the session lock and the model:
           1. question length: Settings.max_question_chars -> 422 invalid_request;
-          2. [3b] input guardrails go HERE: the PII mask of the question and the injection check
-             (400 guardrail_blocked), before the limits, so a blocked request costs no rate / budget;
+          2. input guardrails: the PII mask of the question (B1, guardrails.pii); [B2: the injection check
+             (400 guardrail_blocked)], before the limits, so a blocked request costs no rate / budget;
           3. limits: rate, then budget -> 429 (limiter None = none; the worker's JobLimiter = budget only);
           4. session ownership: a session_id that is not this key's (or unknown) -> 404 not_found; a foreign key
              learns nothing (not even "busy") about another key's session.
-        Raises ApiError (or a RedisError -> 503); returns None when the request is admitted."""
+        Raises ApiError (or a RedisError -> 503); returns Admitted(masked question, PII counts) when admitted:
+        the caller goes on with the MASKED question only."""
         max_chars = self.runtime.settings.max_question_chars
         if len(question) > max_chars:
             raise ApiError(422, "invalid_request", f"question: at most {max_chars} characters")
-        # --- 3b: input guardrails / PII mask (guardrails.input) plug in here ---
+        masked, counts = pii.mask(question)             # before the cache key, session, model and job args
+        # --- 3b B2: the injection check (guardrails.injection) plugs in here ---
         if limiter is not None:
             await limiter.check(key_id)                 # rate, then budget: before the session and the model
         if session_id is not None:
             if store is None or await store.load(session_id, key_id) is None:
                 raise ApiError(404, "not_found", SESSION_NOT_FOUND)
+        return Admitted(masked, counts)
 
     async def prepare(self, question: str, key_id: str, trace_id: str, store=None, session_id: str | None = None,
                       limiter=None, cache=None, no_cache: bool = False) -> PreparedTurn:
-        """Everything before the model: admit() (length 422, limits 429, ownership 404), cache lookup (a hit is
-        answered here: its new session is saved), the session (new; or loaded and locked 409)."""
+        """Everything before the model: admit() (length 422, PII mask, limits 429, ownership 404), cache lookup (a
+        hit is answered here: its new session is saved), the session (new; or loaded and locked 409). From admit()
+        on only the masked question is used."""
         rt = self.runtime
-        turn = PreparedTurn(question, key_id, trace_id, store=store, limiter=limiter)
-        await self.admit(question, key_id, session_id, limiter=limiter, store=store)
+        question, counts = await self.admit(question, key_id, session_id, limiter=limiter, store=store)
+        turn = PreparedTurn(question, key_id, trace_id, store=store, limiter=limiter,
+                            pii=counts or pii.masks_in(question))       # a job's question comes masked already
         if session_id is None:
             parts = await self._cache_parts(question, key_id, store, cache, no_cache)
             if parts is not None:
@@ -186,7 +207,8 @@ class AgentService:
             raise ValueError("a cache hit has no turn to run")
         live: dict = {}                     # live["trace"]: the turn's running totals (agent.loop arun_agent)
         try:
-            trace = await self._turn(turn.session, turn.question, turn.trace_id, llm, hooks, live=live)
+            trace = await self._turn(turn.session, turn.question, turn.trace_id, llm, hooks, live=live,
+                                     pii_in=turn.pii)
             trace["cache"] = turn.cache_label
             if trace_extra:
                 trace.update(trace_extra)
@@ -212,7 +234,7 @@ class AgentService:
         rt = self.runtime
         if cache is None or store is None or no_cache:
             return None
-        if api.cache.contains_pii(question):        # the raw question (module global: the 3b seam)
+        if api.cache.contains_pii(question):        # PII or its masks (the question is masked by admit)
             return None
         if os.environ.get("FAULTS") or rt.settings.llm_faults:
             return None
@@ -257,15 +279,27 @@ class AgentService:
             await cache.set(parts, {"response": response, "session_snapshot": session_snapshot(session)})
 
     async def _turn(self, session, question: str, trace_id: str, llm, hooks: dict | None = None,
-                    live: dict | None = None) -> dict:
+                    live: dict | None = None, pii_in: dict | None = None) -> dict:
+        """One turn of the agent with the PII redact hook on tool results; -> the trace, masked as a whole
+        (the answer first, so its counts are the output's), with pii_types / pii_counts of the whole turn."""
         rt = self.runtime
+        counts = dict(pii_in or {})
+
+        def redact(text: str) -> str:
+            masked, c = pii.mask(text)
+            pii.add_counts(counts, c)
+            return masked
         registry = rt.registry(session)
         guard = Guard(session, registry, rt.settings.autonomy)     # confirm=None -> agent.guard.deny
         system = rt.system_prompt(rt.today())
-        extra = {"hooks": hooks} if hooks is not None else {}
+        extra = {"hooks": {**(hooks or {}), "redact": redact}}
         if live is not None:
             extra["live"] = live
         trace = await arun_turn(session, llm, question, registry, rt.specs(registry), system, rt.limits,
                                 guard=guard, **extra, **rt.turn_kwargs())
+        if isinstance(trace.get("answer"), str):        # output: masked (B3 re-checks it)
+            trace["answer"] = pii.mask_obj(trace["answer"], counts)
+        trace = pii.mask_obj(trace)                     # steps, messages, ...: what B5 emits holds masks only
+        trace["pii_counts"], trace["pii_types"] = counts, sorted(counts)
         trace["trace_id"] = trace_id
         return trace

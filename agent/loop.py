@@ -46,13 +46,16 @@ then unknown), the event loop goes on. Retry sleeps are asyncio.sleep; the guard
 CLI's confirmation blocks on stdin). The sync names (execute, run_agent, run_turn, final_answer) are shims for
 code outside an event loop: asyncio.run per call; inside a running loop they raise RuntimeError.
 
-Hooks (HW4 A10, the SSE stream of the API): arun_agent / arun_turn take hooks={"on_event", "on_delta"} (each
-optional, sync or async; hooks=None = no hook, HW3 behaviour unchanged). A hook that raises is logged and ignored:
-it never changes the turn.
+Hooks (HW4 A10 the SSE stream, B1 PII): arun_agent / arun_turn take hooks={"on_event", "on_delta", "redact"}
+(each optional; on_event / on_delta sync or async, redact sync; hooks=None = no hook, HW3 behaviour unchanged).
+An on_event / on_delta hook that raises is logged and ignored: it never changes the turn.
     on_event(name, data)  name "step": one per model step ({"step", "kind": "model", "tool_calls": [names], ...})
                           and one per tool call ({"step", "kind": "tool", "tool", "status", "error_kind", "ms"});
                           small dicts, NEVER a tool's result (it may hold PII or injected text).
     on_delta(piece)       pieces of the FINAL answer text; their concatenation == trace["answer"].
+    redact(text) -> text  (HW4 B1, plan §2.8 (b)) applied to every tool result BEFORE it goes into messages (the
+                          model) and the trace: the API masks PII there (guardrails.pii). Unlike the other hooks it
+                          fails closed: if it raises, the result is withheld (REDACT_FAILED), never passed on raw.
 With on_delta every model call streams (llm.achat(..., on_delta=...)), but a step's pieces are buffered until the
 step has ended: a step with tool calls is not the answer and its text (if any) is dropped, so nothing has to be
 taken back from the client. Only the pieces of a tool-less step (stop "answer") are handed on, right after that
@@ -341,6 +344,20 @@ def failure(name: str, tool, err: Exception, timeout: float, attempts: list) -> 
 
 
 HOOK_NAME_CHARS = 64           # a tool name in a step event is what the model wrote: cut it
+REDACT_FAILED = "ERROR: the tool result could not be checked for personal data and is withheld."
+
+
+def redact_result(hooks: dict | None, rec: dict) -> dict:
+    """rec with its result passed through hooks["redact"] (no hook = rec as is); a raising hook withholds it."""
+    fn = (hooks or {}).get("redact")
+    if fn is None or not isinstance(rec.get("result"), str):
+        return rec
+    try:
+        result = fn(rec["result"])
+    except Exception as e:                      # noqa: BLE001 - fail closed: never the raw result
+        log.error("hook redact failed: %s", type(e).__name__)
+        return {**rec, "result": REDACT_FAILED, "status": "error", "error_kind": "exception"}
+    return {**rec, "result": result}
 
 
 async def call_hook(hooks: dict | None, name: str, *args) -> None:
@@ -787,6 +804,7 @@ async def arun_agent(llm, question: str, registry: Registry, specs: list[dict], 
             else:                                               # a tool (and its retries) may not outlive
                 rec = await aexecute(c.name, c.arguments, registry, guard, tool_timeout,  # the whole request
                                      retry=retry, deadline=deadline())
+            rec = redact_result(hooks, rec)                     # before messages and the trace (PII, Q7)
             trace["confirm_wait_s"] = round(trace["confirm_wait_s"] + (rec.get("wait_s") or 0.0), 3)
             trace["tool_calls"].append({"step": step, "id": c.id, "name": c.name, "args": c.arguments,
                                         "args_norm": key, **rec, "ms": round((time.perf_counter() - c0) * 1000),

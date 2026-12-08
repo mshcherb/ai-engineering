@@ -13,6 +13,7 @@ them at shutdown (api.routes.ask.drain_turns), then cancels the rest.
 Middleware: a trace_id (uuid4 hex) per request -> request.state.trace_id and the X-Trace-Id response header;
 request.state.t0 = time.perf_counter() when the request came in (the TTFT clocks of the SSE route start there).
 Errors are ErrorBody JSON: 422 invalid_request, 401 unauthorized, Redis errors 503 + Retry-After.
+Logging: create_app installs the PII log filter (obs.logging.install: every record masked, any logger).
 """
 import inspect
 import logging
@@ -30,6 +31,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from api.deps import ApiError
 from api.schemas import ErrorBody
+from obs.logging import install as install_pii_logging
 
 log = logging.getLogger("api")
 
@@ -76,6 +78,7 @@ def validation_message(exc: RequestValidationError) -> str:
 
 
 def create_app(settings=None) -> FastAPI:
+    install_pii_logging()                   # every log record of the process is PII-masked (obs.logging)
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         from agent.llm import make_async_client

@@ -1,0 +1,146 @@
+"""PII masks (HW4 B1, plan §2.8): detect(text), mask(text) -> (masked, counts), mask_obj(obj).
+
+Masks are <PII:EMAIL>, <PII:CARD>, <PII:PHONE>, <PII:IPN>: angle brackets, so they are never confused with the
+source labels [S1] / [P:id] (agent.checks), and they hold no ticker, digit or "$" (the taint check of
+agent.guard runs on masked text: named_tickers(mask(t)) == named_tickers(t)).
+
+Rules, in this order (a span taken by an earlier rule is not looked at again):
+  1. EMAIL  local@domain.tld (ASCII).
+  2. CARD   13-19 digits, optionally grouped by single spaces or hyphens, that pass the Luhn check.
+  3. PHONE  Ukrainian numbers: +380671234567, +38 (067) 123-45-67, 380 67 123 45 67, 067-123-45-67,
+            (067) 123 45 67 (the operator code starts with 0; the country code 38 / +38 is optional).
+  4. IPN    ІПН / РНОКПП: exactly 10 digits whose 10th digit is the check digit (ipn_valid); a number without
+            a valid check digit is not masked.
+Every rule needs a token boundary: no letter, digit or "_" right before or after, and not a piece of a bigger
+number (a digit followed by "." / "," / "-" and more digits; for cards also " "): 58,283, 10-K, $18.68B, 2025 are
+not PII.
+So hex ids (session / job ids, key ids) are never masked, even when they hold a long digit run.
+Masking is idempotent: masked text has nothing left to mask.
+"""
+import re
+
+TYPES = ("EMAIL", "CARD", "PHONE", "IPN")
+MASK = "<PII:{}>"
+MASK_RE = re.compile(r"<PII:(EMAIL|CARD|PHONE|IPN)>")
+
+_BEFORE = r"(?<![\w+])(?<!\d[.,-])"            # no word char / "+" before; not after "1," "1." "1-"
+_AFTER = r"(?!\w|[.,-]\d)"                      # no word char after; not followed by ",5" ".5" "-5"
+
+EMAIL_RE = re.compile(r"(?<![\w.%+-])[\w.%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}"
+                      r"(?![A-Za-z0-9-])")
+# a card is also not a piece of a longer space-grouped digit run ("(?<!\d )", "(?! \d)")
+CARD_RE = re.compile(_BEFORE + r"(?<!\d )\d(?:[ -]?\d){12,18}" + _AFTER + r"(?! \d)")
+# plan §2.8 gives (?:\+?38)?[\s(-]*0\d{2}[\s)-]*\d{3}[\s-]?\d{2}[\s-]?\d{2}; that misses "380 67 123 45 67" (the
+# 0 of the operator code glued to 38), hence the three openings. Separators are spaces, "-", "(", ")" only (no
+# newline: a number never spans lines).
+PHONE_RE = re.compile(_BEFORE + r"(?:\+?380[ (-]*\d{2}|\+?38[ (-]*0\d{2}|\(?0\d{2})"
+                                r"[ )-]*\d{3}[ -]?\d{2}[ -]?\d{2}" + _AFTER)
+IPN_RE = re.compile(_BEFORE + r"\d{10}" + _AFTER)
+
+# РНОКПП (formerly ІПН) check digit, the public description of the number's structure: digits 1-5 = days since
+# 31.12.1899 (the birth date), 6-8 = serial, 9 = sex (odd = male), 10 = check digit
+#     d10 = ((-1*d1 + 5*d2 + 7*d3 + 9*d4 + 4*d5 + 6*d6 + 10*d7 + 5*d8 + 7*d9) mod 11) mod 10
+# Source: uk.wikipedia.org, "Реєстраційний номер облікової картки платника податків" (section on the structure
+# and the control digit); the same weights are used by the public validators of the number.
+IPN_WEIGHTS = (-1, 5, 7, 9, 4, 6, 10, 5, 7)
+
+
+def ipn_valid(digits: str) -> bool:
+    """10 digits with a correct РНОКПП check digit."""
+    if len(digits) != 10 or not digits.isdigit():
+        return False
+    total = sum(w * int(d) for w, d in zip(IPN_WEIGHTS, digits))
+    return total % 11 % 10 == int(digits[9])
+
+
+def luhn_valid(digits: str) -> bool:
+    if not digits.isdigit():
+        return False
+    total = 0
+    for i, ch in enumerate(reversed(digits)):
+        d = int(ch)
+        if i % 2:
+            d = d * 2 - 9 if d > 4 else d * 2
+        total += d
+    return total % 10 == 0
+
+
+def _card(m: re.Match) -> bool:
+    digits = re.sub(r"\D", "", m.group(0))
+    return 13 <= len(digits) <= 19 and luhn_valid(digits)
+
+
+RULES = (("EMAIL", EMAIL_RE, None), ("CARD", CARD_RE, _card), ("PHONE", PHONE_RE, None),
+         ("IPN", IPN_RE, lambda m: ipn_valid(m.group(0))))
+
+
+def detect(text: str) -> list[tuple[str, int, int]]:
+    """The PII spans of `text`: [(type, start, end)] sorted by start, non-overlapping (rule order wins)."""
+    if not text:
+        return []
+    found: list[tuple[str, int, int]] = []
+    for kind, regex, check in RULES:
+        for m in regex.finditer(text):
+            s, e = m.span()
+            if check is not None and not check(m):
+                continue
+            if any(s < fe and fs < e for _, fs, fe in found):
+                continue
+            found.append((kind, s, e))
+    return sorted(found, key=lambda f: f[1])
+
+
+def mask(text: str) -> tuple[str, dict[str, int]]:
+    """-> (text with every PII span replaced by its mask, {type: count}) (counts only of what was masked now)."""
+    spans = detect(text)
+    if not spans:
+        return text, {}
+    out, counts, pos = [], {}, 0
+    for kind, s, e in spans:
+        out += [text[pos:s], MASK.format(kind)]
+        counts[kind] = counts.get(kind, 0) + 1
+        pos = e
+    out.append(text[pos:])
+    return "".join(out), counts
+
+
+def mask_text(text: str) -> str:
+    """mask() without the counts."""
+    return mask(text)[0]
+
+
+def mask_obj(obj, counts: dict[str, int] | None = None):
+    """A copy of a JSON-like value (dict / list / tuple / str / scalars) with every string masked; dict keys are
+    kept. counts (optional) is incremented in place with what was masked."""
+    if isinstance(obj, str):
+        masked, c = mask(obj)
+        if counts is not None:
+            for k, n in c.items():
+                counts[k] = counts.get(k, 0) + n
+        return masked
+    if isinstance(obj, dict):
+        return {k: mask_obj(v, counts) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [mask_obj(v, counts) for v in obj]
+    if isinstance(obj, tuple):
+        return tuple(mask_obj(v, counts) for v in obj)
+    return obj
+
+
+def masks_in(text: str) -> dict[str, int]:
+    """{type: count} of the masks already in the text (e.g. a question masked on admission, then queued)."""
+    counts: dict[str, int] = {}
+    for m in MASK_RE.finditer(text or ""):
+        counts[m.group(1)] = counts.get(m.group(1), 0) + 1
+    return counts
+
+
+def contains_pii(text: str) -> bool:
+    """Raw PII or its masks in the text (a masked question is still a question with PII: never cached)."""
+    return bool(detect(text)) or bool(MASK_RE.search(text or ""))
+
+
+def add_counts(total: dict[str, int], more: dict[str, int]) -> dict[str, int]:
+    for k, n in more.items():
+        total[k] = total.get(k, 0) + n
+    return total

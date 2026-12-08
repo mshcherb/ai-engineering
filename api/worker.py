@@ -29,6 +29,7 @@ from api.deps import ApiError
 from api.jobs import JobFailed, JobLimiter
 from api.schemas import AskResponse, to_response
 from api.settings import DEFAULT_REDIS_URL
+from obs.logging import install as install_pii_logging
 
 log = logging.getLogger("api.worker")
 
@@ -45,6 +46,7 @@ async def startup(ctx: dict) -> None:
     from api.service import AgentService
     from api.settings import Settings
     _logging()
+    install_pii_logging()
     s = ctx.get("settings") or Settings.load()
     ctx["settings"] = s
     cfg = s.cfg
@@ -85,7 +87,7 @@ async def shutdown(ctx: dict) -> None:
 async def ask_job(ctx: dict, key_id: str, question: str, session_id: str | None, trace_id: str,
                   no_cache: bool = False) -> dict:
     """One turn -> the AskResponse fields (JSON-able). A refusal or the model down -> JobFailed(error, message).
-    `question` is what POST /v1/jobs enqueued (api.jobs.prepare_question: the 3b mask goes there).
+    `question` is what POST /v1/jobs enqueued: already PII-masked (AgentService.admit, api.jobs.prepare_question).
     With an arq job id the turn runs at most once per job (ae:job:{id}:turn); without one (direct calls) as is."""
     job_id, job_try = ctx.get("job_id"), ctx.get("job_try")
     log.info("job %s try %s: start (trace_id %s)", job_id, job_try, trace_id)

@@ -30,6 +30,7 @@ import uuid
 from arq.jobs import Job, JobStatus as ArqStatus
 
 from api.limits import Limiter
+from guardrails.pii import mask_text
 from api.schemas import AskResponse, JobStatus
 
 log = logging.getLogger("api.jobs")
@@ -76,9 +77,9 @@ def valid_job_id(job_id: str) -> bool:
 
 
 def prepare_question(question: str) -> str:
-    """What of the user's question goes into the job (arq keeps the args in Redis with the result).
-    3a: the text as is. 3b hook: the input guardrails and the PII mask go here, before the enqueue."""
-    return question
+    """What of the user's question goes into the job (arq keeps the args in Redis with the result): PII masked.
+    The route passes the question AgentService.admit already masked; masking again is a no-op safety net."""
+    return mask_text(question)
 
 
 async def enqueue(pool, rds, key_id: str, question: str, session_id: str | None, trace_id: str,

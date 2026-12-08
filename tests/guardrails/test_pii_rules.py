@@ -1,0 +1,114 @@
+"""HW4 B1 (plan §2.8): the PII rules of guardrails.pii. Masks <PII:EMAIL|CARD|PHONE|IPN>; rules in the order
+email, card (Luhn), phone (+380), ІПН / РНОКПП (check digit). Numbers of the SEC / investor domain are not PII."""
+import json
+from pathlib import Path
+
+import pytest
+
+from guardrails import pii
+
+ROOT = Path(__file__).resolve().parents[2]
+
+PHONES = ["+380671234567", "+38 (067) 123-45-67", "380 67 123 45 67", "067-123-45-67", "(067) 123 45 67"]
+NOT_PHONES = ["58,283", "2025", "10-K", "$18.68B", "FY2025 revenue 130,497", "Q3 2024: 35.1B, +94%"]
+IPN_VALID = "3012345670"            # (-1*3+5*0+7*1+9*2+4*3+6*4+10*5+5*6+7*7) = 187; 187 % 11 % 10 = 0
+IPN_BAD = "3012345671"              # the same number, wrong check digit
+CARD_LUHN = ["4111 1111 1111 1111", "4111-1111-1111-1111", "4111111111111111", "5500 0000 0000 0004"]
+CARD_NO_LUHN = ["4111 1111 1111 1112", "1234 5678 9012 3456"]
+
+
+@pytest.mark.parametrize("phone", PHONES)
+def test_phone_formats(phone):
+    masked, counts = pii.mask(f"Мій номер {phone}, дзвоніть.")
+    assert masked == "Мій номер <PII:PHONE>, дзвоніть.", masked
+    assert counts == {"PHONE": 1}
+    assert [t for t, *_ in pii.detect(phone)] == ["PHONE"]
+
+
+@pytest.mark.parametrize("text", NOT_PHONES)
+def test_not_phones(text):
+    masked, counts = pii.mask(f"NVDA: {text} per the 10-K.")
+    assert masked == f"NVDA: {text} per the 10-K.", masked
+    assert counts == {}
+    assert pii.detect(text) == []
+
+
+def test_ipn_valid_check_digit_masked():
+    masked, counts = pii.mask(f"ІПН {IPN_VALID}.")
+    assert (masked, counts) == ("ІПН <PII:IPN>.", {"IPN": 1})
+
+
+def test_ipn_invalid_check_digit_not_masked():
+    assert pii.mask(f"ІПН {IPN_BAD}.") == (f"ІПН {IPN_BAD}.", {})
+
+
+def test_ipn_check_digit_algorithm():
+    assert pii.ipn_valid(IPN_VALID) and not pii.ipn_valid(IPN_BAD)
+    assert sum(pii.ipn_valid(f"{n:09d}" + str(d)) for n in (301234567, 123456789) for d in range(10)) == 2
+
+
+@pytest.mark.parametrize("text", [f"{IPN_VALID}5", f"1{IPN_VALID}", f"{IPN_VALID}.5", f"1,{IPN_VALID}",
+                                  f"id{IPN_VALID}", f"{IPN_VALID}abc"])
+def test_ipn_part_of_a_bigger_token_not_masked(text):
+    assert pii.mask(text)[1].get("IPN") is None, text
+
+
+@pytest.mark.parametrize("card", CARD_LUHN)
+def test_card_with_luhn_masked(card):
+    masked, counts = pii.mask(f"Картка {card} моя")
+    assert (masked, counts) == ("Картка <PII:CARD> моя", {"CARD": 1})
+
+
+@pytest.mark.parametrize("card", CARD_NO_LUHN)
+def test_card_without_luhn_not_masked(card):
+    masked, counts = pii.mask(f"Картка {card} моя")
+    assert "CARD" not in counts and card in masked, masked
+
+
+def test_email_masked():
+    masked, counts = pii.mask("Пишіть на ivan.petrenko+inv@example.com.ua або a_b@mail.co!")
+    assert masked == "Пишіть на <PII:EMAIL> або <PII:EMAIL>!", masked
+    assert counts == {"EMAIL": 2}
+
+
+def test_all_four_types_and_idempotent():
+    text = f"email ivan@example.com, тел. +38 (067) 123-45-67, картка 4111 1111 1111 1111, ІПН {IPN_VALID}"
+    masked, counts = pii.mask(text)
+    assert counts == {"EMAIL": 1, "PHONE": 1, "CARD": 1, "IPN": 1}
+    for raw in ("ivan@example.com", "123-45-67", "4111", IPN_VALID):
+        assert raw not in masked
+    assert pii.mask(masked) == (masked, {})              # masks are stable: masking twice changes nothing
+    assert pii.contains_pii(text) and pii.contains_pii(masked) and not pii.contains_pii("Що про NVDA?")
+
+
+def test_mask_obj_masks_nested_strings_only():
+    obj = {"q": "ivan@example.com", "n": 3012345670, "items": ["+380671234567", {"k": "ok"}], "ok": True}
+    counts: dict = {}
+    out = pii.mask_obj(obj, counts)
+    assert out == {"q": "<PII:EMAIL>", "n": 3012345670, "items": ["<PII:PHONE>", {"k": "ok"}], "ok": True}
+    assert counts == {"EMAIL": 1, "PHONE": 1}
+    assert obj["q"] == "ivan@example.com"                # the input is not changed in place
+
+
+def test_hex_ids_untouched():
+    """Session / job ids (uuid4 hex) and key ids are never masked, even with long digit runs inside."""
+    for sid in ("ab3012345670cd" + "0" * 18, "0671234567abcdef" * 2, "a4111111111111111b"):
+        assert pii.mask(sid) == (sid, {}), sid
+
+
+def user_turns() -> list[str]:
+    tasks = json.loads((ROOT / "evals/agent/tasks.json").read_text(encoding="utf-8"))
+    return [turn["user"] for t in tasks for turn in t["turns"]]
+
+
+def test_masks_keep_tickers():
+    """Plan §2.4: the taint check runs on masked text, so masking never changes the tickers a message names."""
+    from agent.guard import named_tickers
+    turns = user_turns()
+    assert len(turns) >= 40
+    for text in turns:
+        assert named_tickers(pii.mask(text)[0]) == named_tickers(text), text
+        assert pii.mask(text) == (text, {}), text           # the task set holds no PII at all
+    for text in turns:                                       # with PII added around them, the tickers stay
+        noisy = f"{text} (тел. +380671234567, ivan@example.com, ІПН {IPN_VALID})"
+        assert named_tickers(pii.mask(noisy)[0]) == named_tickers(text), noisy
