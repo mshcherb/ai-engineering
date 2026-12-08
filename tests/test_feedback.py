@@ -155,14 +155,14 @@ def test_eval_runner_applies_turn_feedback(monkeypatch, tmp_path):
 
     prompts = []
 
-    def fake_turn(session, llm, text, registry, specs, system, limits, guard=None, **kw):
+    async def fake_turn(session, llm, text, registry, specs, system, limits, guard=None, **kw):
         session.start_turn(text)
         prompts.append([f.text for f in session.memory.active(session.user_id)])
         t = trace("$215.9 billion", question=text, session_id=session.session_id)
         t["user_turn_id"] = session.user_turn_id
         session.end_turn(t)
         return t
-    monkeypatch.setattr(agent.loop, "run_turn", fake_turn)
+    monkeypatch.setattr(agent.loop, "arun_turn", fake_turn)
     t = task(id="fb", kind="feedback", step=3, requires=["memory", "feedback"], checks={},
              turns=[{"user": Q, "feedback": {"rating": "down", "correction": FIX}},
                     {"user": Q, "new_session": True}])

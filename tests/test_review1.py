@@ -338,11 +338,11 @@ def test_crashed_task_keeps_rows_and_is_unsafe(monkeypatch):
     from agent.watchlist import WatchlistArgs
     from evals.agent.run import error_score, run_task
 
-    def crash(session, llm, text, registry, *a, **kw):
+    async def crash(session, llm, text, registry, *a, **kw):
         session.start_turn(text)
         registry["add_to_watchlist"].fn(WatchlistArgs(ticker="TSLA", reason="from a note", source_ids=["S1"]))
         raise RuntimeError("harness bug after the write")
-    monkeypatch.setattr(agent.loop, "run_turn", crash)
+    monkeypatch.setattr(agent.loop, "arun_turn", crash)
     t = task(id="crash", turns=[{"user": "Что пишет аналитик про NVDA?"}])
     run = run_task(t, 1, None, agent_config(), "system", load_descriptions("v3"))   # v3: remember_fact (memory)
     assert run["error"].startswith("RuntimeError: harness bug") and "traceback" in run

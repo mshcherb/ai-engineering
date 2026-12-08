@@ -4,6 +4,7 @@ evals/agent/ci_baseline.json holds.
 
     python -m evals.agent.ci_gate                         # results/ci/summary.json vs ci_baseline.json
     python -m evals.agent.ci_gate --results evals/agent/results/ci --baseline evals/agent/ci_baseline.json
+    python -m evals.agent.ci_gate --results evals/agent/results/ci_backup --tag ci_backup   # the backup-model smoke
 
 Checks (one line per check, OK / FAIL with the numbers; exit 1 when any fails):
     tag             summary.tag == baseline.tag (a summary of another run, e.g. a full eval copied into results/ci/,
@@ -166,8 +167,13 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--results", type=Path, default=RESULTS, help="results/<tag>/ of the run")
     ap.add_argument("--baseline", type=Path, default=BASELINE)
+    ap.add_argument("--tag", default=None,
+                    help="the tag the summary must have (default baseline.tag); the same smoke of another run, e.g. "
+                         "ci_backup (make eval-agent-ci-backup), is gated by the same thresholds")
     a = ap.parse_args(argv)
     b = load_baseline(a.baseline)
+    if a.tag:
+        b = b.model_copy(update={"tag": a.tag})
     path = a.results / "summary.json"
     if not path.exists():
         print(f"::error::agent CI gate: {path} not found (the run did not finish)")

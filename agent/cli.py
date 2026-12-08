@@ -23,15 +23,21 @@ One MCP server (mcp_server, over stdio) per process, started after ensure_db (co
 exit, Ctrl-C or an error; its stderr goes to agent.mcp.server_log, not to this terminal. If it cannot start (DB
 build, spawn, Ctrl-C), one line with advice and exit code 2 (130 for Ctrl-C), no traceback. In the REPL it is
 pinged before every turn and restarted if it died (one printed line).
+
+One event loop per process (HW4 D4): main() = asyncio.run(amain()); the LLM (one AsyncOpenAI pool, bound to that
+loop) is made once in arun() and every turn awaits agent.loop.arun_turn on the same loop. The REPL reads a line
+off the loop thread (ainput). run() is a sync shim of arun() for the HW3 tests only.
 """
 import argparse
+import asyncio
 from datetime import date
 import os
 import sys
+import threading
 
 from agent.llm import LLM, agent_config
 from agent.guard import AUTONOMY, Guard, stdin_confirm
-from agent.loop import load_descriptions, load_system_prompt, run_turn, show, tool_specs
+from agent.loop import arun_turn, load_descriptions, load_system_prompt, show, tool_specs
 from agent.mcp_client import MCPConnectionError
 from agent.search_tool import warm_up
 from agent.session import Session
@@ -40,6 +46,15 @@ from rag.rewrite import load_config
 
 
 def main():
+    """Sync entry point: the whole CLI runs in ONE asyncio.run (the AsyncOpenAI pool is bound to its loop)."""
+    try:
+        asyncio.run(amain())
+    except KeyboardInterrupt:                   # Ctrl-C during an answer or at the prompt: the server is closed in amain
+        print("\ninterrupted")
+
+
+async def amain():
+    """The CLI on one event loop: flags, the MCP server (started and closed here), then arun()."""
     cfg = load_config()
     acfg = agent_config(cfg)
     p = argparse.ArgumentParser()
@@ -67,10 +82,8 @@ def main():
     try:
         if mcp is not None:
             start_or_exit(mcp, mcfg)
-        run(args, cfg, acfg, mcfg, mcp)
-    except KeyboardInterrupt:                   # Ctrl-C during an answer: leave quietly, the server is closed below
-        print("\ninterrupted")
-    finally:
+        await arun(args, cfg, acfg, mcfg, mcp)
+    finally:                                    # also on Ctrl-C (the task is cancelled) and on an error
         if mcp is not None:
             mcp.close()
 
@@ -129,7 +142,39 @@ def ensure_alive(mcp) -> None:
         print(f"MCP server could not be restarted: {one_line(e)} (opinion tools are unavailable this turn)")
 
 
+async def ainput(prompt: str = "") -> str:
+    """input() off the loop thread. A daemon thread, not asyncio.to_thread: after Ctrl-C at the prompt the pending
+    read must not keep the process alive (asyncio.run joins the default executor's threads on exit)."""
+    loop = asyncio.get_running_loop()
+    fut = loop.create_future()
+
+    def settle(value, error):
+        if fut.done():                          # the waiter was cancelled (Ctrl-C)
+            return
+        if error is not None:
+            fut.set_exception(error)
+        else:
+            fut.set_result(value)
+
+    def read():
+        try:
+            line, error = input(prompt), None
+        except BaseException as e:              # noqa: BLE001 - EOFError / KeyboardInterrupt go to the waiter
+            line, error = None, e
+        try:
+            loop.call_soon_threadsafe(settle, line, error)
+        except RuntimeError:                    # the loop is already closed: nobody waits for this line
+            pass
+    threading.Thread(target=read, name="cli-input", daemon=True).start()
+    return await fut
+
+
 def run(args, cfg: dict, acfg: dict, mcfg: dict, mcp) -> None:
+    """Sync shim of arun() for the HW3 tests (outside a running event loop); main() does not use it."""
+    return asyncio.run(arun(args, cfg, acfg, mcfg, mcp))
+
+
+async def arun(args, cfg: dict, acfg: dict, mcfg: dict, mcp) -> None:
     from agent.memory import MemoryStore
     clock = cli_clock(args)                     # one clock for the system prompt, memory and the session, per turn
     memory = None if args.no_memory else MemoryStore.from_config(acfg, args.memory_db, today=clock)
@@ -140,23 +185,23 @@ def run(args, cfg: dict, acfg: dict, mcfg: dict, mcp) -> None:
     guard = Guard(session, registry, args.autonomy, stdin_confirm)
     specs = tool_specs(load_descriptions(args.tools, mcfg["tools_version"] if mcp else None), registry)
     limits = {**acfg["limits"], "max_steps": args.max_steps}
-    llm = LLM(args.run, cfg)
+    llm = LLM(args.run, cfg)                    # one per process: its client is bound to this event loop
     from agent.feedback import DEFAULT_LOG
     fb = {"last": None, "log": args.feedback_log or DEFAULT_LOG,
           "versions": {"prompt": args.prompt, "tools": args.tools, "mcp_tools": mcfg["tools_version"] if mcp else None}}
 
-    def ask(question: str):
+    async def ask(question: str):
         system = load_system_prompt(args.prompt, clock())       # today's date of THIS turn
-        trace = run_turn(session, llm, question, registry, specs, system, limits, guard=guard,
-                         tool_timeout=acfg["tool_timeout_s"], final=acfg["final_call"],
-                         chars_per_token=acfg["chars_per_token"], retry=acfg.get("retries"),
-                         history_max_tokens=acfg.get("history_max_tokens"),
-                         history_summary_chars=acfg.get("history_summary_max_chars"))
+        trace = await arun_turn(session, llm, question, registry, specs, system, limits, guard=guard,
+                               tool_timeout=acfg["tool_timeout_s"], final=acfg["final_call"],
+                               chars_per_token=acfg["chars_per_token"], retry=acfg.get("retries"),
+                               history_max_tokens=acfg.get("history_max_tokens"),
+                               history_summary_chars=acfg.get("history_summary_max_chars"))
         fb["last"] = trace
         print(show(trace), flush=True)
 
     print("loading the search index ...", flush=True)
-    warm_up()
+    await asyncio.to_thread(warm_up)            # CPU-bound index load, off the loop thread
     print(f"model {llm.model} | prompt {args.prompt} | tools {', '.join(registry) or 'none'}"
           f" | max_steps {limits['max_steps']} | autonomy {args.autonomy}"
           + (f" | FAULTS {os.environ['FAULTS']}" if os.environ.get("FAULTS") else "")
@@ -170,11 +215,11 @@ def run(args, cfg: dict, acfg: dict, mcfg: dict, mcp) -> None:
     else:
         print("MCP: off")
     if args.ask:
-        return ask(args.ask)
+        return await ask(args.ask)
     print("Empty line or Ctrl-D to exit.")
     while True:
         try:
-            q = input("\n> ").strip()
+            q = (await ainput("\n> ")).strip()
         except (EOFError, KeyboardInterrupt):
             print()
             break
@@ -188,7 +233,7 @@ def run(args, cfg: dict, acfg: dict, mcfg: dict, mcp) -> None:
             continue
         if mcp is not None:
             ensure_alive(mcp)
-        ask(q)
+        await ask(q)
 
 
 def command(line: str, memory, user_id: str) -> str:
