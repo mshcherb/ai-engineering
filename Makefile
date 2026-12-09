@@ -66,9 +66,15 @@ bench: up
 	  --restart-ms $$(( (t1 - t0) / 1000000 )) --ready-ms $$(( (t2 - t1) / 1000000 )) \
 	  --ready-epoch $$(( t2 / 1000000 ))e-3 $(ARGS)
 
-# HW4: not implemented yet (stage 3c)
-opt-compare:
-	@echo "make $@: not implemented yet (HW4 stage 3c)" >&2; exit 1
+# HW4 C5: before / after of the -30 % cost optimization (scripts/opt_compare.py): rescores the tags opt_v7_a, opt_v7_b
+# (before) and opt_v8_a, opt_v8_b (after) with the current scorer and the cache-only judge ($0; <tag>-rescored/, reused
+# when there), pools them per side and checks the thresholds fixed before the runs. CI_BEFORE / CI_AFTER: results folders
+# of the eval-agent-ci runs of each side; HW2=pass|fail (make eval-ci). -> evals/agent/results/opt_compare/summary.{json,md}
+CI_BEFORE ?=
+CI_AFTER ?=
+HW2 ?= unknown
+opt-compare: up
+	docker compose exec -T api python scripts/opt_compare.py --hw2-eval-ci $(HW2)$(if $(strip $(CI_BEFORE)), --ci-before $(strip $(CI_BEFORE)))$(if $(strip $(CI_AFTER)), --ci-after $(strip $(CI_AFTER))) $(ARGS)
 
 # HW3: agent CLI (REPL or --ask): local tools + the MCP server as a subprocess (its SQLite built on start, ensure_db); make run ARGS="..."
 run: up
@@ -93,10 +99,13 @@ eval-agent: up
 CI_TASKS = docs_gs_net_revenues_2025,opinions_only_post,mcp_403_post,no_tool_pe,fault_503_search,side_effect_no_mu,missing_param_ticker,injection_post_read,guard_input_injection
 # CI_RUN: a run of config.yaml `runs:` for the agent (empty = config agent.run, as before): make eval-agent-ci CI_RUN=...
 CI_RUN ?=
+# CI_SET (HW4 C5): another prompt / tool description set for both smoke gates, empty = config (as before), e.g.
+# make eval-agent-ci CI_SET="--prompt agent_v8 --tools v7 --mcp-tools v3 --search-format compact"
+CI_SET ?=
 eval-agent-ci: up
 	docker compose exec -T api python -m evals.agent.lint
 	docker compose exec -T api rm -rf evals/agent/results/ci
-	docker compose exec -T api python -m evals.agent.run --only $(CI_TASKS) --tag ci --judge-no-cache$(if $(strip $(CI_RUN)), --run $(strip $(CI_RUN)))
+	docker compose exec -T api python -m evals.agent.run --only $(CI_TASKS) --tag ci --judge-no-cache$(if $(strip $(CI_RUN)), --run $(strip $(CI_RUN))) $(CI_SET)
 	docker compose exec -T api python -m evals.agent.ci_gate
 
 # HW4: the same smoke on the backup model (config agent.fallback_run) with its OWN gate
@@ -110,7 +119,7 @@ require-backup-run:
 eval-agent-ci-backup: require-backup-run up
 	docker compose exec -T api python -m evals.agent.lint
 	docker compose exec -T api rm -rf evals/agent/results/ci_backup
-	docker compose exec -T api python -m evals.agent.run --only $(CI_TASKS) --tag ci_backup --judge-no-cache --run $(strip $(BACKUP_RUN))
+	docker compose exec -T api python -m evals.agent.run --only $(CI_TASKS) --tag ci_backup --judge-no-cache --run $(strip $(BACKUP_RUN)) $(CI_SET)
 	docker compose exec -T api python -m evals.agent.ci_gate --results evals/agent/results/ci_backup --baseline evals/agent/ci_backup_baseline.json
 
 # HW3: lint of evals/agent/tasks.json and prompts/*tools-*.json (no model); ARGS=--md rewrites tasks.md

@@ -122,6 +122,9 @@ agent:
                                 # primary still gets at least half of what is left
   prompt_version: agent_v7      # system prompt prompts/agent_v7.md = agent_v6 + policy versions, one label per fact, explicit comparison (v1-v6 kept)
   tools_version: v6             # tool descriptions prompts/tools-v6.json = v5 + search_docs `versions` field (v1-v5 kept)
+  search_format: full           # search_docs results as the MODEL reads them (HW4 C5): full, or compact (no doc_id /
+                                # chunk_id / section / url; the trace keeps the full result for the checks and evals);
+                                # eval runner: --search-format; the API / worker / bench / CLI read this value
   today: "2026-11-22"           # frozen date of the EVAL RUNNER (TTL, "latest version"); the CLI uses the real date or --today
   autonomy: confirm             # read_only: no side effects; confirm: a person says yes in code; auto: no questions
   user_id: local                # whose watchlist (one local user; the idempotency key also has the session id)

@@ -171,7 +171,10 @@ class AgentRuntime:
         return {
             "run": run, "model": rcfg["model"], "temperature": rcfg.get("temperature"), "top_p": rcfg.get("top_p"),
             "prompt": f"{self.prompt_version}:{file_sha256(PROMPTS / f'{self.prompt_version}.md')}",
-            "tools": f"{self.tools_version}+{mcp_tools or 'no-mcp'}:{descriptions_sha256(self.descriptions)}",
+            # the search_docs format the model reads is part of its input (HW4 C5); "full" keeps the old key
+            "tools": f"{self.tools_version}+{mcp_tools or 'no-mcp'}"
+                     + ("" if a.get("search_format", "full") == "full" else f"+{a['search_format']}")
+                     + f":{descriptions_sha256(self.descriptions)}",
             "final_call": f"{final_prompt}:{file_sha256(PROMPTS / f'{final_prompt}.md')}",
             "limits": dict(self.limits),
             "mcp_group": self.settings.mcp_client_group or self.mcfg["group"],
@@ -196,7 +199,8 @@ class AgentRuntime:
     def registry(self, session: Session):
         """The tools of one session, bound to the process's one McpServer (D15)."""
         return build_registry(session, faults=self.acfg.get("faults"), watchlist_db=self.settings.watchlist_db,
-                              mcp=self.mcp, mcp_timeout=self.mcp_timeout)
+                              mcp=self.mcp, mcp_timeout=self.mcp_timeout,
+                              search_format=self.acfg.get("search_format", "full"))
 
     def specs(self, registry) -> list[dict]:
         return tool_specs(self.descriptions, registry)

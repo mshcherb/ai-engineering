@@ -305,7 +305,8 @@ def render_md(s: dict) -> str:
     cs = s.get("cold_start") or {}
     L = [f"# Benchmark `{s.get('tag')}`", "",
          f"Date (UTC): {s.get('date', '—')}; git {s.get('git_sha', '—')}; runs: {s.get('runs', '—')}; "
-         f"prompt {s.get('prompt_version', '—')}, tools {s.get('tools_version', '—')}.",
+         f"prompt {s.get('prompt_version', '—')}, tools {s.get('tools_version', '—')}, mcp tools "
+         f"{s.get('mcp_tools_version', '—')}, search format {s.get('search_format', '—')}.",
          f"Endpoint `POST /v1/ask/stream`, `no_cache=true`, a new session per request; queries "
          f"{s.get('queries', '—')} ({s.get('query_kinds', '—')}); warm passes {s.get('passes', '—')} at concurrency 1, "
          f"one pass at concurrency {s.get('concurrency', '—')}.",
@@ -569,6 +570,8 @@ def main(argv=None) -> int:
     meta = {"tag": args.tag, "date": started.strftime("%Y-%m-%d %H:%M"), "git_sha": args.git_sha,
             "runs": {"run": ag.get("run"), "fallback_run": ag.get("fallback_run")},
             "prompt_version": ag.get("prompt_version"), "tools_version": ag.get("tools_version"),
+            "mcp_tools_version": (ag.get("mcp") or {}).get("tools_version"),        # HW4 C5: the whole set
+            "search_format": ag.get("search_format", "full"),
             "queries": len(queries), "query_kinds": dict(Counter(q.kind for q in queries)),
             "passes": args.passes, "concurrency": args.concurrency, "no_cache": True,
             "endpoint": "POST /v1/ask/stream",

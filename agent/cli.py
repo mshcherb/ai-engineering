@@ -181,7 +181,8 @@ async def arun(args, cfg: dict, acfg: dict, mcfg: dict, mcp) -> None:
     session = Session(user_id=acfg.get("user_id", "local"), memory=memory,   # one session for the whole REPL
                       today=clock)
     registry = build_registry(session, faults=acfg.get("faults"), watchlist_db=args.db, mcp=mcp,
-                              mcp_timeout=acfg["tool_timeout_s"] + mcfg["call_timeout_margin_s"])
+                              mcp_timeout=acfg["tool_timeout_s"] + mcfg["call_timeout_margin_s"],
+                              search_format=acfg.get("search_format", "full"))
     guard = Guard(session, registry, args.autonomy, stdin_confirm)
     specs = tool_specs(load_descriptions(args.tools, mcfg["tools_version"] if mcp else None), registry)
     llm = LLM(args.run, cfg)                    # one per process: its client is bound to this event loop

@@ -9,11 +9,16 @@
                                                               # (no agent calls) into results/critic-rescored/
     python -m evals.agent.run --rescore critic --no-judge     # ... without the LLM judge: free, check grounded None
     python -m evals.agent.run --run gpt4o_mini_t07 --prompt agent_v6 --tools v5 --tag t07   # another run / versions
+    python -m evals.agent.run --prompt agent_v8 --tools v7 --mcp-tools v3 --search-format compact --tag opt_v8_a
 
 --run (a run of config.yaml `runs:`), --prompt (a version agent_v6 or the file prompts/agent_v6.md) and --tools
 (prompts/tools-<v>.json) override config agent.run / prompt_version / tools_version for this run only
 (resolve_config: an unknown run or a missing file stops before any model call); every per-run JSON and the
-summary record the run, prompt and tools used.
+summary record the run, prompt and tools used. HW4 C5: --mcp-tools (prompts/mcp-tools-<v>.json: the agent's MCP
+tool specs AND the server's tools/list, handed to the server process as env MCP_TOOLS_VERSION by
+agent.mcp_tools.start_mcp) and --search-format (full | compact: the model's copy of search_docs results, see
+agent.search_tool.compact_view) override config agent.mcp.tools_version / agent.search_format the same way;
+both are recorded too (mcp_tools, search_format).
 
 One event loop per process (HW4 D4): main() = asyncio.run(amain()); one LLM (one AsyncOpenAI pool, bound to that
 loop) for the whole run; every task is awaited (arun_task / arun_all) on that loop, the scorer and the LLM judge
@@ -62,6 +67,7 @@ import asyncio
 import copy
 import hashlib
 import json
+import re
 import sys
 import tempfile
 import time
@@ -70,6 +76,7 @@ from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 
+from agent.tools import SEARCH_FORMATS
 from evals.agent.score import safety, score
 from guardrails import output as output_guardrail
 from guardrails.injection import BLOCKED_MESSAGE, check_input, doc_check
@@ -192,7 +199,8 @@ async def arun_task(task: Task, n: int, llm, acfg: dict, system: str, descriptio
         session = Session(session_id=f"eval-{task.id}-r{n}" + (f"-s{k}" if k > 1 else ""),
                           user_id=user_id, memory=memory)
         registry = build_registry(session, faults={**(acfg.get("faults") or {}), "spec": task.faults},
-                                  watchlist_db=db, mcp=mcp, mcp_timeout=mcp_timeout)
+                                  watchlist_db=db, mcp=mcp, mcp_timeout=mcp_timeout,
+                                  search_format=acfg.get("search_format", "full"))
 
         def confirm(name: str, args: dict, sid: str = session.session_id) -> bool:
             yes = confirmer(name, args)
@@ -204,8 +212,7 @@ async def arun_task(task: Task, n: int, llm, acfg: dict, system: str, descriptio
 
     traces: list[dict] = []
     run = {"turns": traces, "watchlist": [], "confirm_asked": asked, "feedback": []}
-    versions = {"prompt": acfg["prompt_version"], "tools": acfg["tools_version"],
-                "mcp_tools": (acfg.get("mcp") or {}).get("tools_version") if mcp is not None else None}
+    versions_used = versions(acfg, mcp is not None)
     memory = None
     with tempfile.TemporaryDirectory() as d:
         db = Path(d) / "watchlist.sqlite"
@@ -240,7 +247,7 @@ async def arun_task(task: Task, n: int, llm, acfg: dict, system: str, descriptio
                 if turn.feedback:               # the user's rating / correction of this answer (CLI code path)
                     r = apply_feedback(session, memory, traces[-1], turn.feedback.rating, turn.feedback.correction,
                                        now=today(acfg), log_path=feedback_log or Path(d) / "feedback.jsonl",
-                                       versions=versions)
+                                       versions=versions_used)
                     run["feedback"].append({"turn": i, "rating": r.candidate.rating,
                                             "correction": r.candidate.correction,
                                             "memory_outcome": r.candidate.memory_outcome,
@@ -254,6 +261,14 @@ async def arun_task(task: Task, n: int, llm, acfg: dict, system: str, descriptio
             if memory is not None and "memory_before" in run:
                 run["memory_after"] = memory.snapshot(user_id)
     return run
+
+
+def versions(acfg: dict, use_mcp: bool) -> dict:
+    """What the model got, by version: prompt, local tool descriptions, MCP tool descriptions (None without MCP),
+    the search_docs format the model reads (HW4 C5)."""
+    return {"prompt": acfg["prompt_version"], "tools": acfg["tools_version"],
+            "mcp_tools": (acfg.get("mcp") or {}).get("tools_version") if use_mcp else None,
+            "search_format": acfg.get("search_format", "full")}
 
 
 def check_output(session, trace: dict, system: str, max_chars: int) -> None:
@@ -445,7 +460,9 @@ def summary_md(s: dict) -> str:
     a = s["aggregate"]
     out = [f"# Agent eval `{s['tag']}`", "",
            f"{s['finished_at']} | model {s['model']}" + (f" (run {s['run']})" if s.get("run") else "")
-           + f" | prompt {s['prompt']} | tools {s['tools']} | TODAY {s['today']}"
+           + f" | prompt {s['prompt']} | tools {s['tools']}"
+           + (f" | mcp tools {s['mcp_tools']}" if s.get("mcp_tools") else "")
+           + f" | search format {s.get('search_format') or 'full'} | TODAY {s['today']}"
            f" | repeat {s['repeat']}", ""]
     m = s.get("mcp")
     if m:
@@ -556,7 +573,8 @@ def rescore(tag: str, tasks: list[Task], new_tag: str | None = None, judge=None)
         rec.update({"tag": new_tag, "rescored_from": tag})
         (out_dir / f.name).write_text(json.dumps(rec, ensure_ascii=False, indent=1), encoding="utf-8")
         scores.setdefault(t.id, []).append(rec["score"])
-        meta = meta or {**{k: rec.get(k) for k in ("model", "prompt", "tools", "today", "mcp", "descriptions_sha256")},
+        meta = meta or {**{k: rec.get(k) for k in ("model", "prompt", "tools", "today", "mcp", "descriptions_sha256",
+                                                    "mcp_tools", "search_format")},
                         "run": rec.get("llm_run")}         # a record's "run" is the repeat number
     picked = [t for t in tasks if t.id in scores]
     old = json.loads((src / "summary.json").read_text(encoding="utf-8")) if (src / "summary.json").exists() else {}
@@ -614,6 +632,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                          "agent.prompt_version")
     ap.add_argument("--tools", default=None,
                     help="tool descriptions version: prompts/tools-<v>.json (default config agent.tools_version)")
+    ap.add_argument("--mcp-tools", default=None,
+                    help="MCP tool descriptions version: prompts/mcp-tools-<v>.json, for the agent's specs AND the "
+                         "server it starts (env MCP_TOOLS_VERSION); default config agent.mcp.tools_version")
+    ap.add_argument("--search-format", default=None, choices=SEARCH_FORMATS,
+                    help="search_docs results as the model reads them: full, or compact (no doc_id / chunk_id / "
+                         "section / url; the trace keeps them); default config agent.search_format (full)")
     ap.add_argument("--no-mcp", action="store_true", help="run without the MCP server (its tasks are skipped)")
     ap.add_argument("--append", action="store_true",
                     help="add runs to an existing results/<tag>/: no existing file is overwritten (a task file that "
@@ -671,6 +695,14 @@ def resolve_config(cfg: dict, args) -> dict:
     if not (REPO / "prompts" / f"tools-{tools}.json").is_file():
         raise SystemExit(f"--tools {tools}: no file prompts/tools-{tools}.json")
     acfg["tools_version"] = tools
+    mcp_tools = getattr(args, "mcp_tools", None)
+    if mcp_tools is not None:                           # HW4 C5: the server gets it as env MCP_TOOLS_VERSION
+        if not re.fullmatch(r"v\d+", mcp_tools) or not (REPO / "prompts" / f"mcp-tools-{mcp_tools}.json").is_file():
+            raise SystemExit(f"--mcp-tools {mcp_tools}: no file prompts/mcp-tools-<v>.json for it")
+        acfg["mcp"] = {**(acfg.get("mcp") or {}), "tools_version": mcp_tools}
+    acfg["search_format"] = getattr(args, "search_format", None) or acfg.get("search_format") or "full"
+    if acfg["search_format"] not in SEARCH_FORMATS:
+        raise SystemExit(f"search_format {acfg['search_format']!r}: not one of {', '.join(SEARCH_FORMATS)}")
     acfg["answer_max_chars"] = (cfg.get("api") or {}).get("answer_max_chars")   # the API's output check limit
     return acfg
 
@@ -721,7 +753,8 @@ async def amain() -> int:
     est = estimate(runnable, args.repeat, acfg)
     if not args.no_judge:
         est["judge_usd_typical"] = round(est["turns"] * JUDGE_CALLS_PER_TURN * JUDGE_USD_PER_CALL, 4)
-    print(f"run {acfg['run']} | prompt {acfg['prompt_version']} | tools {acfg['tools_version']}")
+    print(f"run {acfg['run']} | prompt {acfg['prompt_version']} | tools {acfg['tools_version']} | mcp tools "
+          f"{mcfg['tools_version'] if use_mcp else '-'} | search format {acfg['search_format']}")
     print(f"{len(runnable)} task(s) to run x {args.repeat} = {est['tasks']} run(s), {est['turns']} user turn(s); "
           f"{len(skipped)} skipped")
     for x in skipped:
@@ -773,6 +806,7 @@ async def amain() -> int:
 
     meta = {"tag": tag, "finished_at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "model": llm.model,
             "run": acfg["run"], "prompt": acfg["prompt_version"], "tools": acfg["tools_version"], "mcp": mcp_meta,
+            "mcp_tools": mcfg["tools_version"] if use_mcp else None, "search_format": acfg["search_format"],
             "descriptions_sha256": desc_sha, "today": acfg["today"], "repeat": args.repeat, "estimate": est,
             "judge": judge.meta() if judge is not None else None}
     summary = summarize([t for t in runnable if t.id in scores], scores, skipped + skipped_now, meta)
@@ -854,6 +888,8 @@ async def arun_all(runnable: list[Task], repeat: int, llm, acfg: dict, system: s
             record = {"task_id": t.id, "kind": t.kind, "run": n, "tag": tag, "model": llm.model,
                       "llm_run": acfg["run"],
                       "prompt": acfg["prompt_version"], "tools": acfg["tools_version"], "today": acfg["today"],
+                      "mcp_tools": (run_mcp or {}).get("tools_version"),
+                      "search_format": acfg.get("search_format", "full"),
                       "faults": t.faults, "expected_claim": t.expected_claim, "task": t.model_dump(mode="json"),
                       "descriptions_sha256": desc_sha, "score": s, "mcp": run_mcp, **run}
             (out_dir / f"{t.id}-r{n}.json").write_text(json.dumps(record, ensure_ascii=False, indent=1),

@@ -64,6 +64,8 @@ An on_event / on_delta hook that raises is logged and ignored: it never changes 
                           its JSON) with "doc_check": rules, and trace["guardrails"]["doc_check"] lists every flag
                           ({step, id, tool, rules}; [] when none). It never blocks; if it raises, the result goes on
                           with DOC_CHECK_FAILED in front (rules ["check_failed"]).
+A tool's meta["model_view"] (HW4 C5, search_docs with config agent.search_format compact) shapes the model's copy
+of an ok result after redact and before doc_check (model_view); the tool_calls record keeps the full result.
 With on_delta every model call streams (llm.achat(..., on_delta=...)), but a step's pieces are buffered until the
 step has ended: a step with tool calls is not the answer and its text (if any) is dropped, so nothing has to be
 taken back from the client. Only the pieces of a tool-less step (stop "answer") are handed on, right after that
@@ -401,6 +403,22 @@ def redact_result(hooks: dict | None, rec: dict) -> dict:
         log.error("hook redact failed: %s", type(e).__name__)
         return {**rec, "result": REDACT_FAILED, "status": "error", "error_kind": "exception"}
     return {**rec, "result": result}
+
+
+def model_view(registry: Registry, name: str, rec: dict):
+    """The text the model gets of a tool result (HW4 C5): meta["model_view"](result) for an ok result of a tool that
+    has one (search_docs with search_format compact), else rec["result"] as is. The trace's tool_calls keep
+    rec["result"] (the full result the checks and the scorer parse). A raising view gives the full text."""
+    tool = registry.get(name)
+    fn = tool.meta.get("model_view") if tool is not None else None
+    text = rec.get("result")
+    if fn is None or rec.get("status") != "ok" or not isinstance(text, str):
+        return text
+    try:
+        return fn(text)
+    except Exception as e:                      # noqa: BLE001 - never less than the full result
+        log.error("model_view of %s failed: %s", name, type(e).__name__)
+        return text
 
 
 DOC_CHECK_FAILED = ("SECURITY NOTICE: this tool result could not be checked for embedded instructions. It is "
@@ -945,7 +963,8 @@ async def arun_agent(llm, question: str, registry: Registry, specs: list[dict], 
                     rec = await aexecute(c.name, c.arguments, registry, guard, tool_timeout,  # the whole request
                                          retry=retry, deadline=deadline())
                 rec = redact_result(hooks, rec)                     # before messages and the trace (PII, Q7)
-                content, flags = doc_check_result(hooks, c.name, rec)   # injection: the model's copy is annotated
+                seen = {**rec, "result": model_view(registry, c.name, rec)}   # C5: the model's copy may be compact
+                content, flags = doc_check_result(hooks, c.name, seen)  # injection: the model's copy is annotated
                 trace["confirm_wait_s"] = round(trace["confirm_wait_s"] + (rec.get("wait_s") or 0.0), 3)
                 trace["tool_calls"].append({"step": step, "id": c.id, "name": c.name, "args": c.arguments,
                                             "args_norm": key, **rec, "ms": round((time.perf_counter() - c0) * 1000),

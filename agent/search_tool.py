@@ -18,7 +18,7 @@ from pydantic import BeforeValidator, Field, field_validator, model_validator
 
 from agent.session import Session
 from agent.synthetic import SYNTHETIC_CACHE, load_synthetic
-from agent.tools import Args, Out
+from agent.tools import SEARCH_FORMATS, Args, Out  # noqa: F401 - SEARCH_FORMATS re-exported
 from obs import trace as obs_trace
 from rag.index import CHUNK_SETS
 
@@ -161,6 +161,45 @@ class SearchResult(Out):
     versions: list[VersionGroup] | None = None     # several versions of one policy among the hits (label_hits)
     hits: list[Hit]
     note: str | None = None
+
+
+# ---------------------------------------------------------------- the compact view the model may get (HW4 C5)
+
+class CompactHit(Out):
+    """A hit as the model reads it in the compact format: no doc_id, chunk_id, section, url (~385 of ~2060
+    o200k tokens of a mean search result in the 3b traces); the label is how the model cites it."""
+    label: str = Field(pattern=r"^S\d+$")
+    ticker: str | None
+    kind: str
+    period: str
+    title: str
+    text: str
+    truncated: bool
+
+
+class CompactSearchResult(Out):
+    """The model's copy of a SearchResult in the compact format (same field order). The trace's tool_calls keep
+    the full SearchResult: the citation check, the scorer (cited_doc_ids), the LLM judge, the [Sn] labels of the
+    session (chunk_id) and the partial answer all read it from there, never from the model's copy."""
+    query_en: str
+    filters: dict[str, str]
+    versions: list[VersionGroup] | None = None
+    hits: list[CompactHit]
+    note: str | None = None
+
+
+def compact_view(text: str) -> str:
+    """meta["model_view"] of search_docs with search_format compact: the JSON text of a (validated, labelled,
+    redacted) SearchResult -> the JSON text of its CompactSearchResult. A text that is not such a result (an
+    error text, an unexpected shape) is returned as it is: the model then gets the full text, never less data."""
+    try:
+        data = json.loads(text)
+        keep = {k: data[k] for k in CompactSearchResult.model_fields if k in data}
+        keep["hits"] = [{k: h[k] for k in CompactHit.model_fields if k in h} for h in data["hits"]]
+        out = CompactSearchResult.model_validate(keep)
+    except Exception:                           # noqa: BLE001 - not a search result: the full text goes on
+        return text
+    return json.dumps(out.model_dump(mode="json"), ensure_ascii=False)
 
 
 # ---------------------------------------------------------------- the shared retriever
