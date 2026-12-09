@@ -119,6 +119,8 @@ def uncacheable_reason(trace: dict) -> str | None:
         return "memory write"
     if trace.get("output_rules"):               # B3: the output check changed or flagged the answer
         return "output guardrail"
+    if (trace.get("guardrails") or {}).get("doc_check"):   # 3b review N7: a document tool result held an
+        return "document injection"                         # instruction (defence in depth: not served to others)
     if any(c.get("error_kind") in FAILED_TOOL_KINDS for c in trace.get("tool_calls") or []):
         return "tool failed"
     return None

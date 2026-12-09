@@ -27,7 +27,8 @@ Serialization (3b): arq's job and result records are JSON (job_serializer / job_
 read from Redis can run code when it is loaded. Both sides must agree: the API's pool (arq_from_url), the worker
 (WorkerSettings.job_serializer / job_deserializer) and every Job read (arq_job). enqueue() refuses a pool without
 them. An exception result is stored as {"__exception__": type name, ...}: JobFailed comes back as JobFailed, any
-other as a JobError. Jobs queued in pickle format before the switch can no longer be read (status: failed).
+other as a JobError; the exception text is PII-masked first (3b review L7). Jobs queued in pickle format before
+the switch can no longer be read (status: failed).
 """
 import json
 import logging
@@ -80,9 +81,9 @@ def _encode(obj):
     """json default: exceptions (a job's failed result) as a tagged dict; anything else is a TypeError (arq then
     stores 'unable to serialize result' with success=False: surfaced as job_failed, never silently dropped)."""
     if isinstance(obj, JobFailed):
-        return {EXC_TAG: "JobFailed", "error": obj.error, "message": obj.message}
-    if isinstance(obj, BaseException):
-        return {EXC_TAG: type(obj).__name__, "text": str(obj)}
+        return {EXC_TAG: "JobFailed", "error": obj.error, "message": mask_text(str(obj.message))}
+    if isinstance(obj, BaseException):           # its text may quote the question: PII-masked before Redis (3b L7)
+        return {EXC_TAG: type(obj).__name__, "text": mask_text(str(obj))}
     raise TypeError(f"not JSON serializable: {type(obj).__name__}")
 
 

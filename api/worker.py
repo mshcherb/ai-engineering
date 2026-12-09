@@ -56,6 +56,8 @@ async def startup(ctx: dict) -> None:
     install_pii_logging()
     s = ctx.get("settings") or Settings.load()
     ctx["settings"] = s
+    from agent.faults import warn_active
+    warn_active(log, s.llm_faults)                  # 3b L5: FAULTS / LLM_FAULTS on -> a WARNING
     cfg = s.cfg
     ctx["llm_clients"] = model_clients(cfg)     # no provider key: None, the worker runs, every job model_unavailable
     ctx["llm_client"] = ctx["llm_clients"].get(cfg["runs"][cfg["agent"]["run"]]["provider"])

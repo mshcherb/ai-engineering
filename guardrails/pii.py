@@ -6,19 +6,21 @@ agent.guard runs on masked text: named_tickers(mask(t)) == named_tickers(t)).
 
 Rules, in this order (a span taken by an earlier rule is not looked at again):
   1. EMAIL  local@domain.tld (ASCII).
-  2. CARD   13-19 digits, optionally grouped by single spaces or hyphens, that pass the Luhn check.
+  2. CARD   13-19 digits, optionally grouped by single spaces (also no-break U+00A0 / U+202F) or hyphens, or
+            dot-grouped 4.4.4.4(-7) / 4.6.5, that pass the Luhn check.
   3. PHONE  Ukrainian numbers: +380671234567, +38 (067) 123-45-67, 380 67 123 45 67, 067-123-45-67,
             (067) 123 45 67 (the operator code starts with 0; the country code 38 / +38 is optional).
   4. IPN    ІПН / РНОКПП: exactly 10 digits whose 10th digit is the check digit (ipn_valid); a number without
             a valid check digit is not masked.
 Every rule needs a token boundary: no letter, digit or "_" right before or after, and not a piece of a bigger
 number (a digit followed by "." / "," / "-" and more digits; for cards also " "): 58,283, 10-K, $18.68B, 2025 are
-not PII.
+not PII. "/", "?", "=", ":" are ordinary boundaries: a number in a path or a URL is still PII (3b security review).
 So hex ids (session / job ids, key ids) are never masked, even when they hold a long digit run.
-URLs and paths (3b smoke finding): a digit run right after or before "/" (a path segment) or inside a URL token
-(starting with http:// / https:// / www., up to whitespace) is never CARD / PHONE / IPN. An SEC EDGAR accession
-number in a search_docs url (.../edgar/data/886982/000088698225000005/gs-20241231.htm) is 18 digits and may pass
-Luhn by chance. EMAIL is still looked for everywhere (an e-mail in a URL is still an e-mail).
+EDGAR archive paths (3b smoke finding) are the ONLY exemption: the digits of /Archives/edgar/data/<cik>/<accession>
+(cik 1-10 digits, accession 18 digits or 10-2-6 with hyphens, then "/" or the end of the token), with or without
+the sec.gov host in front, are never CARD / PHONE / IPN: an accession number in a search_docs url
+(.../edgar/data/886982/000088698225000005/gs-20241231.htm) is 18 digits and may pass Luhn by chance. Any other
+URL or path gets no exemption. EMAIL is looked for everywhere.
 Masking is idempotent: masked text has nothing left to mask.
 """
 import re
@@ -27,16 +29,21 @@ TYPES = ("EMAIL", "CARD", "PHONE", "IPN")
 MASK = "<PII:{}>"
 MASK_RE = re.compile(r"<PII:(EMAIL|CARD|PHONE|IPN)>")
 
-_BEFORE = r"(?<![\w+/])(?<!\d[.,-])"           # no word char / "+" / "/" before; not after "1," "1." "1-"
-_AFTER = r"(?!\w|/|[.,-]\d)"                    # no word char / "/" after; not followed by ",5" ".5" "-5"
-# a URL token: the digit rules (CARD / PHONE / IPN) skip any match that overlaps one
-URL_RE = re.compile(r"(?:https?://|www\.)[^\s<>\"']+", re.I)
+_BEFORE = r"(?<![\w+])(?<!\d[.,-])"            # no word char / "+" before; not after "1," "1." "1-"
+_AFTER = r"(?!\w|[.,-]\d)"                      # no word char after; not followed by ",5" ".5" "-5"
+_SP = "[ \u00a0\u202f]"                           # a space inside a grouped number (also the no-break spaces)
+# an EDGAR archive path: the digit rules (CARD / PHONE / IPN) skip any match that overlaps its cik / accession
+EDGAR_RE = re.compile(r"/Archives/edgar/data/\d{1,10}/(?:\d{18}|\d{10}-\d{2}-\d{6})(?=/|$|[\s\"'<>)\],])", re.I)
 DIGIT_RULES = ("CARD", "PHONE", "IPN")
 
 EMAIL_RE = re.compile(r"(?<![\w.%+-])[\w.%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}"
                       r"(?![A-Za-z0-9-])")
 # a card is also not a piece of a longer space-grouped digit run ("(?<!\d )", "(?! \d)")
-CARD_RE = re.compile(_BEFORE + r"(?<!\d )\d(?:[ -]?\d){12,18}" + _AFTER + r"(?! \d)")
+# "." only in the strict 4-4-4-4(-3) / Amex 4-6-5 layouts: a free "." grouping matches tables of decimals
+# ("37.72 39.26 39.34 37.72" passed Luhn in data/corpus/chunks.jsonl)
+CARD_RE = re.compile(_BEFORE + "(?<!\\d" + _SP + ")"
+                     + r"(?:\d(?:[ \u00a0\u202f-]?\d){12,18}|\d{4}(?:\.\d{4}){2}\.\d{4,7}|\d{4}\.\d{6}\.\d{5})"
+                     + _AFTER + "(?!" + _SP + "\\d)")
 # plan §2.8 gives (?:\+?38)?[\s(-]*0\d{2}[\s)-]*\d{3}[\s-]?\d{2}[\s-]?\d{2}; that misses "380 67 123 45 67" (the
 # 0 of the operator code glued to 38), hence the three openings. Separators are spaces, "-", "(", ")" only (no
 # newline: a number never spans lines).
@@ -86,13 +93,13 @@ def detect(text: str) -> list[tuple[str, int, int]]:
     if not text:
         return []
     found: list[tuple[str, int, int]] = []
-    urls = [m.span() for m in URL_RE.finditer(text)]
+    exempt = [m.span() for m in EDGAR_RE.finditer(text)]
     for kind, regex, check in RULES:
         for m in regex.finditer(text):
             s, e = m.span()
             if check is not None and not check(m):
                 continue
-            if kind in DIGIT_RULES and any(s < ue and us < e for us, ue in urls):
+            if kind in DIGIT_RULES and any(s < xe and xs < e for xs, xe in exempt):
                 continue
             if any(s < fe and fs < e for _, fs, fe in found):
                 continue

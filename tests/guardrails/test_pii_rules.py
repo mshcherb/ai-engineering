@@ -130,10 +130,49 @@ def test_edgar_urls_not_masked(url):
         assert pii.mask(text) == (text, {}), text
 
 
-@pytest.mark.parametrize("path", ["/edgar/data/000088698225000005", "000088698225000005/gs.htm",
-                                  "docs/4111111111111111/x", "a/3012345670", "/0671234567"])
-def test_digit_runs_in_paths_not_masked(path):
-    assert pii.mask(path) == (path, {}), path
+# 3b security review M1: "/" is an ordinary boundary and a URL token is no exemption; only the digit runs of an EDGAR
+# archive path (/Archives/edgar/data/<cik>/<accession>/) are exempt
+@pytest.mark.parametrize("path,kind", [("docs/4111111111111111/x", "CARD"), ("a/3012345670", "IPN"),
+                                       ("/0671234567", "PHONE"), ("/edgar/data/000088698225000005", "CARD"),
+                                       ("000088698225000005/gs.htm", "CARD")])
+def test_digit_runs_in_paths_masked(path, kind):
+    assert pii.mask(path)[1] == {kind: 1}, path
+
+
+POC_M1 = [("my card /4111111111111111", {"CARD": 1}), ("https://4111111111111111", {"CARD": 1}),
+          ("www.4111111111111111", {"CARD": 1}), ("http://x?4111 1111 1111 1111", {"CARD": 1}),
+          ("https://pay.example/?card=4111111111111111", {"CARD": 1}), ("/+380671234567", {"PHONE": 1}),
+          ("http://t.me/+380671234567", {"PHONE": 1}), ("067-123-45-67/", {"PHONE": 1}),
+          (f"ІПН /{IPN_VALID}", {"IPN": 1}), ("дзвоніть 0671234567/0501234567", {"PHONE": 2}),
+          ("GET /v1/jobs/4111111111111111", {"CARD": 1}), ("4111111111111111/", {"CARD": 1})]
+
+
+@pytest.mark.parametrize("text,counts", POC_M1)
+def test_security_review_poc_masked(text, counts):
+    from guardrails import output
+    masked, got = pii.mask(text)
+    assert got == counts, (text, masked)
+    assert not any(ch.isdigit() for ch in masked.replace("v1", "")), masked
+    assert output.check(text).answer == masked or "<PII:" in output.check(text).answer
+
+
+@pytest.mark.parametrize("card", ["4111.1111.1111.1111", "4111\u00a01111\u00a01111\u00a01111",
+                                  "4111\u202f1111\u202f1111\u202f1111"])
+def test_card_dot_and_nbsp_groups(card):
+    assert pii.mask(f"картка {card} ок") == ("картка <PII:CARD> ок", {"CARD": 1}), card
+
+
+@pytest.mark.parametrize("text", ["https://evil.example/Archives/edgar/data/1/4111111111111111/x",
+                                  "https://www.sec.gov/Archives/edgar/data/886982/4111111111111111/x.htm",
+                                  "https://www.sec.gov/Archives/other/886982/000088698225000005/x.htm",
+                                  "https://www.sec.gov/?q=000088698225000005"])
+def test_edgar_exemption_is_narrow(text):
+    assert pii.mask(text)[1] == {"CARD": 1}, text
+
+
+def test_edgar_dashed_accession_not_masked():
+    url = "https://www.sec.gov/Archives/edgar/data/886982/0000886982-25-000005/gs-20241231.htm"
+    assert pii.mask(url) == (url, {})
 
 
 def test_pii_next_to_a_url_still_masked():

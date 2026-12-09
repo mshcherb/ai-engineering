@@ -153,6 +153,8 @@ def create_app(settings=None) -> FastAPI:
         s = settings if settings is not None else Settings.load()
         if not s.api_keys:
             log.warning("API_KEYS is empty: every /v1 request will be 401")
+        from agent.faults import warn_active
+        warn_active(log, s.llm_faults)                  # 3b L5: FAULTS / LLM_FAULTS on -> a WARNING
         app.state.settings = s
         cfg = s.cfg
         app.state.llm_clients = model_clients(cfg)      # no provider key: None, the process runs, /v1/ask 503

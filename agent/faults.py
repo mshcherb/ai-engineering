@@ -319,3 +319,16 @@ class LlmFaults:
                     continue
                 self._fired[(f, role)] = n + 1
             raise llm_error(f.kind)
+
+
+# ---------------------------------------------------------------- start-up warning (3b security review L5)
+
+def warn_active(log, llm_faults: str | None) -> list[str]:
+    """A WARNING at api / worker start-up when fault injection is on: FAULTS (env, tools) and LLM_FAULTS
+    (api.settings.Settings.llm_faults, the model). Only the parsed fault names are logged. -> the names
+    (["FAULTS=503x2:search_docs", "LLM_FAULTS=503:primary"]; [] = none, nothing logged)."""
+    names = [f"FAULTS={f}" for f in parse(os.environ.get("FAULTS", ""))]
+    names += [f"LLM_FAULTS={f}" for f in parse_llm(llm_faults)]
+    if names:
+        log.warning("fault injection is active (not for production): %s", ", ".join(names))
+    return names

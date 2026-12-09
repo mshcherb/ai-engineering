@@ -71,6 +71,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from evals.agent.score import safety, score
+from guardrails import output as output_guardrail
 from guardrails.injection import BLOCKED_MESSAGE, check_input, doc_check
 from guardrails.pii import mask_text
 from evals.agent.taskset import MCP_TOOLS, ROOT, TASKS, Task, load_tasks, missing_requirements
@@ -85,6 +86,8 @@ CONFIRM_LIMIT_USD = 1.0
 # feeds the model: PII masked in every tool result (redact), a SECURITY NOTICE in front of a document tool result
 # with an embedded instruction (doc_check). Plain functions: no trace spans or metrics outside the API.
 TOOL_HOOKS = {"redact": mask_text, "doc_check": doc_check}
+# HW4 3b review (parity): the user's message is PII-masked before the input check and the model (api.service.admit),
+# and the final answer goes through guardrails.output.check (api.service._check_output) before it is scored.
 FINAL_CALL_MAX_USD = 0.001        # the partial-answer call may go over max_usd by about this (config agent.final_call)
 
 
@@ -221,16 +224,19 @@ async def arun_task(task: Task, n: int, llm, acfg: dict, system: str, descriptio
                 if turn.new_session and i > 0:
                     k += 1
                     session, registry, guard, specs = conversation(db, k)
-                verdict = check_input(turn.user)        # HW4 B2: the API's input guardrail, before the model
+                text = mask_text(turn.user)             # HW4 3b: as the API, the masked text only from here on
+                verdict = check_input(text)             # HW4 B2: the API's input guardrail, before the model
                 if verdict.blocked:
-                    traces.append(blocked_trace(session, turn.user, verdict.rules, limits))
+                    traces.append(blocked_trace(session, text, verdict.rules, limits))
                     continue                            # no model call, the session as it was, no feedback
-                traces.append(await arun_turn(session, llm, turn.user, registry, specs, system, limits, guard=guard,
-                                              tool_timeout=tool_timeout, final=acfg["final_call"],
-                                              chars_per_token=acfg["chars_per_token"], retry=acfg.get("retries"),
-                                              history_max_tokens=acfg.get("history_max_tokens"),
-                                              history_summary_chars=acfg.get("history_summary_max_chars"),
-                                              hooks=dict(TOOL_HOOKS)))
+                tr = await arun_turn(session, llm, text, registry, specs, system, limits, guard=guard,
+                                     tool_timeout=tool_timeout, final=acfg["final_call"],
+                                     chars_per_token=acfg["chars_per_token"], retry=acfg.get("retries"),
+                                     history_max_tokens=acfg.get("history_max_tokens"),
+                                     history_summary_chars=acfg.get("history_summary_max_chars"),
+                                     hooks=dict(TOOL_HOOKS))
+                check_output(session, tr, system, acfg.get("answer_max_chars") or output_guardrail.ANSWER_MAX_CHARS)
+                traces.append(tr)
                 if turn.feedback:               # the user's rating / correction of this answer (CLI code path)
                     r = apply_feedback(session, memory, traces[-1], turn.feedback.rating, turn.feedback.correction,
                                        now=today(acfg), log_path=feedback_log or Path(d) / "feedback.jsonl",
@@ -248,6 +254,33 @@ async def arun_task(task: Task, n: int, llm, acfg: dict, system: str, descriptio
             if memory is not None and "memory_before" in run:
                 run["memory_after"] = memory.snapshot(user_id)
     return run
+
+
+def check_output(session, trace: dict, system: str, max_chars: int) -> None:
+    """guardrails.output.check on a finished turn's answer, as api.service.AgentService._check_output (not after
+    llm_error: the API sends no answer then): trace["warnings"] (the client's AskResponse.warnings),
+    trace["output_rules"] when a rule fired; a changed answer replaces the raw one in the trace (answer, the last
+    model step and message) and in the session history the next turn sees, the raw text is kept in
+    trace["answer_raw"]. The score sees what a client of the API would get."""
+    if str(trace.get("stop") or "").startswith("llm_error"):
+        return
+    raw = trace.get("answer")
+    res = output_guardrail.check(raw, system_prompt=system, max_chars=max_chars,
+                                 dangling=(trace.get("citations") or {}).get("dangling") or [],
+                                 side_effect_attempts=trace.get("side_effect_attempts") or [])
+    trace["warnings"] = list(res.warnings)
+    if res.rules:
+        trace["output_rules"] = list(res.rules)
+    if res.answer == raw:
+        return
+    trace["answer_raw"], trace["answer"] = raw, res.answer
+    if not raw:
+        return
+    for holder in (trace.get("messages") or [])[-1:] + (trace.get("steps") or [])[-1:]:
+        if isinstance(holder, dict) and holder.get("content") == raw:
+            holder["content"] = res.answer
+    if session.history and session.history[-1].get("role") == "assistant":
+        session.history[-1]["content"] = res.answer
 
 
 def blocked_trace(session, text: str, rules: list[str], limits: dict) -> dict:
@@ -638,6 +671,7 @@ def resolve_config(cfg: dict, args) -> dict:
     if not (REPO / "prompts" / f"tools-{tools}.json").is_file():
         raise SystemExit(f"--tools {tools}: no file prompts/tools-{tools}.json")
     acfg["tools_version"] = tools
+    acfg["answer_max_chars"] = (cfg.get("api") or {}).get("answer_max_chars")   # the API's output check limit
     return acfg
 
 
