@@ -174,9 +174,14 @@ async def test_ratelimit_rejection_counted(settings, redis_fake, auth):
     assert value(samples, "ae_ratelimit_window_max_ratio") == pytest.approx(2.0)   # 2 counted of 1 allowed
 
 
-async def test_fallback_and_window_recorded(settings, redis_fake, auth):
+async def test_fallback_and_window_recorded(settings, redis_fake, auth, monkeypatch):
     """LLM_FAULTS=503:primary: every primary attempt fails (5xx), the backup run answers; ae_llm_fallback_total
-    {from,to} and the alert window ae:m:w:llm:{run}:{epoch_min} (900 s TTL) count it."""
+    {from,to} and the alert window ae:m:w:llm:{run}:{epoch_min} (900 s TTL) count it. The window clock
+    (obs.metrics.now) is frozen mid-minute: the attempts of one request must not straddle a minute boundary and
+    write two keys (3c: a rare flake)."""
+    from obs import metrics
+    t = 1_796_682_615.0                                   # 15 s into a minute
+    monkeypatch.setattr(metrics, "now", lambda: t)
     s = settings.model_copy(update={"llm_faults": "503:primary"})
     s._cfg = settings.cfg
     async with running(make_app(s, redis=redis_fake)) as c:
@@ -189,7 +194,7 @@ async def test_fallback_and_window_recorded(settings, redis_fake, auth):
     assert value(samples, "ae_llm_responses_total", run=backup, status="ok") == 1
     assert value(samples, "ae_llm_fallback_total", **{"from": primary, "to": backup}) == 1
     keys = [k async for k in redis_fake.scan_iter(match=f"ae:m:w:llm:{primary}:*")]
-    assert len(keys) == 1
+    assert keys == [f"ae:m:w:llm:{primary}:{int(t) // 60}"]
     w = await redis_fake.hgetall(keys[0])
     assert int(w["calls"]) == attempts and int(w["failed"]) == attempts
     assert 0 < await redis_fake.ttl(keys[0]) <= 900

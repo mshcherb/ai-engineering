@@ -69,7 +69,9 @@ step has ended: a step with tool calls is not the answer and its text (if any) i
 taken back from the client. Only the pieces of a tool-less step (stop "answer") are handed on, right after that
 step. Trade-off: the first token reaches the client when the last model call has finished (TTFT of the token =
 the whole final step), not while it is generated. A partial answer (final_call / code, after a limit) is not
-handed to on_delta: the caller sends trace["answer"] itself.
+handed to on_delta: the caller sends trace["answer"] itself. Because the pieces are held, the loop also passes
+on_reset to a model chain that takes it (agent.llm.FallbackLLM): when the primary run breaks after its first piece
+and the backup run answers the same call, the held pieces are dropped and only the backup's are handed on.
 """
 import asyncio
 import contextvars
@@ -842,6 +844,8 @@ async def arun_agent(llm, question: str, registry: Registry, specs: list[dict], 
     price = getattr(llm, "usd", None)
     sent = last_in = last_out = 0                               # what the last model call saw and wrote
     want_delta = (hooks or {}).get("on_delta") is not None
+    # the model chain can switch runs after the first streamed piece if we drop the pieces held so far (3c)
+    can_reset = want_delta and "on_reset" in inspect.signature(llm.achat).parameters
 
     def deadline() -> float:                                    # moves with the person's confirmation time
         return t0 + trace["confirm_wait_s"] + limits["max_seconds"]
@@ -863,7 +867,12 @@ async def arun_agent(llm, question: str, registry: Registry, specs: list[dict], 
             if not first_piece:
                 first_piece.append(time.perf_counter())
             pieces.append(piece)
+        def on_reset() -> None:                                 # FallbackLLM switched: the backup answers anew
+            pieces.clear()
+            first_piece.clear()
         stream = {"on_delta": on_piece} if want_delta else {}
+        if can_reset:
+            stream["on_reset"] = on_reset
         failed = None
         with obs_trace.span("model", step=len(trace["steps"]) + 1) as msp:
             try:                                                # 1. the model decides: answer or call tools

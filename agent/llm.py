@@ -28,8 +28,9 @@ from obs import metrics as obs_metrics
 from rag.rewrite import load_config
 
 log = logging.getLogger("agent.llm")
-# errors that switch to the backup run (before the first streamed piece): the client's transient errors and a
-# transport error of a stream that broke (httpx.ReadError & co. are not wrapped by the SDK while iterating)
+# errors that switch to the backup run: the client's transient errors and a transport error of a stream that broke
+# (httpx.ReadError & co. are not wrapped by the SDK while iterating). After the first streamed piece only for a
+# caller that buffers the pieces (on_reset, FallbackLLM docstring)
 FALLBACK_ON = RETRYABLE + (httpx.TransportError,)
 
 
@@ -364,9 +365,15 @@ class FallbackLLM:
 
     No switch (the primary's error propagates): a non-transient error (400, 401, ...: the backup would refuse the
     same request), OutOfTime (the request deadline: no time for another run), no backup run, and a streamed call
-    whose primary already handed out a piece of text (§2.7 item 4: after the first token the caller gets the
-    error, never a second text). The last one is decided HERE, by counting the pieces this object relayed to the
-    caller's on_delta, not by any flag inside LLM.
+    whose primary already handed out a piece of text to a caller that cannot take it back (no on_reset: §2.7
+    item 4, after the first token the caller gets the error, never a second text). That is decided HERE, by
+    counting the pieces this object relayed to the caller's on_delta, not by any flag inside LLM.
+
+    Streaming with on_reset (3c, review N8): a caller that buffers the pieces until the call ends (agent.loop holds a
+    step's pieces; the API's SSE sends only the checked final text, guardrails.output) passes on_reset. Then a
+    switchable failure after the primary's first piece switches too: on_reset() is called first (the caller drops
+    the primary's partial pieces), and the backup's pieces follow, so the caller ends with one text, the backup's.
+    The primary's partial generation is paid and lost (its usage never arrives on a broken stream).
 
     The primary's budget (config agent.fallback, applied by build_llm only when there is a backup, so the switch
     comes in time): every primary attempt is wall-bounded (primary_timeout_s, LLM.wall_bound: also a hang the SDK
@@ -404,7 +411,10 @@ class FallbackLLM:
                            self.backup.with_faults(faults) if self.backup is not None else None, self.reserve_s)
 
     async def achat(self, messages: list[dict], specs: list[dict] | None = None, max_tokens: int | None = None,
-                    deadline: float | None = None, on_delta: Callable[[str], Any] | None = None) -> Reply:
+                    deadline: float | None = None, on_delta: Callable[[str], Any] | None = None,
+                    on_reset: Callable[[], Any] | None = None) -> Reply:
+        """As LLM.achat; on_reset (sync or async, only with on_delta): the caller buffers the pieces and can drop
+        them, so a switch after the primary's first piece is allowed (class docstring)."""
         relayed = 0
 
         async def relay(piece: str):
@@ -422,16 +432,20 @@ class FallbackLLM:
             return await self.primary.achat(messages, specs, max_tokens, primary_deadline,
                                             relay if on_delta is not None else None)
         except OutOfTime as e:              # the request deadline: propagate; only the primary's share: switch
-            if (self.backup is None or relayed or deadline is None or primary_deadline >= deadline
-                    or time.perf_counter() >= deadline):
+            if (self.backup is None or (relayed and on_reset is None) or deadline is None
+                    or primary_deadline >= deadline or time.perf_counter() >= deadline):
                 raise
             first = e
         except FALLBACK_ON as e:
-            if self.backup is None or relayed:
+            if self.backup is None or (relayed and on_reset is None):
                 raise
             first = e
-        log.warning("model run %s failed (%s); the backup run %s answers", self.primary.run,
-                    type(first).__name__, self.backup.run)
+        log.warning("model run %s failed (%s, after %d streamed piece(s)); the backup run %s answers",
+                    self.primary.run, type(first).__name__, relayed, self.backup.run)
+        if relayed:                         # the caller drops the primary's partial text (nothing went out)
+            res = on_reset()
+            if inspect.isawaitable(res):
+                await res
         obs_metrics.inc("ae_llm_fallback_total", **{"from": self.primary.run, "to": self.backup.run})
         reply = await self.backup.achat(messages, specs, max_tokens, deadline, on_delta)
         reply.run, reply.fallback, reply.fallback_error = self.backup.run, True, type(first).__name__

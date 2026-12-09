@@ -16,14 +16,14 @@ text/event-stream, one `event: <name>` + one `data: <json>` line per event, blan
     token    {"text": piece} of the CHECKED final answer, in small pieces (TOKEN_CHARS); joined == done.answer.
              ttft_token ends at the first one
     done     the AskResponse fields (fallback, degraded, warnings included); a stale answer adds its own warning
-    error    instead of done: {error, message, retry_after}; both models down and no stale copy, or the primary's
-             stream broke after its first piece (§2.7 item 4: no switch then) -> model_unavailable
+    error    instead of done: {error, message, retry_after}; both models down and no stale copy, or a
+             non-transient model error (no switch) -> model_unavailable
 Output check (B3, user decision at pause 2, variant A): nothing unchecked reaches the client. The model's pieces
 (on_delta) are only counted here, never sent; the turn's answer is checked whole by guardrails.output inside
 AgentService.run (before the session save and the cache write), and only then sent as token events. So
-ttft_token = time to the first token of the checked text. The fallback's "first token" (B8: before it -> backup
-run, after it -> error) is the primary model's first piece to the server, which the client does not see
-(guardrails.output docstring).
+ttft_token = time to the first token of the checked text. Since the model's pieces never reach the client, a
+primary stream that breaks with a transient error even after its first piece switches to the backup run (3c: the
+loop drops the primary's held pieces via FallbackLLM's on_reset; guardrails.output docstring).
 TTFT (plan §2.11, D17): ttft_event_ms (meta sent) and ttft_token_ms (first checked token sent), ms since the request
 came in (request.state.t0), noted into the request summary when they happen (obs.trace `request` span ->
 ae_ttft_seconds{kind=event|token}); also for a cache hit and a stale answer.

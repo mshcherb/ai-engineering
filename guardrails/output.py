@@ -33,12 +33,12 @@ The answer schema itself is guaranteed by api.schemas.AskResponse (extra="forbid
 SSE (user decision at pause 2, variant A): the final text is buffered on the server, checked whole, and only the
 checked text is sent as `token` events in small pieces (api.routes.ask); `step` events still stream live. So the
 client's first token comes after the check (ttft_token, plan §2.11, D17). The model call itself still streams
-(agent.loop on_delta): for the fallback (B8, plan §2.7 item 4: "a failure before the first token switches to the
-backup run, after it is an error event") the "first token" is the first piece the PRIMARY model sent to the server
-(agent.llm.FallbackLLM counts the pieces it relays), which the client never sees. A primary stream that breaks
-after its first piece is therefore still an `event: error`, not a switch, although nothing reached the client:
-the rule is kept as B8 implemented it (a second model run after a partial generation would double the cost of
-the turn), and the client never gets two texts either way.
+(agent.loop on_delta), but its pieces stay on the server, so for the fallback (B8, plan §2.7 item 4) nothing has
+reached the client when the PRIMARY model breaks, before or after its first piece: since 3c (review N8) a transient
+failure after the first piece also switches to the backup run (agent.loop passes on_reset to
+agent.llm.FallbackLLM; the primary's partial pieces are dropped, the backup's text is the one checked and sent).
+`event: error` stays for both runs failing (no stale copy) and for a non-transient error. The cost: the primary's
+partial generation is paid and lost.
 """
 import json
 import re

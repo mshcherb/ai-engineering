@@ -34,7 +34,8 @@ MSG = "Сервіс моделі тимчасово недоступний, сп
 
 class Upstream:
     """The OpenRouter stand-in. mode per role: "ok" | an HTTP status | "stream_break" (one chunk, then a read
-    timeout) | "hang" (the response never comes: asyncio sleep far past every timeout). Counts the requests per
+    timeout) | "stream_apierror" (one chunk, then an error object: openai.APIError, not transient) | "hang" (the
+    response never comes: asyncio sleep far past every timeout). Counts the requests per
     role. Async handler: httpx.MockTransport awaits it on an AsyncClient."""
 
     def __init__(self):
@@ -54,8 +55,11 @@ class Upstream:
         if isinstance(mode, int):
             return httpx.Response(mode, json={"error": {"message": f"{who} down", "code": mode}})
         if body.get("stream"):
-            chunks = [text[:10], text[10:]] if mode != "stream_break" else [text[:10]]
+            chunks = [text[:10], text[10:]] if mode not in ("stream_break", "stream_apierror") else [text[:10]]
             data = "".join(f"data: {json.dumps(chunk(c))}\n\n" for c in chunks)
+            if mode == "stream_apierror":                   # one chunk, then a (non-transient) error object
+                data += 'data: {"error": {"message": "bad request", "code": 400}}\n\n'
+                return httpx.Response(200, text=data, headers={"content-type": "text/event-stream"})
             if mode == "stream_break":
                 return httpx.Response(200, stream=BrokenStream(data), headers={"content-type": "text/event-stream"})
             data += f"data: {json.dumps(usage_chunk())}\n\ndata: [DONE]\n\n"
@@ -314,19 +318,8 @@ async def test_stream_primary_down_before_first_token_uses_backup(upstream, base
     assert upstream.seen == {"primary": 0, "backup": 1}
 
 
-async def test_stream_failure_after_first_token_error_event(upstream, base_cfg, tmp_path, redis_fake):
-    """§2.7 item 4: the primary's stream broke after its first piece -> no switch, event error + retry_after."""
-    upstream.mode["primary"] = "stream_break"
-    s = make_settings(base_cfg, tmp_path)
-    async with running(fallback_app(s, redis_fake)) as client:
-        r = await stream(client, no_cache=True)
-    assert r.status_code == 200, r.text
-    events = parse_sse(r.text)
-    assert events[-1][0] == "error", events
-    err = events[-1][1]
-    assert err == {"error": "model_unavailable", "message": MSG, "retry_after": 30}
-    assert upstream.seen == {"primary": 1, "backup": 0}
-    assert not any(n == "done" for n, _ in events)
+# the primary's stream breaking after its first piece (3c: a switch to the backup, the client saw nothing):
+# tests/api/test_sse_fallback.py
 
 
 # ---------------------------------------------------------------- never a 500

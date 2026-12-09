@@ -4,9 +4,10 @@ Seams (agent/llm.py):
 - FallbackLLM(primary: LLM, backup: LLM | None): the same achat interface as LLM. The primary with its own retries;
   on a RETRYABLE error the backup run answers (Reply.run = the backup's run, Reply.fallback = True,
   Reply.fallback_error = the primary's error class). No switch: a non-transient error (e.g. 400), OutOfTime (the
-  request deadline), no backup, or a stream that already handed out its first piece (§2.7 item 4: after the
-  first token the caller gets the error). Eligibility is decided by FallbackLLM's own count of the pieces it
-  relayed, not by LLM internals.
+  request deadline), no backup, or a stream that already handed out its first piece to a caller without on_reset
+  (§2.7 item 4: after the first token the caller gets the error). With on_reset (3c: a buffering caller, the
+  agent loop) the switch happens after the first piece too, on_reset() first. Eligibility is decided by
+  FallbackLLM's own count of the pieces it relayed, not by LLM internals.
 - build_llm(cfg, clients: {provider: AsyncOpenAI | None}, faults_spec) -> FallbackLLM of agent.run and
   agent.fallback_run (None when the primary's client is missing); for_request() = the same runs with fresh
   LLM_FAULTS counters.
@@ -60,6 +61,9 @@ class Upstream:
         if mode == "stream_ok":
             return httpx.Response(200, text=sse_chunks(f"{who} ", "answer"),
                                   headers={"content-type": "text/event-stream"})
+        if mode == "stream_apierror":                         # one chunk, then an error object in the stream
+            text = sse_chunks(f"{who} ", None) + 'data: {"error": {"message": "bad request", "code": 400}}\n\n'
+            return httpx.Response(200, text=text, headers={"content-type": "text/event-stream"})
         if mode in ("stream_break", "stream_dead"):          # dead: drops before the first chunk
             text = sse_chunks(f"{who} ", None) if mode == "stream_break" else ""
             return httpx.Response(200, stream=BrokenStream(text), headers={"content-type": "text/event-stream"})
@@ -187,14 +191,75 @@ async def test_stream_dies_before_first_chunk_backup_streams(sleeps):
 
 
 async def test_stream_fails_after_first_piece_no_fallback(sleeps):
-    """§2.7 item 4: after the first token the caller gets the error (SSE: event error + retry_after), even though
-    the error itself (a read timeout) is one that switches before the first token."""
+    """§2.7 item 4, a caller WITHOUT on_reset (it may have shown the piece): after the first token the caller gets
+    the error, even though the error itself (a read timeout) is one that switches before the first token."""
     up = Upstream(primary="stream_break", backup="stream_ok")
     pieces = []
     with pytest.raises((openai.APITimeoutError, httpx.ReadTimeout)):     # the SDK wraps the read timeout
         await fallback_llm(up, retries=2).achat(MSGS, on_delta=pieces.append)
     assert pieces == ["primary "]
     assert up.seen == {"primary": 1, "backup": 0}       # neither retried nor switched: the text went out
+
+
+# ---------------------------------------------------------------- 3c: buffered caller (on_reset) after the first piece
+# A caller that holds the streamed pieces until the call ends (agent.loop: the API's SSE sends only the checked
+# text) passes on_reset; then a RETRYABLE primary failure after its first piece still switches: on_reset() is
+# called (the caller drops the primary's partial pieces) and the backup answers the same call.
+
+class Collector:
+    def __init__(self):
+        self.pieces, self.resets = [], 0
+
+    def on_delta(self, piece):
+        self.pieces.append(piece)
+
+    def on_reset(self):
+        self.resets += 1
+        self.pieces.clear()
+
+
+async def test_buffered_stream_fails_after_first_piece_backup_answers(sleeps, monkeypatch):
+    seen = []
+    monkeypatch.setattr(llm_mod.obs_metrics, "inc", lambda name, **labels: seen.append((name, labels)))
+    up = Upstream(primary="stream_break", backup="stream_ok")
+    c = Collector()
+    r = await fallback_llm(up, retries=2).achat(MSGS, on_delta=c.on_delta, on_reset=c.on_reset)
+    assert (r.content, r.run, r.fallback) == ("backup answer", "b", True)
+    assert r.fallback_error
+    assert c.resets == 1 and c.pieces == ["backup ", "answer"]      # only the backup's text is left
+    assert up.seen == {"primary": 1, "backup": 1}       # the primary is not retried after a piece; the backup is
+    assert ("ae_llm_fallback_total", {"from": "r", "to": "b"}) in seen
+
+
+async def test_buffered_stream_both_fail_after_first_piece_raises(sleeps):
+    up = Upstream(primary="stream_break", backup="stream_break")
+    c = Collector()
+    with pytest.raises((openai.APITimeoutError, httpx.ReadTimeout)):
+        await fallback_llm(up, retries=0).achat(MSGS, on_delta=c.on_delta, on_reset=c.on_reset)
+    assert up.seen == {"primary": 1, "backup": 1}
+    assert c.resets == 1
+
+
+async def test_buffered_stream_non_transient_after_first_piece_no_switch(sleeps):
+    up = Upstream(primary="stream_apierror", backup="stream_ok")
+    c = Collector()
+    with pytest.raises(openai.APIError) as ei:
+        await fallback_llm(up, retries=2).achat(MSGS, on_delta=c.on_delta, on_reset=c.on_reset)
+    assert not isinstance(ei.value, (openai.APITimeoutError, openai.APIConnectionError))
+    assert up.seen == {"primary": 1, "backup": 0}
+    assert c.resets == 0
+
+
+async def test_loop_hands_on_only_the_backup_pieces(sleeps, registry, limits):
+    """agent.loop passes on_reset to a FallbackLLM: the pieces it hands to its on_delta hook are the backup's own
+    (not the primary's partial text + the backup's, and not one merged piece)."""
+    import agent.loop as loop
+    up = Upstream(primary="stream_break", backup="stream_ok")
+    got = []
+    t = await loop.arun_agent(fallback_llm(up, retries=0), "q", registry, [], "system", limits,
+                              hooks={"on_delta": got.append})
+    assert (t["stop"], t["answer"]) == ("answer", "backup answer")
+    assert got == ["backup ", "answer"]
 
 
 # ---------------------------------------------------------------- factory, per-request faults, prices

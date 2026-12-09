@@ -181,3 +181,36 @@ def test_pii_next_to_a_url_still_masked():
     assert masked == f"{url} картка <PII:CARD>, тел. <PII:PHONE>, <PII:EMAIL>", masked
     assert counts == {"CARD": 1, "PHONE": 1, "EMAIL": 1}
     assert pii.mask("www.example.com/x?mail=ivan@example.com")[1] == {"EMAIL": 1}     # e-mail: everywhere
+
+
+# 3c (carried from 3b): a Luhn-valid card run glued to the WORD in front of it ("card4111...", "номер4111 ...") is
+# masked (only the digits); a hex token (hex letters a-f only around / inside it: ids, hashes) stays untouched
+GLUED_CARDS = [("card4111111111111111", "card<PII:CARD>"),
+               ("номер4111 1111 1111 1111", "номер<PII:CARD>"),
+               ("картка4111111111111111", "картка<PII:CARD>"),
+               ("Card4111-1111-1111-1111 ok", "Card<PII:CARD> ok"),
+               ("my card:visa4111111111111111.", "my card:visa<PII:CARD>."),
+               ("номер5500000000000004, дякую", "номер<PII:CARD>, дякую")]
+
+
+@pytest.mark.parametrize("text,masked", GLUED_CARDS)
+def test_card_glued_to_letters_masked(text, masked):
+    assert pii.mask(text) == (masked, {"CARD": 1}), text
+    assert pii.mask(masked) == (masked, {})                  # idempotent
+
+
+@pytest.mark.parametrize("text", ["a3f94111111111111111b2", "abcdef4111111111111111", "deadbeef4111111111111111",
+                                  "ABCDEF4111111111111111", "a3f94111111111111111", "card4111111111111112",
+                                  "card4111111111111111x", "card_4111111111111111", "x1card4111111111111111",
+                                  "card411111111111", "/v1/jobs/a3f94111111111111111"])
+def test_hex_and_other_glued_runs_not_masked(text):
+    """Hex tokens (only a-f letters before the digits, or letters after them), a run without Luhn, letters after
+    the run, an "_" / digits inside the prefix, and runs shorter than 13 digits are not glued cards."""
+    assert pii.mask(text) == (text, {}), text
+
+
+def test_glued_card_rule_keeps_edgar_and_url_exemptions():
+    for url in EDGAR_URLS:
+        assert pii.mask(url) == (url, {})
+    assert pii.mask("https://pay.example/?card=4111111111111111")[1] == {"CARD": 1}
+    assert pii.mask("https://pay.example/cardno4111111111111111")[0] == "https://pay.example/cardno<PII:CARD>"
