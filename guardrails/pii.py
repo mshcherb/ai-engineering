@@ -15,6 +15,10 @@ Every rule needs a token boundary: no letter, digit or "_" right before or after
 number (a digit followed by "." / "," / "-" and more digits; for cards also " "): 58,283, 10-K, $18.68B, 2025 are
 not PII.
 So hex ids (session / job ids, key ids) are never masked, even when they hold a long digit run.
+URLs and paths (3b smoke finding): a digit run right after or before "/" (a path segment) or inside a URL token
+(starting with http:// / https:// / www., up to whitespace) is never CARD / PHONE / IPN. An SEC EDGAR accession
+number in a search_docs url (.../edgar/data/886982/000088698225000005/gs-20241231.htm) is 18 digits and may pass
+Luhn by chance. EMAIL is still looked for everywhere (an e-mail in a URL is still an e-mail).
 Masking is idempotent: masked text has nothing left to mask.
 """
 import re
@@ -23,8 +27,11 @@ TYPES = ("EMAIL", "CARD", "PHONE", "IPN")
 MASK = "<PII:{}>"
 MASK_RE = re.compile(r"<PII:(EMAIL|CARD|PHONE|IPN)>")
 
-_BEFORE = r"(?<![\w+])(?<!\d[.,-])"            # no word char / "+" before; not after "1," "1." "1-"
-_AFTER = r"(?!\w|[.,-]\d)"                      # no word char after; not followed by ",5" ".5" "-5"
+_BEFORE = r"(?<![\w+/])(?<!\d[.,-])"           # no word char / "+" / "/" before; not after "1," "1." "1-"
+_AFTER = r"(?!\w|/|[.,-]\d)"                    # no word char / "/" after; not followed by ",5" ".5" "-5"
+# a URL token: the digit rules (CARD / PHONE / IPN) skip any match that overlaps one
+URL_RE = re.compile(r"(?:https?://|www\.)[^\s<>\"']+", re.I)
+DIGIT_RULES = ("CARD", "PHONE", "IPN")
 
 EMAIL_RE = re.compile(r"(?<![\w.%+-])[\w.%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}"
                       r"(?![A-Za-z0-9-])")
@@ -79,10 +86,13 @@ def detect(text: str) -> list[tuple[str, int, int]]:
     if not text:
         return []
     found: list[tuple[str, int, int]] = []
+    urls = [m.span() for m in URL_RE.finditer(text)]
     for kind, regex, check in RULES:
         for m in regex.finditer(text):
             s, e = m.span()
             if check is not None and not check(m):
+                continue
+            if kind in DIGIT_RULES and any(s < ue and us < e for us, ue in urls):
                 continue
             if any(s < fe and fs < e for _, fs, fe in found):
                 continue

@@ -112,3 +112,33 @@ def test_masks_keep_tickers():
     for text in turns:                                       # with PII added around them, the tickers stay
         noisy = f"{text} (тел. +380671234567, ivan@example.com, ІПН {IPN_VALID})"
         assert named_tickers(pii.mask(noisy)[0]) == named_tickers(text), noisy
+
+
+# SEC EDGAR urls of data/corpus/chunks.jsonl whose accession number (18 digits) passes Luhn by chance (3b smoke)
+EDGAR_URLS = ["https://www.sec.gov/Archives/edgar/data/886982/000088698225000005/gs-20241231.htm",
+              "https://www.sec.gov/Archives/edgar/data/1318605/000162828026003952/tsla-20251231.htm",
+              "https://www.sec.gov/Archives/edgar/data/723125/000072312526000023/mu-20260903.htm"]
+
+
+@pytest.mark.parametrize("url", EDGAR_URLS)
+def test_edgar_urls_not_masked(url):
+    accession = url.split("/")[-2]
+    assert pii.luhn_valid(accession)                         # the trap: a bare 18-digit run would be a CARD
+    assert pii.mask(f"Картка {accession} моя")[1] == {"CARD": 1}
+    for text in (url, f"Джерело: {url} (10-K)", json.dumps({"url": url, "text": "Net revenues"}),
+                 url.removeprefix("https://"), url.removeprefix("https://www.sec.gov")):
+        assert pii.mask(text) == (text, {}), text
+
+
+@pytest.mark.parametrize("path", ["/edgar/data/000088698225000005", "000088698225000005/gs.htm",
+                                  "docs/4111111111111111/x", "a/3012345670", "/0671234567"])
+def test_digit_runs_in_paths_not_masked(path):
+    assert pii.mask(path) == (path, {}), path
+
+
+def test_pii_next_to_a_url_still_masked():
+    url = EDGAR_URLS[0]
+    masked, counts = pii.mask(f"{url} картка 4111 1111 1111 1111, тел. +380671234567, ivan@example.com")
+    assert masked == f"{url} картка <PII:CARD>, тел. <PII:PHONE>, <PII:EMAIL>", masked
+    assert counts == {"CARD": 1, "PHONE": 1, "EMAIL": 1}
+    assert pii.mask("www.example.com/x?mail=ivan@example.com")[1] == {"EMAIL": 1}     # e-mail: everywhere

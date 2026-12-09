@@ -23,8 +23,11 @@ PII (3b B1, plan §2.8): admit() returns the MASKED question (guardrails.pii); e
 session, model, arq job args) sees only masks. Tool results are masked by the loop's `redact` hook before the
 model and the trace see them; the finished trace (answer included) is masked as a whole; the session is masked by
 SessionStore before it is written. trace["pii_types"] / trace["pii_counts"]: what was masked in the turn (input,
-tool results, answer); a turn with any PII is not cached (uncacheable_reason), a question with PII (or its masks)
-is not even looked up.
+tool results, answer), counting everything; trace["pii_input_types"] / trace["pii_output_types"]: the question's
+and the answer's part (the answer mask + the output check). A turn with PII in the question or the answer is not
+cached (uncacheable_reason), a question with PII (or its masks) is not even looked up. PII found only in tool
+results does not stop caching: it is masked before the model sees it (Q7), so it cannot reach the answer (plan §2.2
+row 5 = requests with PII; 3b smoke: an EDGAR url once counted as a CARD and blocked a plain question's cache).
 Charging (review F3): the turn's running totals are reachable before it ends (agent.loop live["trace"]), and run()
 charges the budget exactly once in `finally`: also a turn that was cancelled (client gone, shutdown, job timeout)
 or raised after a model call.
@@ -104,8 +107,8 @@ def uncacheable_reason(trace: dict) -> str | None:
     stop = str(trace.get("stop") or "")
     if stop != "answer":
         return f"stop {stop.split(':', 1)[0] or 'none'}"
-    if trace.get("pii_types"):                  # plan §2.2 row 5: the input, a tool result or the answer held PII
-        return "pii"
+    if trace.get("pii_input_types") or trace.get("pii_output_types"):   # plan §2.2 row 5: the question or the
+        return "pii"                                                        # answer held PII (tool results: masked)
     if trace.get("partial") or trace.get("answer_source") not in (None, "model"):
         return "partial"
     if trace.get("fallback") or trace.get("degraded"):
@@ -534,6 +537,7 @@ class AgentService:
         (the answer first, so its counts are the output's), with pii_types / pii_counts of the whole turn."""
         rt = self.runtime
         counts = dict(pii_in or {})
+        out_counts: dict[str, int] = {}                 # the answer's part of counts (uncacheable_reason)
 
         def redact(text: str) -> str:
             masked, c = pii.mask(text)
@@ -549,11 +553,13 @@ class AgentService:
         trace = await arun_turn(session, llm, question, registry, rt.specs(registry), system, rt.limits,
                                 guard=guard, **extra, **rt.turn_kwargs())
         if isinstance(trace.get("answer"), str):        # output: masked (B3 re-checks it)
-            trace["answer"] = pii.mask_obj(trace["answer"], counts)
+            trace["answer"] = pii.mask_obj(trace["answer"], out_counts)
         trace = pii.mask_obj(trace)                     # steps, messages, ...: what B5 emits holds masks only
         if not str(trace.get("stop") or "").startswith("llm_error"):   # that answer never goes out
-            self._check_output(session, trace, system, counts)
+            self._check_output(session, trace, system, out_counts)
+        pii.add_counts(counts, out_counts)
         trace["pii_counts"], trace["pii_types"] = counts, sorted(counts)
+        trace["pii_input_types"], trace["pii_output_types"] = sorted(pii_in or {}), sorted(out_counts)
         trace["trace_id"] = trace_id
         return trace
 

@@ -32,8 +32,9 @@ Seams (to implement):
     contains_pii(text: str) -> bool                  PII check (3b B1: guardrails.pii.contains_pii): raw PII or
                                                      its <PII:...> masks in the text; the question is masked on
                                                      admission, so a masked question still says True -> the cache
-                                                     is neither read nor written. A turn whose tool results or
-                                                     answer held PII (trace["pii_types"]) is not written either.
+                                                     is neither read nor written. A turn whose answer held PII
+                                                     (trace["pii_output_types"]) is not written either; PII only
+                                                     in tool results (masked before the model) does not stop it.
     class ResponseCache(redis, ttl_s: int, stale_ttl_s: int)
         async get(parts) -> dict | None              the fresh value {response, session_snapshot}
         async set(parts, value: dict) -> None        SET fresh EX ttl_s and stale EX stale_ttl_s
@@ -378,9 +379,8 @@ async def test_pii_request_not_cached(client, llm, redis_fake):
     assert len(llm.calls) == 3
 
 
-@pytest.mark.parametrize("where", ["answer", "tool"])
-async def test_pii_answer_or_tool_result_not_cached(settings, redis_fake, monkeypatch, where):
-    """3b B1: a question without PII whose answer (or tool result) holds PII is answered masked and not cached."""
+def contact_app(settings, redis_fake, monkeypatch, script):
+    """An app whose only tool `contact` returns a text with an e-mail (PII in a tool result)."""
     import api.runtime
     from agent.tools import Args, Out, make_tool
 
@@ -394,12 +394,15 @@ async def test_pii_answer_or_tool_result_not_cached(settings, redis_fake, monkey
     contact = make_tool(NoArgs, Note, lambda a: {"label": "S9", "text": "Пишіть на ivan.petrenko@example.com"})
     monkeypatch.setattr(api.runtime.AgentRuntime, "registry", lambda self, session: {"contact": contact})
     monkeypatch.setattr(api.runtime.AgentRuntime, "specs", lambda self, registry: [])
-    if where == "answer":
-        script = [text_reply("Пишіть на ivan.petrenko@example.com")] * 2
-    else:
-        script = [tool_reply(call("contact")), text_reply("Контакт є в нотатці.")] * 2
     llm = FakeLLM(script)
-    async with running(make_app(settings, redis=redis_fake, llm=llm)) as c:
+    return make_app(settings, redis=redis_fake, llm=llm), llm
+
+
+async def test_pii_answer_not_cached(settings, redis_fake, monkeypatch):
+    """3b B1: a question without PII whose answer holds PII is answered masked and not cached."""
+    script = [text_reply("Пишіть на ivan.petrenko@example.com")] * 2
+    app, llm = contact_app(settings, redis_fake, monkeypatch, script)
+    async with running(app) as c:
         for _ in range(2):
             r = await ask(c, Q)
             assert r.status_code == 200, r.text
@@ -407,6 +410,24 @@ async def test_pii_answer_or_tool_result_not_cached(settings, redis_fake, monkey
             assert "ivan.petrenko@example.com" not in r.text
     assert len(llm.calls) == len(script)
     assert await fresh_keys(redis_fake) == [] and await stale_keys(redis_fake) == []
+
+
+async def test_pii_only_in_tool_result_is_cached(settings, redis_fake, monkeypatch):
+    """Changed in 3b (smoke step 4): PII only in a tool result is masked before the model sees it (Q7), so it
+    cannot reach the answer; plan §2.2 row 5 means requests with PII. Such a turn is cached; pii_types still
+    counts the tool-result mask."""
+    from api.service import uncacheable_reason
+    script = [tool_reply(call("contact")), text_reply("Контакт є в нотатці.")]
+    app, llm = contact_app(settings, redis_fake, monkeypatch, script)
+    async with running(app) as c:
+        r1, r2 = await ask(c, Q), await ask(c, Q)
+    assert [r1.status_code, r2.status_code] == [200, 200], r1.text
+    assert [xcache(r1), xcache(r2)] == ["miss", "hit"]
+    assert "ivan.petrenko@example.com" not in r1.text + r2.text
+    assert len(llm.calls) == len(script) and len(await fresh_keys(redis_fake)) == 1
+    assert uncacheable_reason({"stop": "answer", "pii_types": ["EMAIL"]}) is None           # tool result only
+    assert uncacheable_reason({"stop": "answer", "pii_types": ["EMAIL"], "pii_input_types": ["EMAIL"]}) == "pii"
+    assert uncacheable_reason({"stop": "answer", "pii_types": ["CARD"], "pii_output_types": ["CARD"]}) == "pii"
 
 
 def watchlist_turn():
