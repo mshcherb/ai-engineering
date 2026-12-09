@@ -157,7 +157,7 @@ eval-answers: up
 # HW2: what CI runs (.github/workflows/evals.yml): answers + LLM judge + the gate from evals/baseline.json
 eval-ci: up
 	docker compose exec api python -m evals.testset
-	docker compose exec api python -m evals.answer_eval --judge --gate
+	docker compose exec api python -m evals.answer_eval --judge --gate --no-rewrite-cache
 
 # HW2: judge vs hand labels (evals/labels.jsonl); ARGS="--run gpt4o_mini_t0 --grounded-prompt judge_grounded_v3"
 calibrate: up

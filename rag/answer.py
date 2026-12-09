@@ -24,7 +24,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from extractor.run import load_prompt
 from extractor.schema import json_schema
-from rag.rewrite import Rewriter, load_config, make_client
+from rag.rewrite import CACHE as REWRITE_CACHE, Rewriter, load_config, make_client
 from rag.search import Retriever
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -87,14 +87,16 @@ def check_citations(ans: Answer, sources: dict) -> dict:
 
 
 class RAG:
-    def __init__(self, chunk_set: str = "sections", prompt_version: str | None = None):
+    def __init__(self, chunk_set: str = "sections", prompt_version: str | None = None,
+                 rewrite_cache: Path | None = REWRITE_CACHE):
+        """rewrite_cache=None: query rewrites always go to the model, no cache read or written."""
         cfg = load_config()
         self.settings = cfg["answer"]
         self.prompt_version = prompt_version or self.settings["prompt_version"]
         self.run_cfg = cfg["runs"][self.settings["run"]]
         self.system_prompt = load_prompt(self.prompt_version)
         self.client = make_client(cfg, self.run_cfg)
-        self.rewriter = Rewriter()
+        self.rewriter = Rewriter(cache=rewrite_cache)
         self.retriever = Retriever(chunk_set)
 
     def retrieve(self, query: str, filters: dict | None) -> tuple[list[dict], dict | None, bool]:

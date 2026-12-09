@@ -49,7 +49,8 @@ Make targets (all depend on `up`; pass extra flags via `ARGS="..."`):
   `prompts/CHANGELOG.md` with the reason and the eval result that motivated it.
 - LLM calls: temperature 0 for evals, explicit timeouts and retries with exponential backoff.
 - Evals must be deterministic and reproducible: deterministic checks first, LLM judge second;
-  caches (e.g. `evals/rewrite_cache.jsonl`) are committed so reruns are free and identical.
+  caches (e.g. `evals/rewrite_cache.jsonl`) are committed so local reruns are free and identical;
+  the HW2 CI gate does not use them (`--no-rewrite-cache`): rewrites, answers and the judge run live.
   HW3 evals use a frozen `TODAY` date (TTL, "latest version") and clean SQLite per task.
 - Validate data with Pydantic; errors are surfaced, never silently turned into `None`.
 
