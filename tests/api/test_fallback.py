@@ -1,7 +1,7 @@
 """HW4 B8 (plan §1.2, §2.2 row 4, §2.7, D6; п.28): the model fallback chain through the API.
 
-    primary run (agent.run, its own retries) -> on a transient error the backup run (agent.fallback_run: the same
-    gpt-4o-mini through another OpenRouter upstream, runs.<backup>.provider_routing) -> both down: the stale copy
+    primary run (agent.run, its own retries) -> on a transient error the backup run (agent.fallback_run: gpt-4.1-mini
+    pinned to the Azure upstream on OpenRouter, runs.<backup>.provider_routing) -> both down: the stale copy
     of the same cache key (200, degraded) or 503 model_unavailable + Retry-After (api.retry_after_s). Never a 500.
 
 | situation                     | /v1/ask                                                | SSE                  | job   |

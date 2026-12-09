@@ -251,18 +251,24 @@ def test_prices_one_source_of_truth():
     assert LLM("b2", real, client=object()).usd(1_000_000, 1_000_000) == pytest.approx(7.0)
 
 
-def test_config_backup_run_is_the_same_model_on_another_upstream():
+def test_config_backup_run_is_another_provider():
+    """Q1 (the same gpt-4o-mini through another upstream) is impossible: OpenRouter's Azure endpoint of gpt-4o-mini
+    has no tool support. gemini-2.5-flash-lite passed the ci_backup gate 6/9 only; the user chose gpt-4.1-mini
+    pinned to the Azure upstream (not OpenAI's own API, the primary's usual one), with the same sampling."""
     from rag.rewrite import load_config
     cfg = load_config()
     acfg = cfg["agent"]
     backup = acfg["fallback_run"]
     p, b = cfg["runs"][acfg["run"]], cfg["runs"][backup]
     assert backup != acfg["run"]
-    assert (b["provider"], b["model"], b["temperature"], b.get("top_p")) == \
-           (p["provider"], p["model"], p["temperature"], p.get("top_p"))       # Q1: same model and sampling
+    assert b["provider"] == p["provider"] == "openrouter"
+    assert b["model"] != p["model"]
+    assert (b["temperature"], b.get("top_p")) == (p["temperature"], p.get("top_p"))
     routing = b["provider_routing"]
     assert routing.get("allow_fallbacks") is False and (routing.get("order") or routing.get("only"))
+    assert "openai" not in (routing.get("order") or routing.get("only"))       # not the primary's upstream
     assert "provider_routing" not in p
+    assert b.get("prices")                                                      # its own price, not agent.prices
     assert cfg["api"]["retry_after_s"] == 30
 
 

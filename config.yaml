@@ -40,14 +40,41 @@ runs:
     model: openai/gpt-4o-mini
     temperature: 0.7
     top_p: 0.9
-  gpt4o_mini_t0_azure:     # HW4 backup run (D6, Q1): gpt4o_mini_t0 through ANOTHER upstream provider of OpenRouter
+  gpt41_mini_t0_azure:     # HW4 backup run (D6). Q1 (gpt-4o-mini through another upstream) is not possible: on
+                           # OpenRouter only OpenAI's own upstream serves gpt-4o-mini WITH tools (Azure: 404 "Tool
+                           # Compatibility", 2026-12-08). gemini_flash_lite_t0 passed the ci_backup gate 6/9 only.
+                           # User's choice: the next model of the same family through Azure (not OpenAI's API)
     provider: openrouter
-    model: openai/gpt-4o-mini
+    model: openai/gpt-4.1-mini
     temperature: 0.0
     top_p: 1.0
+    prices:                # USD per 1M tokens, OpenRouter azure endpoint (2026-12-08)
+      input: 0.40
+      output: 1.60
     provider_routing:      # -> extra_body.provider (agent/llm.py); OpenRouter's provider routing object
-      order: [azure]       # Azure OpenAI instead of OpenAI's own API (the usual upstream of the primary run)
-      allow_fallbacks: false   # never silently back to the primary's upstream: if Azure is down, this run fails
+      order: [azure]
+      allow_fallbacks: false   # never silently routed to OpenAI's own upstream (the primary's)
+    limits:                # the run's own per-turn limits on top of agent.limits (agent.llm.run_limits; only max_usd)
+      max_usd: 0.03        # ~2.7x gpt-4o-mini's prices, so agent.limits.max_usd 0.01 stopped a normal turn
+                           # (side_effect_no_mu: stop max_usd in the ci_backup run, 2026-12-08); 0.03 = 2.7 x 0.01
+                           # plus margin. Eval --run: the whole turn; API: the rest of a turn once the backup answered
+  gemini_flash_lite_t0:    # HW4 backup run (D6). Q1 (gpt-4o-mini through another upstream) is not possible: on
+                           # OpenRouter only OpenAI's own upstream serves gpt-4o-mini WITH tools (Azure: 404 "Tool
+                           # Compatibility", 2026-12-08). User's choice: another provider and model family
+    provider: openrouter
+    model: google/gemini-2.5-flash-lite
+    temperature: 0.0
+    top_p: 1.0
+    prices:                # USD per 1M tokens, OpenRouter google-ai-studio endpoint (2026-12-08)
+      input: 0.10
+      output: 0.40
+    provider_routing:      # -> extra_body.provider (agent/llm.py); OpenRouter's provider routing object
+      order: [google-ai-studio]
+      allow_fallbacks: false   # only Google AI Studio: never silently routed to another upstream
+    reasoning_max_tokens: 512  # -> extra_body.reasoning.max_tokens, also added to max_tokens (thinking counts
+                               # against Gemini's output limit). Without thinking, some requests that end with a
+                               # tool result get an empty answer = "502 Provider returned an empty response",
+                               # every time (2026-12-08); 512 = the model's smallest thinking budget
   haiku55_t0:              # HW2 judge: another model family than the bot (gpt-4o-mini)
     provider: openrouter
     model: anthropic/claude-haiku-5.5
@@ -85,7 +112,7 @@ judge:
 # HW3 agent (agent/): own tool-calling loop ported from the lesson 11 starter
 agent:
   run: gpt4o_mini_t0            # model + sampling from `runs:`; native tool calling
-  fallback_run: gpt4o_mini_t0_azure   # HW4 API / worker (agent.llm.FallbackLLM): answers when `run` fails with a
+  fallback_run: gpt41_mini_t0_azure # HW4 API / worker (agent.llm.FallbackLLM): answers when `run` fails with a
                                 # transient error (5xx, 429, timeout, connection, a hang past its bound)
   fallback:                     # the primary's budget when fallback_run is set (without it: the global policy)
     primary_timeout_s: 20       # wall bound of ONE primary attempt (our own clock: also a hang the SDK never ends)

@@ -184,8 +184,8 @@ async def arun(args, cfg: dict, acfg: dict, mcfg: dict, mcp) -> None:
                               mcp_timeout=acfg["tool_timeout_s"] + mcfg["call_timeout_margin_s"])
     guard = Guard(session, registry, args.autonomy, stdin_confirm)
     specs = tool_specs(load_descriptions(args.tools, mcfg["tools_version"] if mcp else None), registry)
-    limits = {**acfg["limits"], "max_steps": args.max_steps}
     llm = LLM(args.run, cfg)                    # one per process: its client is bound to this event loop
+    limits = {**acfg["limits"], **getattr(llm, "limits", {}), "max_steps": args.max_steps}   # + runs.<run>.limits
     from agent.feedback import DEFAULT_LOG
     fb = {"last": None, "log": args.feedback_log or DEFAULT_LOG,
           "versions": {"prompt": args.prompt, "tools": args.tools, "mcp_tools": mcfg["tools_version"] if mcp else None}}

@@ -65,7 +65,7 @@ async def test_fires_when_threshold_crossed(rds, alerts_file, capsys):
 async def test_counts_only_failures_of_the_primary_run(rds, alerts_file):
     from obs import alerts
     await feed(rds, ok=10, failed=0)
-    await feed(rds, ok=0, failed=20, run="gpt4o_mini_t0_azure")       # the backup run's failures do not count
+    await feed(rds, ok=0, failed=20, run="gpt41_mini_t0_azure")       # the backup run's failures do not count
     await feed(rds, ok=0, failed=3, status="error")                   # a 400 is not a provider failure
     assert await alerts.evaluate(rds, RUN) is None
     await feed(rds, ok=0, failed=1, status="429")

@@ -66,6 +66,28 @@ def run_prices(cfg: dict, run: str) -> dict:
     return {"input": prices["input"], "output": prices["output"]}
 
 
+RUN_LIMIT_KEYS = ("max_usd",)     # the per-turn limits a run may set for itself (config runs.<run>.limits)
+
+
+def run_limits(cfg: dict, run: str) -> dict:
+    """The run's own per-turn limits (config runs.<run>.limits; {} when it has none), on top of agent.limits for
+    the turns (or, in the API, the rest of a turn) this run answers. Only RUN_LIMIT_KEYS, each a positive number:
+    anything else -> ValueError (the process does not start with a broken config). Applied by
+    evals.agent.run.resolve_config (--run), agent.cli (--run) and agent.loop (FallbackLLM.reply_limits)."""
+    own = (cfg["runs"][run] or {}).get("limits")
+    if own is None:
+        return {}
+    if not isinstance(own, dict):
+        raise ValueError(f"run {run}: limits must be a mapping, got {own!r}")
+    unknown = sorted(set(own) - set(RUN_LIMIT_KEYS))
+    if unknown:
+        raise ValueError(f"run {run}: limits may set only {', '.join(RUN_LIMIT_KEYS)}, not {', '.join(unknown)}")
+    for k, v in own.items():
+        if type(v) not in (int, float) or not v > 0:
+            raise ValueError(f"run {run}: limits.{k} must be a positive number, got {v!r}")
+    return dict(own)
+
+
 @dataclass
 class ToolCall:
     id: str
@@ -139,6 +161,15 @@ class LLM:
         self.routing = self.run_cfg.get("provider_routing")
         if self.routing is not None and self.provider != "openrouter":
             raise ValueError(f"run {self.run}: provider_routing is an OpenRouter option, provider is {self.provider}")
+        self.reasoning = self.run_cfg.get("reasoning_max_tokens")   # thinking budget (OpenRouter), None = off
+        if self.reasoning is not None:
+            if self.provider != "openrouter":
+                raise ValueError(f"run {self.run}: reasoning_max_tokens is an OpenRouter option, "
+                                 f"provider is {self.provider}")
+            if type(self.reasoning) is not int or self.reasoning <= 0:
+                raise ValueError(f"run {self.run}: reasoning_max_tokens must be a positive int, "
+                                 f"got {self.reasoning!r}")
+        self.limits = run_limits(cfg, self.run)     # the run's own per-turn limits ({} = agent.limits only)
         self.faults, self.role = faults, role
         self.wall_bound = False    # True (the primary of a FallbackLLM): EVERY attempt, streamed or not, with or
                                    # without a deadline, ends after its timeout by our own clock, not only the SDK's
@@ -159,15 +190,21 @@ class LLM:
         return (tokens_in * self.price_in + tokens_out * self.price_out) / 1_000_000
 
     def _params(self, messages, specs, max_tokens, stream: bool) -> dict:
+        """The request. runs.<run>.reasoning_max_tokens (OpenRouter): extra_body.reasoning.max_tokens, and the
+        budget is ADDED to max_tokens (Gemini counts thinking tokens against its output limit: the answer keeps
+        its own cap). Without it the request is exactly the one without the option."""
+        cap = max_tokens or self.max_output_tokens
         kw = dict(model=self.model, messages=messages,
                   temperature=self.run_cfg["temperature"], top_p=self.run_cfg.get("top_p", 1.0),
-                  max_tokens=max_tokens or self.max_output_tokens)
+                  max_tokens=cap + (self.reasoning or 0))
         if specs:
             kw["tools"] = specs
         if self.provider == "openrouter":
             kw["extra_body"] = {"usage": {"include": True}}       # real cost and cached tokens in usage
             if self.routing:
                 kw["extra_body"]["provider"] = dict(self.routing)  # the upstream(s) OpenRouter may use
+            if self.reasoning:
+                kw["extra_body"]["reasoning"] = {"max_tokens": self.reasoning}
         if stream:
             kw["stream"] = True
             kw["stream_options"] = {"include_usage": True}
@@ -338,7 +375,7 @@ class FallbackLLM:
     primary cut by that earlier end (OutOfTime before the request deadline) switches too.
 
     Same interface as LLM for agent.loop: achat, max_output_tokens, usd (the higher price of the two runs: the
-    forecast must hold whichever answers), run (the primary's)."""
+    forecast must hold whichever answers), run (the primary's), and reply_limits (below)."""
 
     def __init__(self, primary: LLM, backup: LLM | None = None, reserve_s: float = 0.0):
         self.primary, self.backup, self.reserve_s = primary, backup, reserve_s
@@ -351,6 +388,14 @@ class FallbackLLM:
 
     def usd(self, tokens_in: int, tokens_out: int) -> float:
         return max(m.usd(tokens_in, tokens_out) for m in (self.primary, self.backup) if m is not None)
+
+    def reply_limits(self, reply: Reply) -> dict:
+        """The per-turn limits that hold once this reply came (agent.loop): the backup run's own (config
+        runs.<backup>.limits, e.g. a higher max_usd for a pricier model) when the backup answered, else {} (the
+        caller's limits: agent.limits, as without a backup)."""
+        if reply.fallback and self.backup is not None:
+            return dict(self.backup.limits)
+        return {}
 
     def for_request(self) -> "FallbackLLM":
         """The same runs and clients with fresh LLM_FAULTS counters (xN counts per request / job)."""

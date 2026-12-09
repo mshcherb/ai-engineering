@@ -596,6 +596,14 @@ def repeats(trace: dict) -> tuple[str, int] | None:
     return name, n
 
 
+def reply_limits(llm, reply) -> dict:
+    """The limits override that holds after this reply ({} = none): llm.reply_limits(reply) when the model chain
+    has it (agent.llm.FallbackLLM: the backup run's config runs.<run>.limits), else {}. An override equal to the
+    limits in force changes nothing (no trace key)."""
+    get = getattr(llm, "reply_limits", None)
+    return dict(get(reply) or {}) if get is not None else {}
+
+
 def stop_reason(trace: dict, limits: dict, seconds: float, next_tokens: int = 0, next_usd: float = 0.0) -> str | None:
     """One reason to stop before the next model call, or None. The reason starts with the limit's name.
 
@@ -785,6 +793,12 @@ async def arun_agent(llm, question: str, registry: Registry, specs: list[dict], 
     `llm` needs async .achat(messages, specs, max_tokens=None, deadline=None) -> Reply (agent.llm.LLM or a fake); if it has
     .usd(tokens_in, tokens_out) and .max_output_tokens, the $ forecast of the next call is checked too.
     limits: max_steps, max_tokens, max_usd, max_seconds, max_repeats (config.yaml agent.limits).
+    A run's own limits (HW4, config runs.<run>.limits, agent.llm.run_limits): if `llm` has reply_limits(reply)
+    (agent.llm.FallbackLLM) and a reply came from the backup run, every check of the REST of this turn uses
+    {**limits, **the backup's override} (it stays for the turn, also if the primary answers a later step; the
+    check before the first call and the turns the primary answers alone use `limits` as given);
+    trace["limits"] = the effective limits, trace["limits_run"] = that run (the key only when an override applied).
+    The eval runner and the CLI merge the --run's override into `limits` before the call.
     final: the partial-answer call (config.yaml agent.final_call), FINAL_DEFAULTS when None.
     retry: tool retries (config.yaml agent.retries), None = one attempt per tool call.
     history: messages of the earlier turns (without the system prompt), put between the system prompt and the
@@ -870,6 +884,10 @@ async def arun_agent(llm, question: str, registry: Registry, specs: list[dict], 
                 "step": len(trace["steps"]) + 1, "kind": "model", "status": "error", "error": type(e).__name__,
                 "ms": round((time.perf_counter() - s0) * 1000)})
             break
+        extra = reply_limits(llm, reply)                        # the backup answered: its own limits from now on
+        if any(limits.get(k) != v for k, v in extra.items()):
+            limits = {**limits, **extra}
+            trace["limits"], trace["limits_run"] = dict(limits), reply.run
         sent, last_in, last_out = len(messages), reply.tokens_in, reply.tokens_out
         trace["tokens_in"] += reply.tokens_in
         trace["tokens_out"] += reply.tokens_out

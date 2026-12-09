@@ -617,7 +617,9 @@ def prompt_version(value: str) -> str:
 def resolve_config(cfg: dict, args) -> dict:
     """A copy of config `agent:` with run / prompt_version / tools_version from --run / --prompt / --tools (None =
     the config's value); every one checked before any model call (SystemExit). The input config is not changed.
-    prices: the run's own `prices` when config `runs:` gives it one, else agent.prices (the estimate uses them)."""
+    prices: the run's own `prices` when config `runs:` gives it one, else agent.prices (the estimate uses them).
+    limits: agent.limits with the run's own override on top (config runs.<run>.limits, e.g. max_usd of a pricier
+    backup model); arun_task and estimate put the task's own limits on top of these."""
     from agent.loop import ROOT as REPO
     acfg = copy.deepcopy(cfg["agent"])
     run = getattr(args, "run", None) or acfg["run"]
@@ -626,6 +628,11 @@ def resolve_config(cfg: dict, args) -> dict:
     acfg["run"] = run
     from agent.llm import run_prices                    # the one source of a run's prices (LLM.usd uses it too)
     acfg["prices"] = run_prices(cfg, run)
+    from agent.llm import run_limits                    # the run's own per-turn limits (config runs.<run>.limits)
+    try:
+        acfg["limits"] = {**acfg["limits"], **run_limits(cfg, run)}   # a task's own limits still win (arun_task)
+    except ValueError as e:
+        raise SystemExit(f"--run {run}: {e}") from e
     acfg["prompt_version"] = prompt_version(getattr(args, "prompt", None) or acfg["prompt_version"])
     tools = getattr(args, "tools", None) or acfg["tools_version"]
     if not (REPO / "prompts" / f"tools-{tools}.json").is_file():
