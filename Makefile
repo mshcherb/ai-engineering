@@ -40,9 +40,35 @@ test-nonet: up
 alert-demo: up
 	docker compose exec -T api python scripts/alert_demo.py 2>&1
 
+# HW4: benchmark of the running API over SSE (scripts/bench.py; plan 3c C3): `docker compose restart api` from the
+# host, /readyz polled until 200 (cold start), then the driver runs in the WORKER container (a restart of the api
+# would kill it there) against http://api:8000: the first request alone (cold), 3 warm passes over the 24 queries of
+# bench/queries.jsonl at concurrency 1 and one pass at concurrency 10, no_cache=true. Real model calls (~97 agent
+# turns, ~$0.2). -> bench/results/$(TAG)/summary.{json,md} (committed; raw.jsonl gitignored). make bench TAG=base
+TAG ?=
+BENCH_READY_TIMEOUT_S = 300
+bench: up
+	@test -n "$(strip $(TAG))" || { echo "TAG is empty: make bench TAG=<name>" >&2; exit 2; }
+	docker compose exec -T worker python scripts/bench.py --check --tag $(strip $(TAG)) $(ARGS)
+	@set -e; \
+	sha=$$(git rev-parse --short HEAD)$$(git diff --quiet HEAD -- . ':!bench/results' || echo -dirty); \
+	t0=$$(date +%s%N); \
+	docker compose restart api; \
+	t1=$$(date +%s%N); \
+	until curl -fsS -m 2 -o /dev/null http://127.0.0.1:8000/readyz 2>/dev/null; do \
+	  if [ $$(( ($$(date +%s%N) - t1) / 1000000000 )) -ge $(BENCH_READY_TIMEOUT_S) ]; then \
+	    echo "bench: the api is not ready after $(BENCH_READY_TIMEOUT_S) s" >&2; exit 1; fi; \
+	  sleep 0.1; \
+	done; \
+	t2=$$(date +%s%N); \
+	echo "bench: restart $$(( (t1 - t0) / 1000000 )) ms, ready after $$(( (t2 - t1) / 1000000 )) ms"; \
+	docker compose exec -T worker python scripts/bench.py --tag $(strip $(TAG)) --git-sha $$sha \
+	  --restart-ms $$(( (t1 - t0) / 1000000 )) --ready-ms $$(( (t2 - t1) / 1000000 )) \
+	  --ready-epoch $$(( t2 / 1000000 ))e-3 $(ARGS)
+
 # HW4: not implemented yet (stage 3c)
-bench opt-compare:
-	@echo "make $@: not implemented yet (HW4 stage 3b/3c)" >&2; exit 1
+opt-compare:
+	@echo "make $@: not implemented yet (HW4 stage 3c)" >&2; exit 1
 
 # HW3: agent CLI (REPL or --ask): local tools + the MCP server as a subprocess (its SQLite built on start, ensure_db); make run ARGS="..."
 run: up

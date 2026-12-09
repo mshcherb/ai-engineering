@@ -64,3 +64,6 @@ logs/
 # HW4: full per-task agent traces (*-r<N>.json) are not published; only the PII-masked summary.{json,md} of a run
 # are committed (the old traces stay in git history)
 evals/agent/results/**/*-r*.json
+
+# HW4: raw per-request benchmark data (make bench); only the PII-masked summary.{json,md} of a run are committed
+bench/results/*/raw.jsonl
