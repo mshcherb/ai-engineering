@@ -60,3 +60,7 @@ data/mcp/
 
 # HW4: runtime logs (trace spans logs/trace.jsonl, alerts); PII-masked, but never committed
 logs/
+
+# HW4: full per-task agent traces (*-r<N>.json) are not published; only the PII-masked summary.{json,md} of a run
+# are committed (the old traces stay in git history)
+evals/agent/results/**/*-r*.json
