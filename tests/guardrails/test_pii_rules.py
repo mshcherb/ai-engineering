@@ -214,3 +214,50 @@ def test_glued_card_rule_keeps_edgar_and_url_exemptions():
         assert pii.mask(url) == (url, {})
     assert pii.mask("https://pay.example/?card=4111111111111111")[1] == {"CARD": 1}
     assert pii.mask("https://pay.example/cardno4111111111111111")[0] == "https://pay.example/cardno<PII:CARD>"
+
+
+# 4b (stage 4 review S-M1, notes of the recheck): forms that went to the model unmasked before
+BYPASS_4B = [(f"ІПН{IPN_VALID}", "ІПН<PII:IPN>", "IPN"),                     # glued to the label
+             (f"мій РНОКПП{IPN_VALID}.", "мій РНОКПП<PII:IPN>.", "IPN"),
+             (f"ipn:{IPN_VALID}", "ipn:<PII:IPN>", "IPN"),                     # ":" is a boundary anyway
+             ("30123 45670", "<PII:IPN>", "IPN"),                               # 5-5 with a separator
+             ("ІПН 30123-45670, дякую", "ІПН <PII:IPN>, дякую", "IPN"),
+             ("тел+380671234567", "тел<PII:PHONE>", "PHONE"),                   # "+" right after a letter
+             ("phone+38 067 123 45 67", "phone<PII:PHONE>", "PHONE"),
+             ("067 12 34 567", "<PII:PHONE>", "PHONE"),                         # 3-2-2-3
+             ("+38 067 12 34 567", "<PII:PHONE>", "PHONE"),                     # 2-3-2-2-3
+             ("+380 67 12 34 567", "<PII:PHONE>", "PHONE"),
+             ("(067) 12-34-567", "<PII:PHONE>", "PHONE"),
+             ("4111  1111  1111  1111", "<PII:CARD>", "CARD"),                  # double spaces
+             ("5500   0000   0000   0004", "<PII:CARD>", "CARD"),               # triple spaces
+             ("4111  1111 1111  1111", "<PII:CARD>", "CARD")]                   # mixed
+
+
+@pytest.mark.parametrize("text,masked,kind", BYPASS_4B)
+def test_bypass_forms_4b_masked(text, masked, kind):
+    assert pii.mask(f"Дані: {text}") == (f"Дані: {masked}", {kind: 1}), text
+    assert pii.mask(f"Дані: {masked}") == (f"Дані: {masked}", {})           # idempotent
+
+
+@pytest.mark.parametrize("text", [f"ІПН{IPN_BAD}", "30123 45671", "4111  1111  1111  1112",   # check digit / Luhn
+                                  f"id{IPN_VALID}", f"abc{IPN_VALID}", f"ІПН{IPN_VALID}5",       # not a label / longer
+                                  "1 30123 45670", "30123 45670 1", "12,30123 45670",           # part of a longer run
+                                  "1+380671234567", "a3f+380671234567b",                         # "+" after a digit /
+                                  "067 12 34 5678", "1067 12 34 567", "067 12 34 567,5",        # letters after it
+                                  "2025  2024  2023  2022  2021", "1  4111  1111  1111  1111"])
+def test_bypass_forms_4b_lookalikes_not_masked(text):
+    """Near misses of the 4b forms stay: wrong check digits, a glued word that is no ІПН label, runs inside longer
+    numbers, a "+" phone glued to a hex token, a 2-2-4 tail, and a 5-group double-spaced run."""
+    assert pii.mask(text) == (text, {}), text
+
+
+# typical numbers of SEC answers and investor posts (space-grouped thousands, dates, table rows): never PII
+SEC_NUMBERS = ["10 123 456", "2025 10 31", "1 234 567 890", "130 497 60 922", "12 345 678 901",
+               "2025  2024  2023", "Revenue  130,497  60,922  26,974", "FY2025 Q3 10-Q 0001045810-25-000230",
+               "$ 4,111 1,111 1,111 1,111", "35 082 11 23 456", "23 456 78 901", "4111 1111 1111",
+               "Net income was 72 880 million; EPS 2.94", "Shares outstanding: 24 304 000 000"]
+
+
+@pytest.mark.parametrize("text", SEC_NUMBERS)
+def test_financial_numbers_not_masked(text):
+    assert pii.mask(f"NVDA: {text} (10-K).") == (f"NVDA: {text} (10-K).", {}), text

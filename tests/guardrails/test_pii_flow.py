@@ -373,3 +373,28 @@ async def test_pending_action_masked(settings, redis_fake, monkeypatch, trace_fi
     blobs["stdout"], blobs["stderr"] = out.out, out.err
     found = {where: leaks(blob) for where, blob in blobs.items() if leaks(blob)}
     assert found == {}, found
+
+
+# 4b (stage 4 review S-M1): the forms that used to pass unmasked, through the whole /v1/ask path
+BYPASS_4B = {"ІПН3012345670": "IPN", "30123 45670": "IPN", "тел+380671234567": "PHONE", "067 12 34 567": "PHONE",
+             "+38 067 12 34 567": "PHONE", "4111  1111  1111  1111": "CARD"}
+
+
+async def test_bypass_forms_4b_masked_end_to_end(settings, redis_fake, traces, caplog):
+    caplog.set_level(logging.DEBUG)
+    question = "Що пишуть про NVDA? " + "; ".join(BYPASS_4B)
+    llm = FakeLLM([text_reply("Про NVDA пишуть позитивно.")])
+    async with running(make_app(settings, redis=redis_fake, llm=llm)) as c:
+        r = await c.post("/v1/ask", json={"question": question}, headers={"X-API-Key": API_KEY})
+        assert r.status_code == 200, r.text
+        assert r.headers["X-Cache"] == "bypass"
+        sid = r.json()["session_id"]
+        stored = await redis_fake.get(f"ae:sess:{sid}") or ""
+    user = [m for m in llm.calls[0]["messages"] if m["role"] == "user"][-1]["content"]
+    assert user.count("<PII:") == len(BYPASS_4B), user
+    raw = [d for form in BYPASS_4B for d in re.findall(r"\d{3,}", form)]       # every digit group of every form
+    blobs = {"model": json.dumps(llm.calls[0]["messages"], ensure_ascii=False), "session": stored,
+             "trace": json.dumps(traces, ensure_ascii=False, default=str), "log": caplog.text}
+    found = {where: [d for d in raw if d in NOISE.sub(" ", blob)] for where, blob in blobs.items()}
+    assert all(not v for v in found.values()), found
+    assert set(traces[-1]["pii_types"]) == {"IPN", "PHONE", "CARD"}

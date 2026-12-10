@@ -229,4 +229,4 @@ api:
     stale_ttl_s: 604800         # ae:stale:v1:{hash}: 7 days, read only when the model is down (degradation, 3b)
 
 guardrails:                     # HW4 input / output guardrails (PII masks, injection checks; filled in 3b)
-  version: 3                    # part of the response cache key: a rule change invalidates cached answers (2: B2 injection, 3: B3 output check)
+  version: 4                    # part of the response cache key: a rule change invalidates cached answers (2: B2 injection, 3: B3 output check, 4: 4b PII forms)
