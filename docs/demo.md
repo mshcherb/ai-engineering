@@ -1,8 +1,8 @@
 # Демо ДЗ4: сценарій показу
 
 Сценарій на локальному стеку (≈ 5–7 хв). Усі команди — з кореня репозиторію на хості; API слухає `127.0.0.1:8000`.
-Живі виклики моделі (gpt-4o-mini через OpenRouter) — лише в кроках 1, 2, 5 і 7: разом ≈ $0.01–0.02 (оцінка за
-вартістю тих самих кроків у `make smoke-api`). Кроки 3, 4 і 6 безкоштовні.
+Живі виклики моделі (gpt-4o-mini через OpenRouter) — лише в кроках 1, 2, 4, 5 і 7: разом ≈ $0.01–0.02 (оцінка за
+вартістю тих самих кроків у `make smoke-api`). Кроки 3 і 6 безкоштовні.
 
 **Запасний запис екрана** всього сценарію робить користувач (автор) заздалегідь — на випадок, якщо під час показу
 впаде мережа або провайдер.
@@ -11,7 +11,7 @@
 
 ```bash
 cp .env.example .env              # один раз: вписати OPENROUTER_API_KEY і API_KEYS=ім'я:ключ
-docker compose up -d --build      # = make up; перший старт до ~3 хв (моделі пошуку в .models)
+docker compose up -d --build --wait  # ≈ make up (без --wait); перший старт до ~3 хв (моделі пошуку в .models)
 docker compose ps                 # redis, api, worker — healthy
 curl -s localhost:8000/readyz     # 200, коли індекс і MCP прогріті
 
@@ -64,8 +64,8 @@ TRACE=$(curl -si localhost:8000/v1/ask -H "X-API-Key: $KEY" -H 'Content-Type: ap
 grep "$TRACE" logs/trace.jsonl | cut -c1-220
 ```
 
-Запит без `no_cache` після кроку 1 зазвичай іде з кешу (`X-Cache: hit`, $0); якщо кешу ще немає — це один живий
-виклик. Очікується: спани з одним `trace_id` — `api`, `auth`, `guardrail.input`, `limits`, `cache`, `session`, далі
+Крок 1 іде з `no_cache` і кеш не заповнює, тож цей запит — один живий виклик (`X-Cache: miss`); повторний такий
+самий запит піде з кешу (`X-Cache: hit`, $0). Очікується: спани з одним `trace_id` — `api`, `auth`, `guardrail.input`, `limits`, `cache`, `session`, далі
 при промаху `model`, `tool` (`search_docs`) з `search.*`, `guardrail.document`, `guardrail.output`, і зведення
 `request` (`stop`, токени, `usd_config` / `usd_real`, `cache`, `fallback`). ПДн у trace — лише маски `<PII:...>`.
 

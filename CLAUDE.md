@@ -4,7 +4,7 @@ Instructions for coding agents working in this repository.
 
 ## What this is
 
-AI Engineering course project (robot_dreams): one product built in four homeworks (HW4 is the course project).
+AI Engineering course project (robot_dreams): one product built in four homeworks; the course project is the whole system, HW4 brings it to production.
 
 - **HW1 — Structured extraction** (`extractor/`, `main.py`): investor chat/forum posts (`data/texts.jsonl`)
   -> Pydantic `PostCard` via OpenRouter or Ollama; scored against `data/golden.json`. Report: `REPORT_hw1.md`.
@@ -70,7 +70,7 @@ Make targets (all depend on `up`; pass extra flags via `ARGS="..."`):
   validation of tickers/dates/ids, SQLite opened with `mode=ro`.
 - **Retries only for safe (side-effect-free) tools**; the write tool is retried only because it is idempotent.
 - **Keep HW2 artifacts untouched**: `data/corpus/chunks.jsonl`, HW2 metrics, `evals/baseline.json`,
-  CI workflow. HW3 synthetic documents go to a separate `data/corpus/synthetic/`. Exception (HW4, D11):
+  CI workflow. HW3 synthetic documents go to a separate `data/corpus/synthetic/`. Exception (HW4):
   the `evals/baseline.json` thresholds were recomputed from two live runs and the HW2 CI runs `--no-rewrite-cache`.
 - Narrow tools, not a god-tool. Every limit (steps, tokens, $, timeouts, repeats) yields a stop reason in the trace.
 
