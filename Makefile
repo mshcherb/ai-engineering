@@ -43,8 +43,9 @@ alert-demo: up
 # HW4: benchmark of the running API over SSE (scripts/bench.py; plan 3c C3): `docker compose restart api` from the
 # host, /readyz polled until 200 (cold start), then the driver runs in the WORKER container (a restart of the api
 # would kill it there) against http://api:8000: the first request alone (cold), 3 warm passes over the 24 queries of
-# bench/queries.jsonl at concurrency 1 and one pass at concurrency 10, no_cache=true. Real model calls (~97 agent
-# turns, ~$0.2). -> bench/results/$(TAG)/summary.{json,md} (committed; raw.jsonl gitignored). make bench TAG=base
+# bench/queries.jsonl at concurrency 1 and one pass at concurrency 10, no_cache=true. Real model calls (97 agent
+# requests; measured real cost $0.106 base / $0.078 v8 per run, 2026-12-09/10). -> bench/results/$(TAG)/summary.{json,md}
+# (committed; raw.jsonl gitignored). make bench TAG=base
 TAG ?=
 BENCH_READY_TIMEOUT_S = 300
 bench: up
@@ -70,6 +71,8 @@ bench: up
 # (before) and opt_v8_a, opt_v8_b (after) with the current scorer and the cache-only judge ($0; <tag>-rescored/, reused
 # when there), pools them per side and checks the thresholds fixed before the runs. CI_BEFORE / CI_AFTER: results folders
 # of the eval-agent-ci runs of each side; HW2=pass|fail (make eval-ci). -> evals/agent/results/opt_compare/summary.{json,md}
+# Needs the local per-run traces of those tags (not in git): on a fresh clone it stops with "no per-run files";
+# the committed summaries are the record.
 CI_BEFORE ?=
 CI_AFTER ?=
 HW2 ?= unknown

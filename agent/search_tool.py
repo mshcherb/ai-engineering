@@ -7,6 +7,7 @@ The retriever (Qdrant in memory, BM25, reranker) is built once per process and s
 the [Sn] labels belong to the agent.session.Session of one conversation, so eval tasks do not leak into each other.
 """
 import json
+import logging
 import re
 import threading
 import time
@@ -21,6 +22,8 @@ from agent.synthetic import SYNTHETIC_CACHE, load_synthetic
 from agent.tools import SEARCH_FORMATS, Args, Out  # noqa: F401 - SEARCH_FORMATS re-exported
 from obs import trace as obs_trace
 from rag.index import CHUNK_SETS
+
+log = logging.getLogger("agent.search_tool")
 
 MODE = "hybrid+rerank"     # the best HW2 mode (REPORT_hw2.md)
 TEXT_CAP = 2000            # characters of chunk text per hit: most chunks whole (p95 2121, max 2561) and every
@@ -167,7 +170,8 @@ class SearchResult(Out):
 
 class CompactHit(Out):
     """A hit as the model reads it in the compact format: no doc_id, chunk_id, section, url (~385 of ~2060
-    o200k tokens of a mean search result in the 3b traces); the label is how the model cites it."""
+    o200k tokens of a mean search result in the 3b traces); the label is how the model cites it. The hits lose
+    doc_id, but versions[] (VersionGroup / VersionRef) is kept whole, its doc_id included."""
     label: str = Field(pattern=r"^S\d+$")
     ticker: str | None
     kind: str
@@ -191,13 +195,15 @@ class CompactSearchResult(Out):
 def compact_view(text: str) -> str:
     """meta["model_view"] of search_docs with search_format compact: the JSON text of a (validated, labelled,
     redacted) SearchResult -> the JSON text of its CompactSearchResult. A text that is not such a result (an
-    error text, an unexpected shape) is returned as it is: the model then gets the full text, never less data."""
+    error text, an unexpected shape) is returned as it is: the model then gets the full text, never less data.
+    The fallback is logged as a warning (exception type only, no content), so a lost compact view is visible."""
     try:
         data = json.loads(text)
         keep = {k: data[k] for k in CompactSearchResult.model_fields if k in data}
         keep["hits"] = [{k: h[k] for k in CompactHit.model_fields if k in h} for h in data["hits"]]
         out = CompactSearchResult.model_validate(keep)
-    except Exception:                           # noqa: BLE001 - not a search result: the full text goes on
+    except Exception as e:                      # noqa: BLE001 - not a search result: the full text goes on
+        log.warning("compact_view: not a search result, the model gets the full text (%s)", type(e).__name__)
         return text
     return json.dumps(out.model_dump(mode="json"), ensure_ascii=False)
 

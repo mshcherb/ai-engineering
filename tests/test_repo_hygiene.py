@@ -105,3 +105,36 @@ def test_committed_summaries_have_no_raw_pii():
         elif mask(text)[0] != text:
             dirty.append(f)
     assert not dirty, dirty
+
+
+# an original Telegram message id (3+ digits) next to a source label; pseudonyms are `:pNN`, test records use `:1`
+ORIGINAL_TG_ID = r"telegram/ch[0-9]+:[0-9]{3,}"
+LOCAL_SOURCES = ROOT / "data" / "raw" / "sources.local.json"
+NOT_PUBLISHED = [":(exclude)tests/fixtures", ":(exclude)notes"]
+
+
+def git_grep(*args: str) -> list[str]:
+    tracked_files()  # skips without a git checkout
+    res = subprocess.run(["git", "-C", str(ROOT), "grep", "-l", *args, "--", ".", *NOT_PUBLISHED],
+                         capture_output=True, text=True)
+    assert res.returncode in (0, 1), res.stderr  # 1 = no match
+    return res.stdout.splitlines()
+
+
+def test_no_original_telegram_ids_tracked():
+    hits = git_grep("-E", ORIGINAL_TG_ID)
+    assert not hits, f"original Telegram message ids in tracked files: {hits}"
+
+
+def test_no_raw_source_names_tracked():
+    """The raw export file names (look like real channel handles) and the hand-excluded message ids live only in
+    the local, gitignored config of scripts/build_dataset.py; none of them may appear in a tracked file."""
+    if not LOCAL_SOURCES.exists():
+        pytest.skip("no local data/raw/sources.local.json")
+    cfg = json.loads(LOCAL_SOURCES.read_text(encoding="utf-8"))
+    values = set(cfg["exclude_ids"])
+    for fname in [*cfg["telegram"], cfg["reddit"]]:
+        values |= {fname, Path(fname).stem}
+    patterns = [arg for v in sorted(values) for arg in ("-e", v)]
+    hits = git_grep("-F", "-i", *patterns)
+    assert not hits, f"raw source names / original ids in tracked files: {hits}"

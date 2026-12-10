@@ -192,10 +192,14 @@ def test_compact_view_with_redact_and_doc_check(tmp_path, fake_search):
     assert '"chunk_id"' in full and "ir@example.com" not in full
 
 
-def test_compact_view_bad_text_falls_back_to_full():
+def test_compact_view_bad_text_falls_back_to_full(caplog):
     from agent.search_tool import compact_view
-    assert compact_view("not json") == "not json"
-    assert compact_view('{"hits": "x"}') == '{"hits": "x"}'
+    with caplog.at_level("WARNING", logger="agent.search_tool"):
+        assert compact_view("not json secret@example.com") == "not json secret@example.com"
+        assert compact_view('{"hits": "x"}') == '{"hits": "x"}'
+    warns = [r for r in caplog.records if r.name == "agent.search_tool" and r.levelname == "WARNING"]
+    assert len(warns) == 2 and "JSONDecodeError" in warns[0].getMessage()
+    assert all("secret@example.com" not in r.getMessage() and "hits" not in r.getMessage() for r in warns)
 
 
 def test_scorer_works_on_a_compact_run(tmp_path, fake_search):

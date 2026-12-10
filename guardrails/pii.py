@@ -9,8 +9,11 @@ Rules, in this order (a span taken by an earlier rule is not looked at again):
   2. CARD   13-19 digits, optionally grouped by single spaces (also no-break U+00A0 / U+202F) or hyphens, or
             dot-grouped 4.4.4.4(-7) / 4.6.5, that pass the Luhn check. Also glued to the word in front (3c):
             "card4111111111111111", "номер4111 1111 1111 1111" -> "card<PII:CARD>", unless that word is made of hex
-            letters a-f only (a hex id / hash: "abcdef4111111111111111" stays; a known gap for a card glued to
-            such a word, e.g. "cafe4111...").
+            letters a-f only (a hex id / hash: "abcdef4111111111111111" stays).
+            Known gaps, NOT masked (accepted, the regex is not widened): letters right after the number
+            ("4111...card"); "_" before it ("card_4111..."); a word holding digits before it ("x1card4111...");
+            zero-width characters (U+200B etc.) between the digits; a word before it made only of letters a-f in
+            any case, ordinary words included ("face4111...", "cafe4111...", "Bad4111...").
   3. PHONE  Ukrainian numbers: +380671234567, +38 (067) 123-45-67, 380 67 123 45 67, 067-123-45-67,
             (067) 123 45 67 (the operator code starts with 0; the country code 38 / +38 is optional).
   4. IPN    ІПН / РНОКПП: exactly 10 digits whose 10th digit is the check digit (ipn_valid); a number without

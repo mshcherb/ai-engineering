@@ -35,7 +35,7 @@ Make targets (all depend on `up`; pass extra flags via `ARGS="..."`):
 
 - HW4: `smoke-api` (scripts/smoke_api.sh, 13 steps; recreates the api with LLM_FAULTS for steps 11-12 and
   restores it; real model calls ~$0.02), `test-nonet` (pytest with NO_NETWORK=1 HF_HUB_OFFLINE=1);
-  `alert-demo` ($0, in-process app with LLM_FAULTS=503, prints ALERT); `bench TAG=...` (scripts/bench.py, ~97 live requests, ~$0.08), `opt-compare` ($0, aggregates opt_* eval tags)
+  `alert-demo` ($0, in-process app with LLM_FAULTS=503, prints ALERT); `bench TAG=...` (scripts/bench.py, 97 live requests, measured $0.106 base / $0.078 v8 per run), `opt-compare` ($0, aggregates opt_* eval tags)
 - HW3: `run` (agent CLI, `agent.cli`), `mcp` (`mcp_server.server`), `eval-agent` (`evals.agent.run`), `test` (pytest `tests/`)
 - HW2: `corpus`, `ingest`, `index`, `eval-retrieval`, `ask Q="..."`, `answers-sample`, `lint-testset`,
   `eval-answers`, `eval-ci` (what CI runs), `calibrate`
