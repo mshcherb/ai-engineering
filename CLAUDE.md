@@ -4,14 +4,14 @@ Instructions for coding agents working in this repository.
 
 ## What this is
 
-AI Engineering course project (robot_dreams): one product built in three homeworks.
+AI Engineering course project (robot_dreams): one product built in four homeworks (HW4 is the course project).
 
 - **HW1 — Structured extraction** (`extractor/`, `main.py`): investor chat/forum posts (`data/texts.jsonl`)
   -> Pydantic `PostCard` via OpenRouter or Ollama; scored against `data/golden.json`. Report: `REPORT_hw1.md`.
 - **HW2 — RAG over SEC filings** (`rag/`, `evals/`): ingest -> `data/corpus/chunks.jsonl`, hybrid search +
   rerank (`rag/search.py`), grounded answers with citations (`rag/answer.py`), retrieval/answer evals,
   LLM judge, CI gate (`.github/workflows/evals.yml`, `evals/baseline.json`). Report: `REPORT_hw2.md`.
-- **HW3 — Agent system** (planned, being built on branch `hw3`): `agent/` (tool-calling loop, guard,
+- **HW3 — Agent system** (done; merged into `main`): `agent/` (tool-calling loop, guard,
   faults, memory, feedback, CLI), `mcp_server/` (own read-only MCP server over HW1 opinions),
   `evals/agent/` (task set, runner, scorer), `tests/` (pytest). Report: `REPORT_hw3.md`.
 - **HW4 / course project** — API, guardrails, observability, cost (`api/`, `guardrails/`, `obs/`, `bench/`).
@@ -70,7 +70,8 @@ Make targets (all depend on `up`; pass extra flags via `ARGS="..."`):
   validation of tickers/dates/ids, SQLite opened with `mode=ro`.
 - **Retries only for safe (side-effect-free) tools**; the write tool is retried only because it is idempotent.
 - **Keep HW2 artifacts untouched**: `data/corpus/chunks.jsonl`, HW2 metrics, `evals/baseline.json`,
-  CI workflow. HW3 synthetic documents go to a separate `data/corpus/synthetic/`.
+  CI workflow. HW3 synthetic documents go to a separate `data/corpus/synthetic/`. Exception (HW4, D11):
+  the `evals/baseline.json` thresholds were recomputed from two live runs and the HW2 CI runs `--no-rewrite-cache`.
 - Narrow tools, not a god-tool. Every limit (steps, tokens, $, timeouts, repeats) yields a stop reason in the trace.
 
 ## Workflow rules
