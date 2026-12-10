@@ -155,7 +155,7 @@ async def test_unknown_session_404(client, llm):
 
 async def test_same_session_concurrent_409(settings, redis_fake, auth):
     from api.schemas import ErrorBody
-    llm = EndlessLLM(delay=0.4)
+    llm = SignallingLLM(delay=0.4)
     async with running(make_app(settings, redis=redis_fake, llm=llm)) as client:
         r1 = await ask(client, "Що пишуть про NVDA?")
         assert r1.status_code == 200, r1.text
@@ -163,11 +163,12 @@ async def test_same_session_concurrent_409(settings, redis_fake, auth):
         lock = f"ae:sess:{sid}:lock"
         assert await redis_fake.exists(lock) == 0               # released after turn 1
 
+        llm.called.clear()
         first = asyncio.create_task(ask(client, "А про TSLA?", sid))
-        for _ in range(200):                                    # until the first request holds the lock
-            if await redis_fake.exists(lock):
-                break
-            await asyncio.sleep(0.01)
+        # until the first request's model call has started: the lock is taken before the turn runs, so it is held
+        # now (an event, not a polling window; the 30 s only bound a real hang, an early end of `first` ends it)
+        await wait_event_or_task(llm.called, first)
+        assert llm.called.is_set(), first.result().text if first.done() else "no model call within 30 s"
         assert await redis_fake.exists(lock) == 1
         assert 0 < await redis_fake.pttl(lock) <= 120_000       # PX TTL on the lock
         second = await ask(client, "А про MU?", sid)

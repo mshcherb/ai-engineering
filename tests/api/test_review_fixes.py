@@ -139,16 +139,19 @@ async def test_f3_cancelled_turn_is_charged_once(settings, redis_fake, monkeypat
     charges = count_charges(monkeypatch)
     runtime, service, limiter = await service_parts(settings, redis_fake)
 
+    second_call = asyncio.Event()
+
     async def hang(messages, specs, max_tokens):
+        second_call.set()
         await asyncio.sleep(30)
     llm = FakeLLM([tool_reply(call("no_such_tool")), hang])
     try:
         turn = await service.prepare(Q, key_id(), uuid.uuid4().hex, limiter=limiter)
         task = asyncio.create_task(service.run(turn, llm))
-        for _ in range(200):                                   # the second model call has started
-            if len(llm.calls) == 2:
-                break
-            await asyncio.sleep(0.01)
+        # until the second model call has started (an event, not a polling window); the 30 s only bound a real
+        # hang, and a turn that ends early (an error) ends the wait at once
+        await wait_event_or_task(second_call, task)
+        assert second_call.is_set(), task.result() if task.done() else "no second model call within 30 s"
         assert len(llm.calls) == 2
         task.cancel()
         with pytest.raises(asyncio.CancelledError):

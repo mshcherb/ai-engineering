@@ -23,7 +23,7 @@ import pytest
 
 from conftest import FakeLLM, text_reply  # tests/conftest.py
 
-__all__ = ["API_KEY", "KEY_NAME", "ANSWER", "EndlessLLM", "make_app", "running",
+__all__ = ["API_KEY", "KEY_NAME", "ANSWER", "EndlessLLM", "SignallingLLM", "wait_event_or_task", "make_app", "running",
            "openai_fake", "settings", "redis_fake", "llm", "app", "client", "auth"]
 
 API_KEY = "test-key-0123456789abcdef"
@@ -49,6 +49,30 @@ class EndlessLLM(FakeLLM):
                 await asyncio.sleep(delay)
             return text_reply(text)
         return step
+
+
+class SignallingLLM(EndlessLLM):
+    """EndlessLLM whose every model call sets .called (an asyncio.Event): tests wait for "the model call has
+    started" on the event instead of polling .calls in a fixed time window."""
+
+    def __init__(self, text: str = ANSWER, delay: float = 0.0):
+        super().__init__(text, delay)
+        self.called = asyncio.Event()
+
+    def _next(self, messages, specs, max_tokens, deadline):
+        step = super()._next(messages, specs, max_tokens, deadline)
+        self.called.set()
+        return step
+
+
+async def wait_event_or_task(event: asyncio.Event, task: asyncio.Task, timeout: float = 30.0) -> None:
+    """Wait until `event` is set or `task` ends (whichever comes first), at most `timeout` s: the timeout only
+    bounds a real hang, it is not a race window. The caller asserts on event.is_set() afterwards."""
+    waiter = asyncio.create_task(event.wait())
+    try:
+        await asyncio.wait({waiter, task}, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        waiter.cancel()
 
 
 def canned_completion(text: str = ANSWER):

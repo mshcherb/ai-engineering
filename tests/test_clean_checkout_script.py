@@ -134,3 +134,81 @@ def test_makefile_target():
     assert re.search(r"^clean-checkout:", mk, re.M)
     assert "scripts/ci_clean_checkout.sh" in mk
     assert re.search(r"^\.PHONY:.*\bclean-checkout\b", mk, re.M)
+
+
+# ---------------------------------------------------------------- exit codes with a fake docker / curl on PATH
+# The script runs for real (clone, .env, override, cleanup) against stubs: FAKE_FAIL names the step that fails
+# (pytest | build | up | readyz | none). Every failed step must end in exit 1 AFTER the cleanup ran.
+
+FAKE_DOCKER = r"""#!/usr/bin/env bash
+{ printf "docker %s" "$*" | tr "\n" " "; echo; } >> "$FAKE_LOG"   # one line per call
+case " $* " in
+  *" run "*) echo "1 passed in 0.01s"; [ "$FAKE_FAIL" = pytest ] && exit 1; exit 0 ;;
+  *" build"*) [ "$FAKE_FAIL" = build ] && { echo "failed to solve" >&2; exit 1; }; exit 0 ;;
+  *" up "*) [ "$FAKE_FAIL" = up ] && exit 1; exit 0 ;;
+esac
+exit 0
+"""
+
+FAKE_CURL = r"""#!/usr/bin/env bash
+echo "curl $*" >> "$FAKE_LOG"
+[ "$FAKE_FAIL" = readyz ] && { printf 503; exit 0; }
+printf 200
+"""
+
+
+def _fake_bin(tmp_path: Path) -> Path:
+    bin_dir = tmp_path / "fakebin"
+    bin_dir.mkdir()
+    for name, body in (("docker", FAKE_DOCKER), ("curl", FAKE_CURL)):
+        (bin_dir / name).write_text(body, encoding="utf-8")
+        (bin_dir / name).chmod(0o755)
+    return bin_dir
+
+
+@pytest.fixture()
+def repo_with_env_example(tiny_repo: Path) -> Path:
+    (tiny_repo / ".env.example").write_text("OPENROUTER_API_KEY=\nAPI_KEYS=\n", encoding="utf-8")
+    (tiny_repo / "compose.yaml").write_text("services: {}\n", encoding="utf-8")
+    _git(tiny_repo, "add", "-A")
+    _git(tiny_repo, "commit", "-q", "-m", "env example")
+    return tiny_repo
+
+
+def _run_faked(repo: Path, tmp_path: Path, fail: str) -> tuple[subprocess.CompletedProcess, str]:
+    log = tmp_path / f"fake-{fail}.log"
+    env = {"PATH": f"{_fake_bin(tmp_path)}:/usr/local/bin:/usr/bin:/bin", "HOME": str(repo.parent),
+           "FAKE_LOG": str(log), "FAKE_FAIL": fail, "TMPDIR": str(tmp_path)}
+    proc = subprocess.run(["bash", str(repo / "scripts" / SCRIPT.name)], cwd=repo, env=env,
+                          capture_output=True, text=True, timeout=60)
+    return proc, log.read_text(encoding="utf-8") if log.exists() else ""
+
+
+@needs_git
+@pytest.mark.parametrize("fail", ["pytest", "build", "up", "readyz"])
+def test_failed_step_exits_1_after_cleanup(repo_with_env_example: Path, tmp_path: Path, fail: str):
+    proc, calls = _run_faked(repo_with_env_example, tmp_path, fail)
+    out = proc.stdout + proc.stderr
+    assert proc.returncode == 1, f"FAKE_FAIL={fail}: exit {proc.returncode}\n{out}"
+    if fail != "pytest":        # the stack was started (or tried): the cleanup takes it down
+        assert "down -v" in calls, calls
+    assert not list(tmp_path.glob("aieng-cc.*")), "the temp dir must be removed"
+
+
+@needs_git
+def test_all_steps_ok_exits_0(repo_with_env_example: Path, tmp_path: Path):
+    proc, calls = _run_faked(repo_with_env_example, tmp_path, "none")
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "result=PASS" in proc.stdout
+    assert "down -v" in calls
+
+
+@needs_git
+def test_image_is_built_once_then_up_without_build(repo_with_env_example: Path, tmp_path: Path):
+    """api and worker share one image tag: two parallel builds of it race ("already exists")."""
+    _, calls = _run_faked(repo_with_env_example, tmp_path, "none")
+    builds = [c for c in calls.splitlines() if re.search(r"(?<![-\w])build\b", c) and " compose " in f" {c} "]
+    assert len(builds) == 1, calls
+    assert builds[0].rstrip().endswith("build api"), builds[0]
+    ups = [c for c in calls.splitlines() if " up " in f" {c} "]
+    assert ups and all("--no-build" in c for c in ups), ups

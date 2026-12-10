@@ -157,14 +157,19 @@ dc() { env -u LLM_FAULTS docker compose --project-directory "$CLONE" -f "$CLONE/
 
 STACK=1
 t0=$(now)
-if ! dc --progress plain build > "$TMP/build.log" 2>&1; then
-  tail -40 "$TMP/build.log"; echo "build: FAILED" >&2; exit 1
+# api and worker share one image tag: build it ONCE (two parallel builds of one tag race: "already exists"),
+# then up --no-build
+if ! dc --progress plain build api > "$TMP/build.log" 2>&1; then
+  tail -40 "$TMP/build.log"
+  echo "build: FAILED" >&2
+  echo "== summary: sha=$SHA pytest_exit=$PYTEST_RC pytest=\"${PYTEST_SUMMARY:-}\" build=FAILED result=FAIL"
+  exit 1
 fi
 BUILD_SECONDS=$(( $(now) - t0 ))
 echo "build: ${BUILD_SECONDS} s"
 
 t0=$(now)
-if dc up -d --wait --wait-timeout 900 > "$TMP/up.log" 2>&1; then
+if dc up -d --no-build --wait --wait-timeout 900 > "$TMP/up.log" 2>&1; then
   HEALTHY_SECONDS=$(( $(now) - t0 ))
   echo "up --wait: all services healthy after ${HEALTHY_SECONDS} s"
 else
