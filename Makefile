@@ -1,4 +1,4 @@
-.PHONY: up up-ollama run run-hw1 run-sample mcp mcp-db eval-agent eval-agent-ci eval-agent-ci-backup require-backup-run lint-agent test test-nonet smoke-api alert-demo bench opt-compare eval compare data check down corpus ingest index eval-retrieval ask answers-sample lint-testset eval-answers eval-ci calibrate
+.PHONY: up up-ollama clean-checkout run run-hw1 run-sample mcp mcp-db eval-agent eval-agent-ci eval-agent-ci-backup require-backup-run lint-agent test test-nonet smoke-api alert-demo bench opt-compare eval compare data check down corpus ingest index eval-retrieval ask answers-sample lint-testset eval-answers eval-ci calibrate
 
 # Start the stack (compose.yaml: redis + api + worker); every command below runs in the api container
 up:
@@ -75,6 +75,14 @@ CI_AFTER ?=
 HW2 ?= unknown
 opt-compare: up
 	docker compose exec -T api python scripts/opt_compare.py --hw2-eval-ci $(HW2)$(if $(strip $(CI_BEFORE)), --ci-before $(strip $(CI_BEFORE)))$(if $(strip $(CI_AFTER)), --ci-after $(strip $(CI_AFTER))) $(ARGS)
+
+# HW4 C7: the project from a clean checkout of the committed HEAD (scripts/ci_clean_checkout.sh): git clone into a temp
+# dir, pytest without network in a fresh python:3.12-slim, then cp .env.example .env + docker compose up --build --wait
+# under its own project / image tag / host port (the running stack and this repo's .env are not touched), GET /readyz;
+# down -v at the end. $0 unless OPENROUTER_API_KEY and API_KEYS are exported (then one /v1/ask, ~$0.002).
+# A dirty working tree is refused (ARGS=--allow-dirty tests the committed sha anyway); ARGS="<ref>" tests another commit
+clean-checkout:
+	bash scripts/ci_clean_checkout.sh $(ARGS)
 
 # HW3: agent CLI (REPL or --ask): local tools + the MCP server as a subprocess (its SQLite built on start, ensure_db); make run ARGS="..."
 run: up

@@ -29,7 +29,7 @@ jobs:
 
       - run: pip install -r requirements.txt
 
-      # tiktoken's download cache (cl100k_base, ~1.6 MB) for all later steps: filled in the install phase, read
+      # tiktoken's download cache (cl100k_base + o200k_base, ~5 MB) for all later steps: filled in the install phase, read
       # offline by the tests (the runner context is not available in job-level env, hence GITHUB_ENV)
       - name: Set TIKTOKEN_CACHE_DIR
         run: echo "TIKTOKEN_CACHE_DIR=$RUNNER_TEMP/tiktoken" >> "$GITHUB_ENV"
@@ -37,12 +37,12 @@ jobs:
       - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830  # v4
         with:
           path: ${{ runner.temp }}/tiktoken
-          key: tiktoken-cl100k-v1
+          key: tiktoken-v2
 
-      # agent.synthetic and rag.ingest load the cl100k_base tokenizer at import, and tiktoken downloads it on
-      # first use; like the pip packages this is an install-phase download, done here before the guard is on
+      # agent.synthetic and rag.ingest load cl100k_base, rag.answer loads o200k_base at import, and tiktoken downloads
+      # them on first use; like the pip packages this is an install-phase download, done here before the guard is on
       - name: Prefetch the tokenizer (install phase, network allowed)
-        run: python -c "import tiktoken; tiktoken.get_encoding('cl100k_base')"
+        run: python -c "import tiktoken; [tiktoken.get_encoding(e) for e in ('cl100k_base', 'o200k_base')]"
 
       # NO_NETWORK=1: tests/conftest.py blocks every non-loopback connect from conftest import on (collection
       # included); the tokenizer comes from TIKTOKEN_CACHE_DIR, filled by the prefetch step above
