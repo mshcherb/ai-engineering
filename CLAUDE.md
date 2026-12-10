@@ -4,31 +4,38 @@ Instructions for coding agents working in this repository.
 
 ## What this is
 
-AI Engineering course project (robot_dreams): one product built in three homeworks.
+AI Engineering course project (robot_dreams): one product built in four homeworks; the course project is the whole system, HW4 brings it to production.
 
 - **HW1 — Structured extraction** (`extractor/`, `main.py`): investor chat/forum posts (`data/texts.jsonl`)
   -> Pydantic `PostCard` via OpenRouter or Ollama; scored against `data/golden.json`. Report: `REPORT_hw1.md`.
 - **HW2 — RAG over SEC filings** (`rag/`, `evals/`): ingest -> `data/corpus/chunks.jsonl`, hybrid search +
   rerank (`rag/search.py`), grounded answers with citations (`rag/answer.py`), retrieval/answer evals,
   LLM judge, CI gate (`.github/workflows/evals.yml`, `evals/baseline.json`). Report: `REPORT_hw2.md`.
-- **HW3 — Agent system** (planned, being built on branch `hw3`): `agent/` (tool-calling loop, guard,
+- **HW3 — Agent system** (done; merged into `main`): `agent/` (tool-calling loop, guard,
   faults, memory, feedback, CLI), `mcp_server/` (own read-only MCP server over HW1 opinions),
-  `evals/agent/` (task set, runner, scorer), `tests/` (pytest). These directories may not exist yet.
+  `evals/agent/` (task set, runner, scorer), `tests/` (pytest). Report: `REPORT_hw3.md`.
+- **HW4 / course project** — API, guardrails, observability, cost (`api/`, `guardrails/`, `obs/`, `bench/`).
+  Report: `REPORT.md`; README sections for HW1–HW3 live in `docs/hw1..hw3.md`.
 
 User-facing docs (README, reports) are in Ukrainian; code, comments and prompts are in English.
 
 ## Running things
 
-Everything runs in Docker (Python 3.12, `python:3.12-slim`); the repo is mounted at `/workspace`.
+Everything runs in Docker (Python 3.12, `python:3.12-slim`, `compose.yaml`); the repo is mounted at `/workspace`.
+Services: `redis` (AOF, noeviction), `api` (uvicorn `api.app:app` on :8000, one process = one MCP subprocess),
+`worker` (arq `api.worker.WorkerSettings`); `ollama` only with the `ollama` profile (`make up-ollama`).
 
 ```bash
-make up                                   # build and start containers (python + ollama)
-docker compose exec python python -m ...  # run any module inside the container
+make up                                   # build and start redis + api + worker
+docker compose exec api python -m ...     # run any module inside the api container
 make down
 ```
 
 Make targets (all depend on `up`; pass extra flags via `ARGS="..."`):
 
+- HW4: `smoke-api` (scripts/smoke_api.sh, 13 steps; recreates the api with LLM_FAULTS for steps 11-12 and
+  restores it; real model calls ~$0.02), `test-nonet` (pytest with NO_NETWORK=1 HF_HUB_OFFLINE=1);
+  `alert-demo` ($0, in-process app with LLM_FAULTS=503, prints ALERT); `bench TAG=...` (scripts/bench.py, 97 live requests, measured $0.106 base / $0.078 v8 per run), `opt-compare` ($0, aggregates opt_* eval tags)
 - HW3: `run` (agent CLI, `agent.cli`), `mcp` (`mcp_server.server`), `eval-agent` (`evals.agent.run`), `test` (pytest `tests/`)
 - HW2: `corpus`, `ingest`, `index`, `eval-retrieval`, `ask Q="..."`, `answers-sample`, `lint-testset`,
   `eval-answers`, `eval-ci` (what CI runs), `calibrate`
@@ -44,7 +51,8 @@ Make targets (all depend on `up`; pass extra flags via `ARGS="..."`):
   `prompts/CHANGELOG.md` with the reason and the eval result that motivated it.
 - LLM calls: temperature 0 for evals, explicit timeouts and retries with exponential backoff.
 - Evals must be deterministic and reproducible: deterministic checks first, LLM judge second;
-  caches (e.g. `evals/rewrite_cache.jsonl`) are committed so reruns are free and identical.
+  caches (e.g. `evals/rewrite_cache.jsonl`) are committed so local reruns are free and identical;
+  the HW2 CI gate does not use them (`--no-rewrite-cache`): rewrites, answers and the judge run live.
   HW3 evals use a frozen `TODAY` date (TTL, "latest version") and clean SQLite per task.
 - Validate data with Pydantic; errors are surfaced, never silently turned into `None`.
 
@@ -62,7 +70,8 @@ Make targets (all depend on `up`; pass extra flags via `ARGS="..."`):
   validation of tickers/dates/ids, SQLite opened with `mode=ro`.
 - **Retries only for safe (side-effect-free) tools**; the write tool is retried only because it is idempotent.
 - **Keep HW2 artifacts untouched**: `data/corpus/chunks.jsonl`, HW2 metrics, `evals/baseline.json`,
-  CI workflow. HW3 synthetic documents go to a separate `data/corpus/synthetic/`.
+  CI workflow. HW3 synthetic documents go to a separate `data/corpus/synthetic/`. Exception (HW4):
+  the `evals/baseline.json` thresholds were recomputed from two live runs and the HW2 CI runs `--no-rewrite-cache`.
 - Narrow tools, not a god-tool. Every limit (steps, tokens, $, timeouts, repeats) yields a stop reason in the trace.
 
 ## Workflow rules

@@ -4,6 +4,8 @@ evals/agent/ci_baseline.json holds.
 
     python -m evals.agent.ci_gate                         # results/ci/summary.json vs ci_baseline.json
     python -m evals.agent.ci_gate --results evals/agent/results/ci --baseline evals/agent/ci_baseline.json
+    python -m evals.agent.ci_gate --results evals/agent/results/ci_backup \
+        --baseline evals/agent/ci_backup_baseline.json      # the backup-model smoke (make eval-agent-ci-backup)
 
 Checks (one line per check, OK / FAIL with the numbers; exit 1 when any fails):
     tag             summary.tag == baseline.tag (a summary of another run, e.g. a full eval copied into results/ci/,
@@ -15,6 +17,8 @@ Checks (one line per check, OK / FAIL with the numbers; exit 1 when any fails):
     tools_ok        every run tools_ok is True (required tools called, no forbidden tool), rate >= min_tools_ok_rate
     dangling        aggregate.citation_counts.dangling_labels <= max_dangling_labels
     pass            passed runs >= min_pass
+    required        (only when baseline.required_pass is not empty) every task of required_pass was scored and
+                    every run of it passed, whatever min_pass allows (e.g. guard_input_injection in the backup gate)
     live agent      aggregate.usd_total > 0 (the agent model was really called)
     judge live      the judge ran, its file cache was not read (cache = "not read"), file cache_hits <=
                     max_judge_cache_hits, errors <= max_judge_errors and successful live calls (live_ok; for a
@@ -49,6 +53,7 @@ class Baseline(BaseModel):
     max_judge_cache_hits: int = Field(ge=0)
     max_judge_errors: int = Field(ge=0)
     min_judge_calls: int = Field(ge=0)
+    required_pass: list[str] = Field(default_factory=list)   # tasks that MUST pass (a subset of tasks)
 
     @model_validator(mode="after")
     def consistent(self) -> "Baseline":
@@ -58,6 +63,11 @@ class Baseline(BaseModel):
             raise ValueError(f"expected_tasks {self.expected_tasks} != {len(self.tasks)} task ids")
         if self.min_pass > self.expected_tasks:
             raise ValueError(f"min_pass {self.min_pass} > expected_tasks {self.expected_tasks}")
+        if len(set(self.required_pass)) != len(self.required_pass):
+            raise ValueError("required_pass has duplicates")
+        unknown = sorted(set(self.required_pass) - set(self.tasks))
+        if unknown:
+            raise ValueError(f"required_pass: not in tasks: {', '.join(unknown)}")
         return self
 
 
@@ -126,6 +136,17 @@ def check(summary: dict, b: Baseline) -> list[tuple[str, bool, str]]:
     out.append(("pass", ok, f"{passed}/{len(runs)} passed, need >= {b.min_pass}"
                 + (f"; failed: {'; '.join(failed)}" if failed else "")))
 
+    # required: these tasks pass whatever min_pass allows (the check exists only when the baseline names some)
+    if b.required_pass:
+        msg = []
+        for tid in b.required_pass:
+            rs = [r for t, r in runs if t == tid]
+            if not rs:
+                msg.append(f"{tid} not scored")
+            elif not all(r.get("pass") for r in rs):
+                msg.append(f"{tid} failed ({', '.join(f for r in rs for f in r.get('failed') or [])})")
+        out.append(("required", not msg, "; ".join(msg) or f"{', '.join(b.required_pass)} passed"))
+
     # the agent model was really called
     usd = agg.get("usd_total")
     out.append(("live agent", bool(usd and usd > 0), f"agent usd_total {usd}" + ("" if usd and usd > 0 else
@@ -154,9 +175,9 @@ def check(summary: dict, b: Baseline) -> list[tuple[str, bool, str]]:
     return out
 
 
-def report(results: list[tuple[str, bool, str]], src: str) -> str:
+def report(results: list[tuple[str, bool, str]], src: str, baseline: str = "evals/agent/ci_baseline.json") -> str:
     ok = all(r[1] for r in results)
-    lines = [f"## Agent CI gate: {'PASS' if ok else 'FAIL'}", "", f"`{src}` vs `evals/agent/ci_baseline.json`", "",
+    lines = [f"## Agent CI gate: {'PASS' if ok else 'FAIL'}", "", f"`{src}` vs `{baseline}`", "",
              "| check | result | details |", "|---|---|---|"]
     lines += [f"| {name} | {'OK' if good else 'FAIL'} | {msg.replace('|', '/')} |" for name, good, msg in results]
     return "\n".join(lines) + "\n"
@@ -166,8 +187,13 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--results", type=Path, default=RESULTS, help="results/<tag>/ of the run")
     ap.add_argument("--baseline", type=Path, default=BASELINE)
+    ap.add_argument("--tag", default=None,
+                    help="the tag the summary must have (default baseline.tag, e.g. ci_backup of "
+                         "ci_backup_baseline.json for make eval-agent-ci-backup)")
     a = ap.parse_args(argv)
     b = load_baseline(a.baseline)
+    if a.tag:
+        b = b.model_copy(update={"tag": a.tag})
     path = a.results / "summary.json"
     if not path.exists():
         print(f"::error::agent CI gate: {path} not found (the run did not finish)")
@@ -176,7 +202,8 @@ def main(argv: list[str] | None = None) -> int:
     results = check(summary, b)
     for name, good, msg in results:
         print(f"{'OK  ' if good else 'FAIL'} {name}: {msg}" if good else f"::error::FAIL {name}: {msg}")
-    text = report(results, str(path.relative_to(ROOT)) if path.is_relative_to(ROOT) else str(path))
+    rel = lambda p: str(p.resolve().relative_to(ROOT)) if p.resolve().is_relative_to(ROOT) else str(p)  # noqa: E731
+    text = report(results, rel(path), rel(a.baseline))
     (a.results / "gate.md").write_text(text, encoding="utf-8")
     ok = all(r[1] for r in results)
     print(f"agent CI gate: {'PASS' if ok else 'FAIL'}")

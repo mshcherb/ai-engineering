@@ -2,6 +2,7 @@
 as the local tools, 403 -> forbidden (one attempt), citations of posts, the numbers check, tool specs, and the
 server's lifecycle in the CLI and the eval runner. FakeLLM only (no paid calls); the real server subprocess on
 a DB built into a temp dir."""
+import asyncio
 import copy
 import sys
 import threading
@@ -137,18 +138,32 @@ def test_dead_server_is_unavailable_fast(opinions_db, tmp_path):
 
 
 class SlowClient:
-    """Waits its whole timeout, then times out like MCPClient.call."""
+    """Waits its whole timeout, then times out like MCPClient.call / MCPClient.acall. Since HW4 A4 the MCP tools
+    carry meta["afn"] (plan §2.1): the loop awaits client.acall under asyncio.wait_for, so acall sleeps longer
+    than the loop's budget and records that it was cancelled by the loop (it never raises by itself first)."""
 
     def __init__(self):
         self.timeouts = []
+        self.cancelled = []
 
     def call(self, name, args, timeout):
         self.timeouts.append(timeout)
         time.sleep(timeout)
         raise MCPTimeout(f"{name}: no answer after {timeout} s")
 
+    async def acall(self, name, args, timeout):
+        self.timeouts.append(timeout)
+        try:
+            await asyncio.sleep(timeout)
+        except asyncio.CancelledError:
+            self.cancelled.append(name)
+            raise
+        raise MCPTimeout(f"{name}: no answer after {timeout} s")
+
 
 def test_loop_timeout_decides_and_thread_ends(tmp_path):
+    """The loop's tool timeout (0.2 s) decides, not the client's call timeout (0.5 s): on the async MCP path
+    (meta["afn"], plan §2.1) run_tool's asyncio.wait_for cancels the awaited acall; no thread is left behind."""
     slow = SlowClient()
     _, reg = registry_for(slow, tmp_path, mcp_timeout=0.2 + 0.3)        # loop timeout 0.2 + margin 0.3
     before = threading.active_count()
@@ -158,7 +173,8 @@ def test_loop_timeout_decides_and_thread_ends(tmp_path):
     assert time.perf_counter() - t0 < 0.45
     assert rec["status"] == "error" and rec["attempts"][0]["error"].startswith("ToolTimeout")   # the loop's own
     assert slow.timeouts == [0.5]
-    time.sleep(0.5)                                           # the abandoned call ends at its own timeout
+    assert slow.cancelled == ["get_opinions"]                 # the loop cancelled the awaited acall
+    time.sleep(0.5)                                           # an abandoned call would end at its own timeout
     assert threading.active_count() <= before
 
 
@@ -239,7 +255,9 @@ def test_cli_without_mcp(mcp_cfg, monkeypatch, capsys, tmp_path):
     monkeypatch.setattr(sys, "argv", ["agent.cli", "--ask", "Привет", "--no-mcp", "--db", str(tmp_path / "w.sqlite")])
     cli.main()
     out = capsys.readouterr().out
-    assert "MCP: off" in out and "get_opinions" not in llm.calls[0]["specs"].__repr__()
+    # the offered tool NAMES (tools-v7's search_docs when_not mentions get_opinions by name in its text)
+    names = {s["function"]["name"] for s in llm.calls[0]["specs"]}
+    assert "MCP: off" in out and names.isdisjoint({"get_opinions", "get_post", "list_sources"}), names
 
 
 def test_eval_runner_server_restarts_when_dead(mcp_cfg):

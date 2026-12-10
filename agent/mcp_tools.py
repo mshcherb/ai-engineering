@@ -8,7 +8,9 @@
 The tools are ordinary registry entries (agent.tools.Tool): the same agent.loop.execute (input validation,
 the output check, retries for safe tools only, timeouts, the request deadline, max_repeats) and the same
 agent.faults.wrap_registry (FAULTS=429:get_opinions, schema:get_opinions) as search_docs. Only the function
-differs: it sends the validated arguments to the server through agent.mcp_client.MCPClient.call.
+differs: it sends the validated arguments to the server through agent.mcp_client.MCPClient. Each MCP tool has a
+sync fn (MCPClient.call) and an async meta["afn"] (MCPClient.acall); agent.loop.run_tool awaits afn on its own
+event loop (no executor thread), and agent.faults wraps both.
 
 Models: the agent uses the server's own Pydantic models (mcp_server.tools: input AND output, extra="forbid").
 Server and agent are one repo, so importing them is one source of truth that cannot drift; building models from
@@ -20,13 +22,16 @@ Descriptions: prompts/mcp-tools-<agent.mcp.tools_version>.json, the same file th
 starts the server with MCP_TOOLS_VERSION set to that version), merged into the specs by agent.loop.load_descriptions.
 
 Timeouts: the tool function waits call_timeout = the loop's tool timeout + call_timeout_margin_s, so the loop's
-ToolTimeout always decides; the abandoned worker thread ends at most the margin later (MCPTimeout cancels the
-request), so threads do not pile up.
+ToolTimeout (asyncio.wait_for in agent.loop.run_tool) always decides. For afn the loop's timeout cancels the
+awaiting coroutine and with it the request in the client's loop; a sync fn in a worker thread ends at most the
+margin later (MCPTimeout cancels the request), so threads do not pile up.
 
 Errors (agent.mcp_client): MCPForbidden -> error_kind "forbidden" (never retried), MCPNotFound -> "not_found",
 MCPBadRequest -> "bad_args", MCPTimeout / MCPConnectionError -> transient: retried, then "unavailable".
 """
+import asyncio
 import os
+import time
 from pathlib import Path
 
 from agent.mcp_client import MCPClient, MCPConnectionError
@@ -118,15 +123,28 @@ def start_mcp(acfg: dict, group: str | None = None) -> MCPClient:
 
 
 class McpServer:
-    """A restartable MCP client for the CLI REPL and the eval runner: started by get() on first use, and
-    restarted by get() when it no longer answers a ping (the server process died). The registry may be bound to
-    the McpServer itself (call() goes to the current client), so a restart needs no new registry."""
+    """A restartable MCP client for the CLI REPL, the eval runner and the long-running API / worker processes:
+    started by get() on first use, and restarted by get() when it no longer answers a ping (the server process
+    died). The registry may be bound to the McpServer itself (call() goes to the current client), so a restart
+    needs no new registry.
+
+    acall (the async path of the API and the worker): on MCPConnectionError ONE restart (get() in a thread) and ONE
+    retry. The restart is single-flight (an asyncio.Lock: callers that failed on the same dead client share one
+    restart, a caller that finds a newer client just retries on it) and backs off after a failed restart
+    (RESTART_BACKOFF_S, doubling up to RESTART_BACKOFF_MAX_S): within the backoff a call fails at once instead
+    of spawning again. A failed restart leaves client None (api.runtime.AgentRuntime.status: "mcp: unavailable")."""
+
+    RESTART_BACKOFF_S = 1.0
+    RESTART_BACKOFF_MAX_S = 30.0
 
     def __init__(self, acfg: dict, notice=print, message: str = "MCP server does not answer: restarting it",
                  group: str | None = None):
         """group: the access group to start the server with; None = mcp_group(acfg) (env > config, the CLI)."""
         self.acfg, self.client, self.starts, self.group = acfg, None, 0, group
         self.notice, self.message = notice, message
+        self._locks: dict = {}                  # event loop -> asyncio.Lock (a Lock must not cross loops)
+        self._failed_restarts = 0
+        self._next_restart = 0.0                # time.monotonic() before which no new restart is tried
 
     def get(self) -> MCPClient:
         """The running client; raises what start_mcp raises (MCPConnectionError, a DB build error)."""
@@ -144,6 +162,41 @@ class McpServer:
             raise MCPConnectionError("the MCP server is not running (its restart failed)")
         return self.client.call(name, args, timeout)
 
+    async def acall(self, name: str, args: dict, timeout: float) -> dict:
+        client = self.client
+        if client is not None:
+            try:
+                return await client.acall(name, args, timeout)
+            except MCPConnectionError:
+                pass                            # the server is gone: one restart, one retry
+        client = await self._restart(client)
+        return await client.acall(name, args, timeout)
+
+    def _lock(self) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        lock = self._locks.get(loop)
+        if lock is None:
+            self._locks = {loop: (lock := asyncio.Lock())}      # the old loops are gone (one loop per process)
+        return lock
+
+    async def _restart(self, failed) -> MCPClient:
+        """Single-flight restart after `failed` (the client that raised, or None) -> the client to retry on."""
+        async with self._lock():
+            if self.client is not None and self.client is not failed:
+                return self.client                              # another caller restarted it meanwhile
+            if time.monotonic() < self._next_restart:
+                raise MCPConnectionError("the MCP server is not running (restart backing off)")
+            try:
+                client = await asyncio.to_thread(self.get)      # ping -> close -> start_mcp (blocking)
+            except Exception:
+                self._failed_restarts += 1
+                delay = min(self.RESTART_BACKOFF_MAX_S, self.RESTART_BACKOFF_S * 2 ** (self._failed_restarts - 1))
+                self._next_restart = time.monotonic() + delay
+                self.notice(f"MCP server restart failed; next try in {delay:.0f} s or later")
+                raise
+            self._failed_restarts, self._next_restart = 0, 0.0
+            return client
+
     def close(self) -> None:
         if self.client is not None:
             self.client.close()
@@ -155,6 +208,9 @@ class OfflineMCP:
     tool specs), every call fails like a dead server. Never used to answer a question."""
 
     def call(self, name: str, args: dict, timeout: float) -> dict:
+        raise MCPConnectionError("the MCP server is not started (offline registry)")
+
+    async def acall(self, name: str, args: dict, timeout: float) -> dict:
         raise MCPConnectionError("the MCP server is not started (offline registry)")
 
 
@@ -205,18 +261,24 @@ def brief_sources(result: dict, chars: int) -> list[str]:
 
 def mcp_registry(client, session, call_timeout: float) -> dict[str, Tool]:
     """The three MCP tools bound to one client and one session. safe=True: read-only, retried on transient
-    errors only (a 403 / 404 / 400 is not transient)."""
+    errors only (a 403 / 404 / 400 is not transient). fn: sync (client.call); meta["afn"]: async (client.acall),
+    the one agent.loop.run_tool uses; both send the same arguments with the same timeout."""
     def remote(name: str):
         def fn(args):
             return client.call(name, args.model_dump(mode="json", exclude_none=True), timeout=call_timeout)
         return fn
 
+    def aremote(name: str):
+        async def afn(args):
+            return await client.acall(name, args.model_dump(mode="json", exclude_none=True), timeout=call_timeout)
+        return afn
+
     common = {"safe": True, "side_effect": False, "mcp": True}
     return {
-        "list_sources": make_tool(ListSourcesArgs, ListSourcesOut, remote("list_sources"), brief=brief_sources,
-                                  **common),
-        "get_opinions": make_tool(GetOpinionsArgs, GetOpinionsOut, remote("get_opinions"), brief=brief_opinions,
-                                  finalize=opinions_finalize(session), **common),
-        "get_post": make_tool(GetPostArgs, GetPostOut, remote("get_post"), brief=brief_post,
+        "list_sources": make_tool(ListSourcesArgs, ListSourcesOut, remote("list_sources"), afn=aremote("list_sources"),
+                                  brief=brief_sources, **common),
+        "get_opinions": make_tool(GetOpinionsArgs, GetOpinionsOut, remote("get_opinions"), afn=aremote("get_opinions"),
+                                  brief=brief_opinions, finalize=opinions_finalize(session), **common),
+        "get_post": make_tool(GetPostArgs, GetPostOut, remote("get_post"), afn=aremote("get_post"), brief=brief_post,
                               finalize=post_finalize(session), **common),
     }

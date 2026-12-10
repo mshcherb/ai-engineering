@@ -1,11 +1,14 @@
 """agent.mcp_client against real server subprocesses (no LLM): the production server (mcp_server.server, on a
 DB built into a temp dir) and a test server with slow / failing tools (tests/mcp_fake_server.py)."""
+import asyncio
+import inspect
 import os
 import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -246,3 +249,88 @@ def test_start_failure_is_reported():
     assert time.perf_counter() - t0 < 10
     assert not c.running
     c.close()                                                 # still idempotent
+
+
+# ---------------------------------------------------------------- async acall (HW4 A4): same errors as call()
+
+async def ticker(stop: asyncio.Event, box: list) -> None:
+    """Counts loop turns while another coroutine awaits: a blocked event loop would leave it near zero."""
+    while not stop.is_set():
+        box.append(time.perf_counter())
+        await asyncio.sleep(0.01)
+
+
+@pytest.mark.anyio
+async def test_acall_ok(fake):
+    r = await fake.acall("sleep", {"seconds": 0, "tag": "async"}, timeout=5)
+    assert r == {"slept": 0, "tag": "async", "group": "premium"}
+    with pytest.raises(MCPToolError, match="500 internal error in fail"):      # mapped like the sync call
+        await fake.acall("fail", {}, timeout=10)
+    # concurrent awaits over one session: every caller gets its own answer, served in parallel
+    t0 = time.perf_counter()
+    results = await asyncio.gather(*(fake.acall("sleep", {"seconds": 0.5, "tag": f"a{i}"}, timeout=10)
+                                     for i in range(6)))
+    assert [x["tag"] for x in results] == [f"a{i}" for i in range(6)]
+    assert time.perf_counter() - t0 < 6 * 0.5 / 2
+
+
+@pytest.mark.anyio
+async def test_acall_timeout(fake):
+    stop, ticks = asyncio.Event(), []
+    tick_task = asyncio.create_task(ticker(stop, ticks))
+    t0 = time.perf_counter()
+    try:
+        with pytest.raises(MCPTimeout) as e:
+            await fake.acall("sleep", {"seconds": 3, "tag": "slow"}, timeout=0.3)
+    finally:
+        stop.set()
+        await tick_task
+    assert isinstance(e.value, TimeoutError)                  # transient, as for the sync call
+    assert time.perf_counter() - t0 < 1.5
+    assert len(ticks) >= 10                                   # the calling loop kept running while waiting
+    r = await fake.acall("sleep", {"seconds": 0, "tag": "next"}, timeout=5)    # the late answer is dropped
+    assert r == {"slept": 0, "tag": "next", "group": "premium"}
+
+
+@pytest.mark.anyio
+async def test_acall_server_gone():
+    c = fake_client().start()
+    try:
+        with pytest.raises(MCPConnectionError, match="exited"):           # same as the sync call
+            await c.acall("crash", {}, timeout=10)
+        t0 = time.perf_counter()
+        with pytest.raises(MCPConnectionError):
+            await c.acall("sleep", {"seconds": 0}, timeout=10)
+        assert time.perf_counter() - t0 < 5                   # fails fast, does not wait for the timeout
+    finally:
+        c.close()
+    with pytest.raises(MCPConnectionError):                   # a closed client
+        await c.acall("sleep", {"seconds": 0}, timeout=5)
+
+
+@pytest.mark.anyio
+async def test_mcp_tools_get_async_fn():
+    """agent.mcp_tools: every MCP tool has meta["afn"], an async function that awaits client.acall with the
+    validated arguments dumped like the sync fn, and the same call timeout."""
+    from agent.mcp_tools import MCP_TOOLS, mcp_registry
+    from mcp_server.tools import GetPostArgs
+
+    class StubClient:
+        def __init__(self):
+            self.calls = []
+
+        async def acall(self, name, args, timeout):
+            self.calls.append((name, args, timeout))
+            return {"stub": name}
+
+        def call(self, name, args, timeout):
+            raise AssertionError("the sync path must not be used by afn")
+
+    client = StubClient()
+    session = SimpleNamespace(lock=threading.Lock(), post_ids=set())
+    reg = mcp_registry(client, session, call_timeout=7)
+    for name in MCP_TOOLS:
+        assert inspect.iscoroutinefunction(reg[name].meta["afn"]), name
+    args = GetPostArgs(post_id="t001")
+    assert await reg["get_post"].meta["afn"](args) == {"stub": "get_post"}
+    assert client.calls == [("get_post", {"post_id": "t001"}, 7)]

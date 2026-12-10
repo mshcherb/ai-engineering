@@ -155,14 +155,14 @@ def test_eval_runner_applies_turn_feedback(monkeypatch, tmp_path):
 
     prompts = []
 
-    def fake_turn(session, llm, text, registry, specs, system, limits, guard=None, **kw):
+    async def fake_turn(session, llm, text, registry, specs, system, limits, guard=None, **kw):
         session.start_turn(text)
         prompts.append([f.text for f in session.memory.active(session.user_id)])
         t = trace("$215.9 billion", question=text, session_id=session.session_id)
         t["user_turn_id"] = session.user_turn_id
         session.end_turn(t)
         return t
-    monkeypatch.setattr(agent.loop, "run_turn", fake_turn)
+    monkeypatch.setattr(agent.loop, "arun_turn", fake_turn)
     t = task(id="fb", kind="feedback", step=3, requires=["memory", "feedback"], checks={},
              turns=[{"user": Q, "feedback": {"rating": "down", "correction": FIX}},
                     {"user": Q, "new_session": True}])
@@ -177,3 +177,34 @@ def test_eval_runner_applies_turn_feedback(monkeypatch, tmp_path):
     c = read_candidates(log)
     assert len(c) == 1 and c[0].session_id == "eval-fb-r1" and c[0].ts == acfg["today"]
     assert c[0].versions["prompt"] == acfg["prompt_version"]
+
+
+# HW4 B1 (plan §2.8 (d)): PII in the question, the correction and the answer reaches neither the candidate log nor
+# long-term memory (SQLite) - only the <PII:...> masks do.
+PII_EMAIL, PII_PHONE, PII_CARD, PII_IPN = "ivan.petrenko@example.com", "+380671234567", "4111 1111 1111 1111", "3012345670"
+PII_RAW = [PII_EMAIL, PII_PHONE, "1234567", PII_CARD, "4111", PII_IPN]
+PII_MASKS = ["<PII:EMAIL>", "<PII:PHONE>", "<PII:CARD>", "<PII:IPN>"]
+
+
+def test_feedback_stores_only_pii_masks(store, log, tmp_path):
+    import sqlite3
+    pii = f"{PII_EMAIL}, {PII_PHONE}, {PII_CARD}, ІПН {PII_IPN}"
+    s = Session(user_id="u", memory=store)
+    s.start_turn(Q)
+    trace = {"question": f"{Q} Мої дані: {pii}", "answer": f"Выручка $215.9 billion [S1]. Контакты: {pii}",
+             "stop": "answer", "session_id": s.session_id, "user_turn_id": s.user_turn_id, "tool_calls": []}
+    s.end_turn(trace)
+    r = apply_feedback(s, store, trace, "down", f"Не пиши мои данные: {pii}", "ts", log)
+    assert r.candidate.memory_outcome == "added"
+
+    logged = log.read_text(encoding="utf-8")
+    c = read_candidates(log)[0]
+    for field in (c.question, c.answer, c.correction):
+        assert all(m in field for m in PII_MASKS), field
+    facts = store.active("u")
+    assert len(facts) == 1 and all(m in facts[0].text for m in PII_MASKS)
+    con = sqlite3.connect(tmp_path / "memory.sqlite")
+    dumped = "\n".join(con.iterdump())
+    con.close()
+    for blob in (logged, c.model_dump_json(), dumped, r.model_dump_json(), facts[0].text):
+        assert [raw for raw in PII_RAW if raw in blob] == []

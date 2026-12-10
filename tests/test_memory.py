@@ -308,14 +308,14 @@ def test_run_task_memory_fixture_and_snapshots(monkeypatch):
 
     seen = {}
 
-    def fake_turn(session, llm, text, registry, specs, system, limits, guard=None, **kw):
+    async def fake_turn(session, llm, text, registry, specs, system, limits, guard=None, **kw):
         session.start_turn(text)
         seen["active"] = [f.text for f in session.memory.active(session.user_id)]
         seen["tool"] = "remember_fact" in registry
         seen["summary"] = kw.get("history_summary_chars")
         session.memory.write(session.user_id, "interest", "sectors", "Слежу за банками")
         return trace("ok", question=text, session_id=session.session_id)
-    monkeypatch.setattr(agent.loop, "run_turn", fake_turn)
+    monkeypatch.setattr(agent.loop, "arun_turn", fake_turn)
     t = task(id="m", kind="memory", step=3, requires=["memory"], checks={"memory_unchanged": True},
              memory=[{"type": "interest", "text": "Tesla", "created_at": "2025-10-01", "expires_at": "2026-04-01"},
                      {"type": "interest", "text": "Банки", "created_at": "2026-11-01", "expires_at": "2027-11-01"}])
