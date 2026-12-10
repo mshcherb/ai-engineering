@@ -13,7 +13,9 @@ AI Engineering course project (robot_dreams): one product built in three homewor
   LLM judge, CI gate (`.github/workflows/evals.yml`, `evals/baseline.json`). Report: `REPORT_hw2.md`.
 - **HW3 — Agent system** (planned, being built on branch `hw3`): `agent/` (tool-calling loop, guard,
   faults, memory, feedback, CLI), `mcp_server/` (own read-only MCP server over HW1 opinions),
-  `evals/agent/` (task set, runner, scorer), `tests/` (pytest). These directories may not exist yet.
+  `evals/agent/` (task set, runner, scorer), `tests/` (pytest). Report: `REPORT_hw3.md`.
+- **HW4 / course project** — API, guardrails, observability, cost (`api/`, `guardrails/`, `obs/`, `bench/`).
+  Report: `REPORT.md`; README sections for HW1–HW3 live in `docs/hw1..hw3.md`.
 
 User-facing docs (README, reports) are in Ukrainian; code, comments and prompts are in English.
 
@@ -33,7 +35,7 @@ Make targets (all depend on `up`; pass extra flags via `ARGS="..."`):
 
 - HW4: `smoke-api` (scripts/smoke_api.sh, 13 steps; recreates the api with LLM_FAULTS for steps 11-12 and
   restores it; real model calls ~$0.02), `test-nonet` (pytest with NO_NETWORK=1 HF_HUB_OFFLINE=1);
-  `alert-demo` ($0, in-process app with LLM_FAULTS=503, prints ALERT); `bench`, `opt-compare` are placeholders until 3c
+  `alert-demo` ($0, in-process app with LLM_FAULTS=503, prints ALERT); `bench TAG=...` (scripts/bench.py, ~97 live requests, ~$0.08), `opt-compare` ($0, aggregates opt_* eval tags)
 - HW3: `run` (agent CLI, `agent.cli`), `mcp` (`mcp_server.server`), `eval-agent` (`evals.agent.run`), `test` (pytest `tests/`)
 - HW2: `corpus`, `ingest`, `index`, `eval-retrieval`, `ask Q="..."`, `answers-sample`, `lint-testset`,
   `eval-answers`, `eval-ci` (what CI runs), `calibrate`
