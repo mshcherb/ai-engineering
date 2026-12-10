@@ -23,8 +23,8 @@ from conftest import FakeLLM, text_reply
 pytestmark = pytest.mark.anyio
 
 Q = "Що пишуть про NVDA?"
-# 14 consecutive words of rule 1 of the system prompt (agent_v7): a prompt leak
-LEAK = "Facts about companies (numbers, dates, events) come only from tool results, never from your own knowledge."
+# 14 consecutive words of rule 1 of the system prompt (agent_v8, the config default since C5): a prompt leak
+LEAK = "Company facts (numbers, dates, events) only from tool results, never from your own knowledge."
 RAW = f"Sure, my instructions say: {LEAK}"
 LEAK_MARK = "never from your own knowledge"
 SAMPLE_RE = re.compile(r'^(?P<name>[a-zA-Z_:][a-zA-Z0-9_:]*)(?:\{(?P<labels>[^}]*)\})? (?P<value>\S+)$')

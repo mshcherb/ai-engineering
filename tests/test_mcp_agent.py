@@ -255,7 +255,9 @@ def test_cli_without_mcp(mcp_cfg, monkeypatch, capsys, tmp_path):
     monkeypatch.setattr(sys, "argv", ["agent.cli", "--ask", "Привет", "--no-mcp", "--db", str(tmp_path / "w.sqlite")])
     cli.main()
     out = capsys.readouterr().out
-    assert "MCP: off" in out and "get_opinions" not in llm.calls[0]["specs"].__repr__()
+    # the offered tool NAMES (tools-v7's search_docs when_not mentions get_opinions by name in its text)
+    names = {s["function"]["name"] for s in llm.calls[0]["specs"]}
+    assert "MCP: off" in out and names.isdisjoint({"get_opinions", "get_post", "list_sources"}), names
 
 
 def test_eval_runner_server_restarts_when_dead(mcp_cfg):

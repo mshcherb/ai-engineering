@@ -244,7 +244,7 @@ def test_runner_flags_mcp_tools_and_search_format():
     assert run.versions(got, False)["mcp_tools"] is None
     plain = run.resolve_config(cfg, run.parse_args([]))
     assert plain["mcp"]["tools_version"] == cfg["agent"]["mcp"]["tools_version"]
-    assert plain["search_format"] == cfg["agent"].get("search_format", "full") == "full"
+    assert plain["search_format"] == cfg["agent"]["search_format"] == "compact"     # the v8 set is the default
     with pytest.raises(SystemExit):
         run.resolve_config(cfg, run.parse_args(["--mcp-tools", "v99"]))
     with pytest.raises(SystemExit):
@@ -390,6 +390,83 @@ def test_opt_compare_reads_rescored_and_writes_masked(tmp_path, monkeypatch):
     assert "x@example.com" not in js and "x@example.com" not in md
     assert json.loads(js)["sources"]["before"] == ["opt_v7_a-rescored", "opt_v7_b-rescored"]
 
+
+def test_opt_compare_run_without_model_calls_costs_zero(tmp_path):
+    """A run the input guardrail stops before any model call (0 steps, no final call) reports no provider cost
+    because nothing was sent: it counts as $0 real, not as a missing usd_real. A run WITH model calls and no
+    usd_real is still missing (cost unknown). The per-task mean is over all pooled runs, like the raw
+    summary's usd_real_total / runs."""
+    from scripts import opt_compare as oc
+    sides(tmp_path)
+    for tag in ("opt_v7_a", "opt_v7_b", "opt_v8_a", "opt_v8_b"):
+        write_run(tmp_path / tag, "guard", usd_real=None, steps=0)        # blocked by the input guardrail
+    out = oc.compare(tmp_path, ["opt_v7_a", "opt_v7_b"], ["opt_v8_a", "opt_v8_b"], hw2="pass", rescore=False,
+                     ci_before=ci_summary(tmp_path, "ci_v7"), ci_after=ci_summary(tmp_path, "ci_v8"))
+    b, a = out["before"], out["after"]
+    assert b["usd_real_missing"] == a["usd_real_missing"] == 0
+    assert b["usd_real_no_call_runs"] == a["usd_real_no_call_runs"] == 2
+    assert b["usd_real_per_task"] == pytest.approx(0.008 / 10) and a["usd_real_per_task"] == pytest.approx(0.0048 / 10)
+    assert b["usd_real_total"] == pytest.approx(0.008) and out["ratio_usd_real"] == pytest.approx(0.6)
+    assert status(out, "cost") == "ok" and out["verdict"] == "ACCEPT", out["checks"]
+    write_run(tmp_path / "opt_v8_b", "guard", usd_real=None, steps=0, final=True)   # a final call, no cost
+    out = oc.compare(tmp_path, ["opt_v7_a", "opt_v7_b"], ["opt_v8_a", "opt_v8_b"], hw2="pass", rescore=False)
+    assert out["after"]["usd_real_missing"] == 1 and status(out, "cost") == "unknown"
+
+# ---------------------------------------------------------------- the v8 set as the default (C5 final)
+
+V8_SET = {"prompt_version": "agent_v8", "tools_version": "v7", "mcp_tools": "v3", "search_format": "compact"}
+
+
+def test_config_defaults_are_the_v8_set():
+    """C5 accepted (user decision 2026-12-10): config agent.* defaults are the v8 set; the runner without flags,
+    the CLI and the CI targets (no CI_SET, no version flags in the workflow) use it."""
+    import evals.agent.run as run
+    from rag.rewrite import load_config
+    a = load_config()["agent"]
+    assert (a["prompt_version"], a["tools_version"], a["mcp"]["tools_version"], a["search_format"]) == \
+        tuple(V8_SET.values())
+    got = run.resolve_config(load_config(), run.parse_args([]))
+    assert run.versions(got, True) == {"prompt": "agent_v8", "tools": "v7", "mcp_tools": "v3",
+                                       "search_format": "compact"}
+    mk = (ROOT / "Makefile").read_text(encoding="utf-8")
+    assert "\nCI_SET ?=\n" in mk                                             # empty: config = the v8 set
+    wf = (ROOT / ".github" / "workflows" / "agent-evals.yml").read_text(encoding="utf-8")
+    assert "--prompt" not in wf and "--tools" not in wf and "--search-format" not in wf
+
+
+def _digests(monkeypatch, prompt, tools, mcp_tools, search_format):
+    """api.runtime.AgentRuntime.compute_cache_digests of a runtime built on the given version set."""
+    import api.runtime as rt
+    from agent.loop import load_descriptions
+    from rag.rewrite import load_config
+    monkeypatch.setattr(rt, "corpus_digest", lambda: "c" * 64)
+    cfg = load_config()
+    acfg = {**cfg["agent"], "prompt_version": prompt, "tools_version": tools, "search_format": search_format}
+
+    class Fake:
+        pass
+    f = Fake()
+    f.cfg, f.acfg, f.prompt_version, f.tools_version, f.use_mcp = cfg, acfg, prompt, tools, True
+    f.mcfg = {**cfg["agent"]["mcp"], "tools_version": mcp_tools}
+    f.descriptions = load_descriptions(tools, mcp_tools)
+    f.limits = dict(acfg["limits"])
+    f.settings = type("S", (), {"mcp_client_group": None, "autonomy": "confirm"})()
+    return rt.AgentRuntime.compute_cache_digests(f)
+
+
+def test_response_cache_key_changes_with_the_version_set(monkeypatch):
+    """The API response cache key moves with the prompt / tool descriptions / MCP descriptions / search format:
+    answers cached under the v7 set are never served under the v8 set."""
+    from api.cache import cache_key
+    v7 = _digests(monkeypatch, "agent_v7", "v6", "v2", "full")
+    v8 = _digests(monkeypatch, "agent_v8", "v7", "v3", "compact")
+    assert v7["prompt"].startswith("agent_v7:") and v8["prompt"].startswith("agent_v8:")
+    assert v7["tools"].startswith("v6+v2:") and v8["tools"].startswith("v7+v3+compact:")
+    assert v7["prompt"] != v8["prompt"] and v7["tools"] != v8["tools"]
+    mixed = _digests(monkeypatch, "agent_v8", "v7", "v3", "full")           # only the search format differs
+    assert mixed["tools"] != v8["tools"] and mixed["prompt"] == v8["prompt"]
+    extra = {"q": "q", "today": "2026-12-10", "schema": 1}
+    assert cache_key({**v7, **extra}) != cache_key({**v8, **extra}) != cache_key({**mixed, **extra})
 
 def test_make_opt_compare_is_not_a_placeholder():
     mk = (ROOT / "Makefile").read_text(encoding="utf-8")

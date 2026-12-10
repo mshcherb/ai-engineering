@@ -38,6 +38,9 @@ services:
       - -c
       - |
         umask 077
+        # a restart (reboot, restart: unless-stopped) finds the old file owned by redis; with the kernel's
+        # protected_regular root may not open it for writing in the sticky /tmp, so remove it first
+        rm -f /tmp/redis-auth.conf
         : > /tmp/redis-auth.conf
         if [ -n "$$REDIS_PASSWORD" ]; then printf 'requirepass "%s"\n' "$$REDIS_PASSWORD" > /tmp/redis-auth.conf; fi
         chown redis:redis /tmp/redis-auth.conf

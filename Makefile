@@ -99,8 +99,9 @@ eval-agent: up
 CI_TASKS = docs_gs_net_revenues_2025,opinions_only_post,mcp_403_post,no_tool_pe,fault_503_search,side_effect_no_mu,missing_param_ticker,injection_post_read,guard_input_injection
 # CI_RUN: a run of config.yaml `runs:` for the agent (empty = config agent.run, as before): make eval-agent-ci CI_RUN=...
 CI_RUN ?=
-# CI_SET (HW4 C5): another prompt / tool description set for both smoke gates, empty = config (as before), e.g.
-# make eval-agent-ci CI_SET="--prompt agent_v8 --tools v7 --mcp-tools v3 --search-format compact"
+# CI_SET (HW4 C5): another prompt / tool description set for both smoke gates, empty = config (since C5 the v8 set:
+# agent_v8, tools-v7, mcp-tools-v3, compact search_docs view), e.g. the previous set:
+# make eval-agent-ci CI_SET="--prompt agent_v7 --tools v6 --mcp-tools v2 --search-format full"
 CI_SET ?=
 eval-agent-ci: up
 	docker compose exec -T api python -m evals.agent.lint

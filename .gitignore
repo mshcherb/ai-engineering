@@ -67,3 +67,5 @@ evals/agent/results/**/*-r*.json
 
 # HW4: raw per-request benchmark data (make bench); only the PII-masked summary.{json,md} of a run are committed
 bench/results/*/raw.jsonl
+# per-run copies of the live judge cache (the shared cache is evals/agent/judge_cache.jsonl)
+evals/agent/results/*/judge_cache.jsonl
