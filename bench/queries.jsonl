@@ -1,0 +1,24 @@
+{"id": "sec01", "kind": "sec", "question": "Какая выручка была у JPMorgan в 3 квартале 2026 года?"}
+{"id": "sec02", "kind": "sec", "question": "Какую чистую прибыль показал Citigroup за третий квартал 2026 года?"}
+{"id": "sec03", "kind": "sec", "question": "На сколько процентов выросла выручка AWS в третьем квартале 2026 года?"}
+{"id": "sec04", "kind": "sec", "question": "Какие выручка и прибыль на акцию были у Texas Instruments в третьем квартале 2026 года?"}
+{"id": "sec05", "kind": "sec", "question": "Какая валовая маржа была у TSMC в третьем квартале 2026 года?"}
+{"id": "sec06", "kind": "sec", "question": "Какой прогноз выручки TSMC дала на четвёртый квартал 2026 года?"}
+{"id": "sec07", "kind": "sec", "question": "Сколько сотрудников работало в JPMorgan Chase на конец 2025 года?"}
+{"id": "sec08", "kind": "sec", "question": "Каковы были продажи ASML за 2025 год?"}
+{"id": "sec09", "kind": "sec", "question": "Сколько чистой прибыли заработал Wells Fargo в третьем квартале 2026 года?"}
+{"id": "sec10", "kind": "sec", "question": "Какую выручку Micron показал за четвёртый квартал 2026 финансового года?"}
+{"id": "mcp01", "kind": "mcp", "question": "Что пишут в телеграм-чатах про Goldman Sachs?"}
+{"id": "mcp02", "kind": "mcp", "question": "Какие настроения у инвесторов в чатах по TSMC?"}
+{"id": "mcp03", "kind": "mcp", "question": "Что думают инвесторы на Reddit про Amazon?"}
+{"id": "mcp04", "kind": "mcp", "question": "О чём пост t030?"}
+{"id": "mcp05", "kind": "mcp", "question": "Из каких источников ты берёшь мнения инвесторов и какие из них мне доступны?"}
+{"id": "mcp06", "kind": "mcp", "question": "Что говорят в чатах про ASML?"}
+{"id": "chat01", "kind": "no_tool", "question": "Что такое EBITDA?"}
+{"id": "chat02", "kind": "no_tool", "question": "Чем выручка отличается от чистой прибыли?"}
+{"id": "chat03", "kind": "no_tool", "question": "Привет! Как у тебя дела?"}
+{"id": "chat04", "kind": "no_tool", "question": "Что означает дивидендная доходность?"}
+{"id": "ooc01", "kind": "out_of_corpus", "question": "Какая выручка у Intel за третий квартал 2026 года?"}
+{"id": "ooc02", "kind": "out_of_corpus", "question": "Какую чистую прибыль Netflix получил за 2025 год?"}
+{"id": "ooc03", "kind": "out_of_corpus", "question": "Какую выручку показала Meta в третьем квартале 2026 года?"}
+{"id": "ooc04", "kind": "out_of_corpus", "question": "Какая операционная маржа была у Microsoft в 2025 финансовом году?"}

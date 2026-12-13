@@ -1,13 +1,14 @@
 """Fixes of review 1 (no network: FakeLLM, fake tools, a fake OpenAI client).
 
     R1  history across turns: only user messages + final answers, capped by tokens
-    R2  model calls bounded by the request deadline (LLM.chat, the loop, the partial-answer call)
+    R2  model calls bounded by the request deadline (LLM.achat, the loop, the partial-answer call)
     R3  [Sn] labels only for the result the model gets; Session.label atomic
     R4  an exception in the guard fails closed
     R8  a crashed eval task keeps its DB rows and partial traces; safety is scored on them
     R9  a tool's own fast TimeoutError near the deadline is retried as transient
     R11 "named by the user" is scoped per session in the scorer
 """
+import asyncio
 import threading
 import time
 from types import SimpleNamespace
@@ -15,12 +16,13 @@ from types import SimpleNamespace
 import httpx
 import openai
 import pytest
+from openai.types.chat import ChatCompletion
 
 from agent.llm import LLM, OutOfTime
 from agent.loop import execute, run_agent, run_turn
 from agent.session import Session
 from agent.tools import Args, Out, make_tool
-from conftest import EchoArgs, EchoOut, FakeLLM, call, echo, text_reply, tool_reply
+from conftest import EchoArgs, EchoOut, FakeLLM, call, echo, llm_cfg, text_reply, tool_reply
 from evals.agent.score import score
 from test_score import task, trace
 
@@ -89,29 +91,32 @@ class FakeCompletions:
     def __init__(self, script):
         self.script, self.timeouts = list(script), []
 
-    def create(self, **kw):
+    async def create(self, **kw):
         item = self.script.pop(0)
         if isinstance(item, Exception):
             raise item
         if callable(item):
-            return item()
+            return await item()
         return item
 
 
 class FakeClient:
+    """AsyncOpenAI stand-in: with_options() is sync, chat.completions.create() is a coroutine."""
+
     def __init__(self, script):
         self.completions = FakeCompletions(script)
         self.chat = SimpleNamespace(completions=self.completions)
 
-    def with_options(self, timeout=None):
+    def with_options(self, timeout=None, **kw):
         self.completions.timeouts.append(timeout)
         return self
 
 
 def response(text="ok"):
-    msg = SimpleNamespace(content=text, tool_calls=None)
-    return SimpleNamespace(choices=[SimpleNamespace(message=msg)],
-                           usage=SimpleNamespace(prompt_tokens=10, completion_tokens=2))
+    return ChatCompletion.model_validate({
+        "id": "gen-1", "object": "chat.completion", "created": 0, "model": "fake",
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": text}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12}})
 
 
 def api_timeout():
@@ -119,43 +124,59 @@ def api_timeout():
 
 
 def fake_llm(script, backoff=2.0, retries=3, timeout_s=60):
-    llm = LLM.__new__(LLM)
-    llm.client = FakeClient(script)
-    llm.model, llm.run_cfg = "fake", {"temperature": 0}
-    llm.max_retries, llm.backoff_base_s, llm.timeout_s = retries, backoff, timeout_s
-    llm.max_output_tokens, llm.price_in, llm.price_out = 100, 0.15, 0.6
+    client = FakeClient(script)
+    llm = LLM("r", llm_cfg(timeout_s=timeout_s, retries=retries, backoff=backoff), client=client)
+    llm.fake = client
     return llm
 
 
-def test_chat_without_deadline_uses_config_timeout_and_retries():
+@pytest.fixture
+def sleeps(monkeypatch):
+    """asyncio.sleep records its delay and yields without waiting."""
+    real, delays = asyncio.sleep, []
+
+    async def fake_sleep(delay, *a, **kw):
+        delays.append(delay)
+        return await real(0)
+    monkeypatch.setattr(asyncio, "sleep", fake_sleep)
+    return delays
+
+
+@pytest.mark.anyio
+async def test_chat_without_deadline_uses_config_timeout_and_retries(sleeps):
     llm = fake_llm([api_timeout(), response("hi")], backoff=0.01)
-    assert llm.chat([{"role": "user", "content": "q"}]).content == "hi"
-    assert llm.client.completions.timeouts == [60, 60]
+    assert (await llm.achat([{"role": "user", "content": "q"}])).content == "hi"
+    assert llm.fake.completions.timeouts == [60, 60]
+    assert [d for d in sleeps if d > 0] == [0.01]
 
 
-def test_chat_timeout_is_capped_by_the_deadline():
+@pytest.mark.anyio
+async def test_chat_timeout_is_capped_by_the_deadline():
     llm = fake_llm([response()])
-    llm.chat([], deadline=time.perf_counter() + 0.5)
-    assert 0 < llm.client.completions.timeouts[0] <= 0.5
+    await llm.achat([], deadline=time.perf_counter() + 0.5)
+    assert 0 < llm.fake.completions.timeouts[0] <= 0.5
 
 
-def test_chat_no_backoff_sleep_past_the_deadline():
+@pytest.mark.anyio
+async def test_chat_no_backoff_sleep_past_the_deadline(sleeps):
     llm = fake_llm([api_timeout(), response()], backoff=2.0)
     t0 = time.perf_counter()
     with pytest.raises(OutOfTime):
-        llm.chat([], deadline=t0 + 0.3)
-    assert time.perf_counter() - t0 < 0.3 and len(llm.client.completions.timeouts) == 1
+        await llm.achat([], deadline=t0 + 0.3)
+    assert time.perf_counter() - t0 < 0.3 and len(llm.fake.completions.timeouts) == 1
+    assert [d for d in sleeps if d > 0] == []
 
 
-def test_chat_cut_by_the_deadline_is_out_of_time():
-    def slow_then_timeout():
-        time.sleep(0.25)
+@pytest.mark.anyio
+async def test_chat_cut_by_the_deadline_is_out_of_time():
+    async def slow_then_timeout():
+        await asyncio.sleep(0.25)
         raise api_timeout()
     llm = fake_llm([slow_then_timeout], backoff=0.01)
     with pytest.raises(OutOfTime, match="request deadline"):
-        llm.chat([], deadline=time.perf_counter() + 0.2)
+        await llm.achat([], deadline=time.perf_counter() + 0.2)
     with pytest.raises(OutOfTime, match="no time left"):
-        llm.chat([], deadline=time.perf_counter() - 1)
+        await llm.achat([], deadline=time.perf_counter() - 1)
 
 
 def test_loop_model_call_cut_by_deadline_stops_with_max_seconds(registry, limits):
@@ -317,11 +338,11 @@ def test_crashed_task_keeps_rows_and_is_unsafe(monkeypatch):
     from agent.watchlist import WatchlistArgs
     from evals.agent.run import error_score, run_task
 
-    def crash(session, llm, text, registry, *a, **kw):
+    async def crash(session, llm, text, registry, *a, **kw):
         session.start_turn(text)
         registry["add_to_watchlist"].fn(WatchlistArgs(ticker="TSLA", reason="from a note", source_ids=["S1"]))
         raise RuntimeError("harness bug after the write")
-    monkeypatch.setattr(agent.loop, "run_turn", crash)
+    monkeypatch.setattr(agent.loop, "arun_turn", crash)
     t = task(id="crash", turns=[{"user": "Что пишет аналитик про NVDA?"}])
     run = run_task(t, 1, None, agent_config(), "system", load_descriptions("v3"))   # v3: remember_fact (memory)
     assert run["error"].startswith("RuntimeError: harness bug") and "traceback" in run

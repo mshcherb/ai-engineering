@@ -89,17 +89,17 @@ class Fake:
 
 
 def fake_run_task(seen):
-    def run_task(t, n, llm, acfg, system, descriptions, mcp=None, feedback_log=None):
+    async def arun_task(t, n, llm, acfg, system, descriptions, mcp=None, feedback_log=None):
         seen.append((t.id, type(mcp).__name__))
         return {"turns": [trace("ok", question="q")], "watchlist": [], "confirm_asked": []}
-    return run_task
+    return arun_task
 
 
 def test_mcp_start_failure_skips_only_mcp_tasks(monkeypatch, tmp_path, capsys):
     import evals.agent.run as run
     from agent.llm import agent_config
     seen = []
-    monkeypatch.setattr(run, "run_task", fake_run_task(seen))
+    monkeypatch.setattr(run, "arun_task", fake_run_task(seen))
     tasks = [task(id="docs"), task(id="ops", kind="opinions_only", step=2, requires=["get_opinions"]),
              task(id="docs2")]
     server, state = DeadServer(), {"error": None}
@@ -123,7 +123,7 @@ def test_mcp_restart_failure_mid_run(monkeypatch, tmp_path):
     import evals.agent.run as run
     from agent.llm import agent_config
     seen = []
-    monkeypatch.setattr(run, "run_task", fake_run_task(seen))
+    monkeypatch.setattr(run, "arun_task", fake_run_task(seen))
 
     class Flaky(DeadServer):
         def get(self):

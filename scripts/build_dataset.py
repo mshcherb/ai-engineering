@@ -1,6 +1,18 @@
 """Build data/texts.jsonl from raw Telegram exports and cleaned Reddit posts.
 
-Raw data lives in notes/dirty data/ (not in git: contains usernames / PII).
+Raw data is not in git (contains usernames / PII). Where it lives, the raw file -> source label mapping and the
+message ids excluded by hand are read from a local, gitignored config, so the tracked code carries no channel
+names or original message ids:
+
+    data/raw/sources.local.json
+    {
+      "raw_dir": "<dir with the raw exports, relative to the repo root>",
+      "telegram": {"<export file>.json": "telegram/ch1", "<export file>.json": "telegram/ch2"},
+      "reddit": "<cleaned reddit file>.json",
+      "exclude_ids": ["telegram/ch1:<message id>", ...]
+    }
+
+The "telegram" object order is significant (it sets the order of the loaded items, hence the sampling).
 This script picks a diverse, anonymized subset and writes it to data/.
 
 Usage: python scripts/build_dataset.py
@@ -11,12 +23,8 @@ import re
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-RAW = ROOT / "notes" / "dirty data"
+LOCAL_CONFIG = ROOT / "data" / "raw" / "sources.local.json"
 OUT = ROOT / "data" / "texts.jsonl"
-
-# Raw file -> neutral source label (channel names may contain real names)
-TELEGRAM = {"more_gold.json": "telegram/ch1", "smart_investor.json": "telegram/ch2"}
-REDDIT = "reddit_clean.json"
 
 SEED = 42
 # How many texts to take from each bucket
@@ -28,8 +36,19 @@ QUOTAS = {
     "rd_stocks": 15,         # r/stocks posts
     "rd_investing": 6,       # r/investing (mostly personal finance)
 }
-# Message ids excluded by hand: contain personal names / private links
-EXCLUDE_IDS = {"telegram/ch1:10366", "telegram/ch2:1640"}
+
+
+def load_local_config(path: Path = LOCAL_CONFIG) -> dict:
+    """Raw dir, raw file -> neutral source label (channel names may contain real names) and the message ids
+    excluded by hand (contain personal names / private links). Kept out of git."""
+    if not path.exists():
+        raise SystemExit(f"missing {path.relative_to(ROOT)}: local, gitignored config with the raw export "
+                         "file names and the excluded message ids (format: see the module docstring)")
+    cfg = json.loads(path.read_text(encoding="utf-8"))
+    missing = {"raw_dir", "telegram", "reddit", "exclude_ids"} - cfg.keys()
+    if missing:
+        raise SystemExit(f"{path.relative_to(ROOT)}: missing keys {sorted(missing)}")
+    return cfg
 
 URL_RE = re.compile(r"https?://\S+|www\.\S+|t\.me/\S+")
 MENTION_RE = re.compile(r"(?<!\w)@\w{3,}")
@@ -65,24 +84,24 @@ def tg_text(msg: dict) -> str:
     return raw
 
 
-def load_telegram() -> list[dict]:
+def load_telegram(raw: Path, telegram: dict[str, str], exclude_ids: set[str]) -> list[dict]:
     items = []
-    for fname, source in TELEGRAM.items():
-        chat = json.loads((RAW / fname).read_text(encoding="utf-8"))
+    for fname, source in telegram.items():
+        chat = json.loads((raw / fname).read_text(encoding="utf-8"))
         for msg in chat["messages"]:
             if msg.get("type") != "message":
                 continue
             text = anonymize(tg_text(msg))
             key = f"{source}:{msg['id']}"
-            if len(text) < 3 or key in EXCLUDE_IDS:
+            if len(text) < 3 or key in exclude_ids:
                 continue
             items.append({"key": key, "source": source,
                           "date": msg["date"][:10], "text": text})
     return items
 
 
-def load_reddit() -> list[dict]:
-    posts = json.loads((RAW / REDDIT).read_text(encoding="utf-8"))
+def load_reddit(raw: Path, reddit: str) -> list[dict]:
+    posts = json.loads((raw / reddit).read_text(encoding="utf-8"))
     items = []
     for p in posts:
         text = anonymize(f"{p['title']}\n\n{p['text']}")
@@ -119,8 +138,10 @@ def pick(items: list[dict], n: int, rng: random.Random) -> list[dict]:
 
 
 def main() -> None:
+    cfg = load_local_config()
+    raw = ROOT / cfg["raw_dir"]
     rng = random.Random(SEED)
-    items = load_telegram() + load_reddit()
+    items = load_telegram(raw, cfg["telegram"], set(cfg["exclude_ids"])) + load_reddit(raw, cfg["reddit"])
     buckets: dict[str, list[dict]] = {}
     for it in items:
         buckets.setdefault(bucket(it), []).append(it)

@@ -18,6 +18,9 @@ What it does (one code path for the CLI's /up, /down, /fix and the eval runner's
                         answer, the rating, the correction, the tools used, the cited labels mapped to doc ids /
                         post ids, the prompt and tools versions, what memory did.
 
+PII (HW4 B1, plan §2.8 (d)): the correction, the question and the answer are masked (guardrails.pii) before they
+reach memory or the log; the length limit applies to the masked correction (what is stored).
+
 A candidate line is a CANDIDATE for the task set (evals/agent/tasks.json), nothing more: it is never added to
 the task set automatically - the user reviews and writes tasks by hand (CLAUDE.md). The CLI log is
 evals/agent/feedback_candidates.jsonl (DEFAULT_LOG, created on the first write); an eval run writes into its own
@@ -32,6 +35,7 @@ from pydantic import BaseModel, ConfigDict
 
 from agent.checks import labels_in
 from agent.memory import MemoryStore, one_line
+from guardrails.pii import mask_text
 
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_LOG = ROOT / "evals" / "agent" / "feedback_candidates.jsonl"
@@ -117,7 +121,7 @@ def apply_feedback(session, store: MemoryStore | None, trace: dict, rating: str 
         raise FeedbackError("нет ответа, к которому относится отзыв")
     if rating not in ("up", "down", None):
         raise FeedbackError(f"оценка должна быть up или down, а не {rating!r}")
-    text = one_line(correction) if correction else ""
+    text = mask_text(one_line(correction)) if correction else ""
     if not text and rating is None:
         raise FeedbackError("нужна оценка (up / down) или текст исправления")
     if text and rating == "up":
@@ -145,8 +149,8 @@ def apply_feedback(session, store: MemoryStore | None, trace: dict, rating: str 
     cited = cited_sources(session, trace["answer"])
     cand = FeedbackCandidate(
         ts=now, user_id=session.user_id, session_id=trace.get("session_id") or session.session_id,
-        user_turn_id=int(trace.get("user_turn_id") or session.user_turn_id), question=trace.get("question") or "",
-        answer=trace["answer"], stop=trace.get("stop"), rating=rating, correction=text or None,
+        user_turn_id=int(trace.get("user_turn_id") or session.user_turn_id),
+        question=mask_text(trace.get("question") or ""), answer=mask_text(trace["answer"]), stop=trace.get("stop"), rating=rating, correction=text or None,
         tools=unique(c.get("name") for c in trace.get("tool_calls", [])), cited=cited,
         cited_doc_ids=unique(c.doc_id for c in cited), cited_post_ids=unique(c.post_id for c in cited),
         versions={k: (str(v) if v is not None else None) for k, v in (versions or {}).items()},

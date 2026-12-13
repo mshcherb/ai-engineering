@@ -1,0 +1,95 @@
+# HW4 stack: redis + api (FastAPI, one uvicorn process = one MCP subprocess, D15) + worker (arq).
+# The local LLM server is optional: docker compose --profile ollama up -d
+# Secrets come only from .env (optional; template .env.example), never from this file.
+
+x-app: &app
+  build: .
+  image: ai-engineering-app
+  working_dir: /workspace
+  env_file:
+    - path: .env
+      required: false
+  environment:
+    # REDIS_PASSWORD (.env, optional): set -> redis://:<password>@redis:6379/0; empty -> no auth, as before.
+    # Use URL-safe characters only (e.g. openssl rand -hex 24): it is put into the URL as is.
+    REDIS_URL: redis://${REDIS_PASSWORD:+:}${REDIS_PASSWORD:-}${REDIS_PASSWORD:+@}redis:6379/0
+    OLLAMA_BASE_URL: http://ollama:11434/v1
+    # model fault injection (agent/faults.py, off when empty): from the shell or .env, e.g.
+    #   LLM_FAULTS=503:primary docker compose up -d api worker
+    LLM_FAULTS: ${LLM_FAULTS:-}
+  volumes:
+    # code, data/agent/*.sqlite, data/mcp, .models (the embedding/reranker cache), logs/
+    - .:/workspace
+  depends_on:
+    redis:
+      condition: service_healthy
+  restart: unless-stopped
+
+services:
+  redis:
+    image: redis:7-alpine
+    # AOF + no eviction: queued jobs, sessions and budgets survive restarts and are never silently dropped.
+    # REDIS_PASSWORD (.env, optional) -> requirepass, written into a config file readable only by the redis user
+    # (never in argv, so not in `ps`); empty -> no password, as before. The image entrypoint drops to the redis user.
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-}
+    command:
+      - sh
+      - -c
+      - |
+        umask 077
+        # a restart (reboot, restart: unless-stopped) finds the old file owned by redis; with the kernel's
+        # protected_regular root may not open it for writing in the sticky /tmp, so remove it first
+        rm -f /tmp/redis-auth.conf
+        : > /tmp/redis-auth.conf
+        if [ -n "$$REDIS_PASSWORD" ]; then printf 'requirepass "%s"\n' "$$REDIS_PASSWORD" > /tmp/redis-auth.conf; fi
+        chown redis:redis /tmp/redis-auth.conf
+        unset REDIS_PASSWORD
+        exec docker-entrypoint.sh redis-server /tmp/redis-auth.conf --appendonly yes --maxmemory-policy noeviction
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      # REDISCLI_AUTH: redis-cli's password from the env (not argv); only when a password is set
+      test: ["CMD-SHELL", "if [ -n \"$$REDIS_PASSWORD\" ]; then export REDISCLI_AUTH=\"$$REDIS_PASSWORD\"; fi; redis-cli ping | grep -q PONG"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  api:
+    <<: *app
+    ports:
+      - "127.0.0.1:8000:8000"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "-o", "/dev/null", "http://localhost:8000/readyz"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      # the first start downloads the embedding / reranker models into .models
+      start_period: 180s
+
+  worker:
+    <<: *app
+    command: ["arq", "api.worker.WorkerSettings"]
+    healthcheck:
+      test: ["CMD", "arq", "api.worker.WorkerSettings", "--check"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 180s
+
+  # Local LLM server (course block 3), OpenAI-compatible API on :11434/v1. Only with --profile ollama.
+  ollama:
+    image: ollama/ollama:0.12.6
+    container_name: ai-engineering-ollama
+    profiles: [ollama]
+    ports:
+      - "127.0.0.1:11434:11434"
+    volumes:
+      - ollama-models:/root/.ollama
+    restart: unless-stopped
+
+volumes:
+  redis-data:
+  # name kept from docker-compose.yml so the downloaded models survive (ai-engineering_ollama-models)
+  ollama-models:

@@ -1,0 +1,53 @@
+# Unit tests on every push (all branches) and pull request, with the network blocked: no secrets, no model
+# downloads, no .models cache, $0. NO_NETWORK=1 makes tests/conftest.py refuse every connect to a
+# non-loopback address; HF_HUB_OFFLINE=1 keeps huggingface_hub from trying to download.
+# The model is faked in tests (FakeLLM, dependency_overrides); live evals are in agent-evals.yml and evals.yml.
+name: ci
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - run: pip install -r requirements.txt
+
+      # tiktoken's download cache (cl100k_base + o200k_base, ~5 MB) for all later steps: filled in the install phase, read
+      # offline by the tests (the runner context is not available in job-level env, hence GITHUB_ENV)
+      - name: Set TIKTOKEN_CACHE_DIR
+        run: echo "TIKTOKEN_CACHE_DIR=$RUNNER_TEMP/tiktoken" >> "$GITHUB_ENV"
+
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830  # v4
+        with:
+          path: ${{ runner.temp }}/tiktoken
+          key: tiktoken-v2
+
+      # agent.synthetic and rag.ingest load cl100k_base, rag.answer loads o200k_base at import, and tiktoken downloads
+      # them on first use; like the pip packages this is an install-phase download, done here before the guard is on
+      - name: Prefetch the tokenizer (install phase, network allowed)
+        run: python -c "import tiktoken; [tiktoken.get_encoding(e) for e in ('cl100k_base', 'o200k_base')]"
+
+      # NO_NETWORK=1: tests/conftest.py blocks every non-loopback connect from conftest import on (collection
+      # included); the tokenizer comes from TIKTOKEN_CACHE_DIR, filled by the prefetch step above
+      - name: Unit tests without network
+        env:
+          NO_NETWORK: "1"
+          HF_HUB_OFFLINE: "1"
+        run: python -m pytest -q tests

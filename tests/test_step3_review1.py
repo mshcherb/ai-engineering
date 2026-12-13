@@ -215,10 +215,10 @@ def test_cli_run_gives_prompt_and_memory_the_same_date(monkeypatch, tmp_path):
     monkeypatch.setattr(cli, "LLM", lambda *a, **k: SimpleNamespace(model="fake"))
     monkeypatch.setattr(cli, "show", lambda t: "")
 
-    def fake_turn(session, llm, question, registry, specs, system, limits, **kw):
+    async def fake_turn(session, llm, question, registry, specs, system, limits, **kw):
         seen["session"] = session.date()
         return {"answer": "ok"}
-    monkeypatch.setattr(cli, "run_turn", fake_turn)
+    monkeypatch.setattr(cli, "arun_turn", fake_turn)
     import agent.memory as memory
     orig = memory.MemoryStore.from_config
     monkeypatch.setattr(memory.MemoryStore, "from_config",

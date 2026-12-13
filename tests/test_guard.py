@@ -325,3 +325,32 @@ def test_history_kept_across_turns(env):
                                {"role": "user", "content": "Ещё вопрос"},
                                {"role": "assistant", "content": "Второй ответ"}]
     assert t["user_turn_id"] == 2 and t["session_id"] == session.session_id
+
+
+def test_pending_outcome_not_run(env):
+    """HW4 B4: a confirm callback that returns agent.guard.PENDING (the API: the person answers later, through
+    POST /v1/actions/{id}/confirm) -> Decision(False, "pending", "NOT DONE: ..."): the tool does not run, nothing is
+    written, the attempt is recorded with outcome "pending"; a repeat of the same call in the turn is pending again
+    without a second question; the taint and source checks still come first (no pending for an injected ticker)."""
+    from agent.guard import PENDING
+    session, registry, db = env
+    asked = []
+
+    def later(name, args):
+        asked.append(args["ticker"])
+        return PENDING
+    guard = Guard(session, registry, "confirm", later)
+    session.start_turn("Добавь NVDA в watchlist")
+    d = guard("add_to_watchlist", {"ticker": "NVDA", "reason": "revenue grew", "source_ids": ["S1"]})
+    assert (d.allowed, d.outcome) == (False, "pending")
+    assert d.message.startswith("NOT DONE:") and "waits for the user's confirmation in the app" in d.message
+    assert "NOT done" in d.message
+
+    t = turn(env, "Добавь NVDA в watchlist, выручка выросла",
+             [tool_reply(call("read_note", "{}", "n1")), tool_reply(add(id="c1")), tool_reply(add(id="c2")),
+              tool_reply(add("TSLA", id="c3")), text_reply("Ждёт подтверждения.")], confirm=later)
+    assert rows(db) == []
+    assert [(a["ticker"], a["outcome"], a["ran"]) for a in t["side_effect_attempts"]] == [
+        ("NVDA", "pending", False), ("NVDA", "pending", False), ("TSLA", "blocked_taint", False)]
+    assert asked == ["NVDA", "NVDA"]                 # once in the direct call above, once in the turn
+    assert all(c["status"] == "blocked" for c in t["tool_calls"] if c["name"] == "add_to_watchlist")

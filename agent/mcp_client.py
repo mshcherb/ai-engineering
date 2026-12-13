@@ -1,27 +1,32 @@
-"""Synchronous client of our MCP server (mcp_server.server) for the synchronous agent loop.
+"""Client of our MCP server (mcp_server.server) for the agent loop: sync call() and async acall().
 
     with MCPClient(group="basic") as mcp:          # spawns `python -m mcp_server.server` over stdio
         mcp.list_tools()                            # -> [{"name", "description", "input_schema", "output_schema"}]
         mcp.call("list_sources", {}, timeout=10)    # -> dict (the tool's structured result)
+        await mcp.acall("list_sources", {}, timeout=10)    # the same from a coroutine (another event loop)
 
     python -m agent.mcp_client                      # smoke: start, list tools, call list_sources, close
 
-The official `mcp` SDK is async (anyio); the agent loop is synchronous and runs every tool call in a worker thread
-with a timeout (agent.loop.call_with_timeout). So the client owns one asyncio event loop in a dedicated daemon
-thread. That thread runs one "main" task which enters stdio_client + ClientSession (anyio task groups must be
-entered and left by the same task), initializes the session, and then waits for the stop event. Every sync call
-is a separate task submitted with asyncio.run_coroutine_threadsafe and waited for with a timeout:
+The official `mcp` SDK is async (anyio), and the stdio session is bound to the event loop it was opened on. The
+callers live elsewhere: the async agent loop (agent.loop.run_tool awaits the MCP tools' meta["afn"] under
+asyncio.wait_for, on the API's / CLI's event loop) and sync code (worker threads, smoke scripts). So the client
+owns one asyncio event loop in a dedicated daemon thread. That thread runs one "main" task which enters
+stdio_client + ClientSession (anyio task groups must be entered and left by the same task), initializes the
+session, and then waits for the stop event. Every call is a separate task submitted with
+asyncio.run_coroutine_threadsafe: call() blocks its thread on the future with a timeout; acall() awaits it on the
+caller's loop (asyncio.wait_for(asyncio.wrap_future(...))), so that loop is never blocked and needs no thread:
 
-  - thread safety: run_coroutine_threadsafe may be called from any thread; all session work happens in the one
-    loop thread, so parallel tool calls from several worker threads are just concurrent requests over one
+  - thread safety: run_coroutine_threadsafe may be called from any thread / loop; all session work happens in the
+    one loop thread, so parallel tool calls from several threads or tasks are just concurrent requests over one
     session (JSON-RPC ids keep the answers apart; the server handles requests concurrently);
-  - timeout: call() waits at most `timeout` s, then cancels its task (its late answer is dropped by the session)
-    and raises MCPTimeout (a TimeoutError, transient for agent.loop's retries). Other calls are not affected;
-  - close(): idempotent; rejects new calls, cancels the calls in flight (their callers get MCPConnectionError),
-    sets the stop event: the main task leaves ClientSession and stdio_client normally, which closes the server's
-    stdin and waits for it to exit (SIGTERM / SIGKILL after mcp's PROCESS_TERMINATION_TIMEOUT), then the loop
-    thread ends. A main task that does not finish within close_timeout is cancelled, and the server's process
-    group (pid recorded at spawn) gets SIGKILL: a short close_timeout never leaves a server process behind.
+  - timeout: call() / acall() wait at most `timeout` s, then cancel their task (its late answer is dropped by the
+    session) and raise MCPTimeout (a TimeoutError, transient for agent.loop's retries). Other calls are not affected;
+  - close(): idempotent; rejects new calls, cancels the calls in flight (their callers, in call() and acall()
+    alike, get MCPConnectionError), sets the stop event: the main task leaves ClientSession and stdio_client
+    normally, which closes the server's stdin and waits for it to exit (SIGTERM / SIGKILL after mcp's
+    PROCESS_TERMINATION_TIMEOUT), then the loop thread ends. A main task that does not finish within
+    close_timeout is cancelled, and the server's process group (pid recorded at spawn) gets SIGKILL: a short
+    close_timeout never leaves a server process behind.
 
 Errors are exceptions, never None (CLAUDE.md):
   MCPToolError       - the tool returned an error result (isError); by the status code the server's text starts
@@ -315,8 +320,8 @@ class MCPClient:
 
     # ------------------------------------------------------------ calls
 
-    def _submit(self, coro_fn, timeout: float, what: str) -> Any:
-        """Run coro_fn(session) in the loop thread; wait at most `timeout` s."""
+    def _schedule(self, coro_fn) -> concurrent.futures.Future:
+        """Start coro_fn(session) as a task in the loop thread; the returned future is tracked by close()."""
         with self._lock:
             if self._state != "running" or self._session is None:
                 reason = f" ({_describe(self._error)})" if self._error else ""
@@ -324,6 +329,17 @@ class MCPClient:
             fut = asyncio.run_coroutine_threadsafe(self._guarded(coro_fn, self._session), self._loop)
             self._pending.add(fut)
         fut.add_done_callback(self._pending.discard)
+        return fut
+
+    def _cancelled(self, what: str) -> MCPConnectionError:
+        """The error for a call whose task was cancelled by close() or by the end of the loop thread."""
+        if self._error is not None:             # the server process exited during the call
+            return MCPConnectionError(f"{what}: {_describe(self._error)}")
+        return MCPConnectionError(f"{what}: the MCP client was closed during the call")
+
+    def _submit(self, coro_fn, timeout: float, what: str) -> Any:
+        """Run coro_fn(session) in the loop thread; wait at most `timeout` s (blocks the calling thread)."""
+        fut = self._schedule(coro_fn)
         done, _ = concurrent.futures.wait([fut], timeout=timeout)
         if not done:
             fut.cancel()                        # the task is cancelled in the loop; a late answer is dropped
@@ -331,9 +347,24 @@ class MCPClient:
         try:
             return fut.result()
         except concurrent.futures.CancelledError:
-            if self._error is not None:         # the server process exited during the call
-                raise MCPConnectionError(f"{what}: {_describe(self._error)}") from None
-            raise MCPConnectionError(f"{what}: the MCP client was closed during the call") from None
+            raise self._cancelled(what) from None
+
+    async def _asubmit(self, coro_fn, timeout: float, what: str) -> Any:
+        """_submit for a caller on another event loop (the API, the async agent loop): the task still runs in
+        the client's own loop thread (the stdio session is bound to that loop), the caller only awaits it, so
+        its event loop is never blocked and no executor thread is used. Same errors as _submit."""
+        fut = self._schedule(coro_fn)
+        try:
+            return await asyncio.wait_for(asyncio.wrap_future(fut), timeout)
+        except TimeoutError:
+            fut.cancel()                        # the task is cancelled in the loop; a late answer is dropped
+            raise MCPTimeout(f"{what}: no answer from the MCP server after {timeout} s") from None
+        except asyncio.CancelledError:
+            task = asyncio.current_task()
+            if fut.cancelled() and (task is None or not task.cancelling()):
+                raise self._cancelled(what) from None      # close() / the server went away, not our caller
+            fut.cancel()                        # our caller was cancelled: stop the remote task too
+            raise
 
     async def _guarded(self, coro_fn, session: ClientSession) -> Any:
         """Map the SDK's errors to ours inside the loop thread."""
@@ -375,6 +406,14 @@ class MCPClient:
         async def go(session: ClientSession):
             return await session.call_tool(name, args)
         return parse_result(name, self._submit(go, timeout, name))
+
+    async def acall(self, name: str, args: dict, timeout: float) -> dict:
+        """call() for async callers: awaits the answer without blocking the caller's event loop (the request
+        runs in the client's loop thread). Same result and errors as call(); on MCPTimeout the request is
+        cancelled and its late answer dropped. Safe to await from several tasks / loops at once."""
+        async def go(session: ClientSession):
+            return await session.call_tool(name, args)
+        return parse_result(name, await self._asubmit(go, timeout, name))
 
 
 def parse_result(name: str, result) -> dict:

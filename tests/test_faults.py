@@ -1,6 +1,7 @@
 """agent.faults + retries in agent.loop.execute: every fault kind, retry -> success, retry -> give up, 429
 retry_after, no retry for an unsafe tool, the idempotent tool retried, drop_after_write, schema, the deadline.
 No network: small fake tools; short timeouts and backoff so the file runs in a few seconds."""
+import inspect
 import json
 import time
 
@@ -267,3 +268,55 @@ def test_loop_flags_a_made_up_number(limits):
     llm = FakeLLM([tool_reply(call("echo", ARGS)), text_reply("Выручка составила $130,5 млрд.")])
     t = run_agent(llm, "question?", faulty("503"), [{"type": "function"}], "system", limits, retry=FAST)
     assert t["unverified_numbers"] == ["130,5 млрд"]
+
+
+# ---------------------------------------------------------------- async tools (HW4 A4): faults wrap afn too
+
+@pytest.mark.anyio
+async def test_async_hang_and_503():
+    """faults.wrap wraps both fn and meta["afn"]: for afn a hang is asyncio.sleep (the loop keeps running, the
+    loop's run_tool timeout fires), a 503 raises the same ServiceUnavailable as for fn."""
+    import asyncio
+
+    from agent.loop import ToolTimeout, run_tool
+
+    ran = []
+
+    async def aecho(a):
+        ran.append(a.word)
+        return echo(a)
+
+    def async_reg():
+        return {"echo": make_tool(EchoArgs, EchoOut, echo, afn=aecho, mcp=True)}
+
+    # hang: awaited, not blocking the event loop
+    hung = wrap_registry(async_reg(), "timeoutx1", hang_s=2)["echo"]
+    assert inspect.iscoroutinefunction(hung.meta["afn"]) and hung.meta["faults"] == ["timeoutx1"]
+    ticks, stop = [], asyncio.Event()
+
+    async def ticker():
+        while not stop.is_set():
+            ticks.append(1)
+            await asyncio.sleep(0.01)
+
+    tick_task = asyncio.create_task(ticker())
+    t0 = time.perf_counter()
+    try:
+        with pytest.raises(ToolTimeout):
+            await run_tool(hung, EchoArgs(word="hi"), timeout=0.2)
+    finally:
+        stop.set()
+        await tick_task
+    assert time.perf_counter() - t0 < 1.0                      # cut by the tool timeout, not the 2 s hang
+    assert len(ticks) >= 5                                     # the loop was not blocked (no time.sleep)
+    assert ran == []                                           # the hang fired instead of the tool
+    assert await hung.meta["afn"](EchoArgs(word="ok")) == {"label": "E1", "text": "ok"}   # x1: then it works
+    assert ran == ["ok"]
+
+    # 503: the same error for afn and fn
+    down = wrap_registry(async_reg(), "503")["echo"]
+    with pytest.raises(ServiceUnavailable, match="503"):
+        await down.meta["afn"](EchoArgs(word="hi"))
+    with pytest.raises(ServiceUnavailable, match="503"):
+        down.fn(EchoArgs(word="hi"))
+    assert ran == ["ok"]                                       # neither reached the tool

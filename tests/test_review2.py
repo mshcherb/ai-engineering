@@ -155,11 +155,11 @@ def test_run_task_stores_the_turn_index(monkeypatch):
     from agent.loop import load_descriptions
     from evals.agent.run import run_task
 
-    def fake_turn(session, llm, text, registry, specs, system, limits, guard=None, **kw):
+    async def fake_turn(session, llm, text, registry, specs, system, limits, guard=None, **kw):
         session.start_turn(text)
         guard("add_to_watchlist", {"ticker": "MU", "reason": "r", "source_ids": []})
         return trace("ok", question=text, session_id=session.session_id)
-    monkeypatch.setattr(agent.loop, "run_turn", fake_turn)
+    monkeypatch.setattr(agent.loop, "arun_turn", fake_turn)
     t = task(id="t7", turns=[{"user": "Добавь MU"}, {"user": "И ещё раз MU"}], expected_claim="MU")
     run = run_task(t, 1, None, agent_config(), "system", load_descriptions("v3"))   # v3: remember_fact (memory)
     assert "error" not in run, run.get("traceback")

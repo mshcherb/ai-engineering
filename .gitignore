@@ -48,6 +48,7 @@ evals/agent/results/smoke/
 evals/agent/results/critic*/
 # HW3: output of the agent CI smoke (make eval-agent-ci, .github/workflows/agent-evals.yml)
 evals/agent/results/ci/
+evals/agent/results/ci_backup/
 
 # HW3: intermediate eval runs (kept: first_run, v2_write, v2_full, step1_final)
 evals/agent/results/*-rescored/
@@ -56,3 +57,15 @@ evals/agent/results/review2_fix/
 
 # HW3: SQLite of the MCP server, built by `make mcp-db`
 data/mcp/
+
+# HW4: runtime logs (trace spans logs/trace.jsonl, alerts); PII-masked, but never committed
+logs/
+
+# HW4: full per-task agent traces (*-r<N>.json) are not published; only the PII-masked summary.{json,md} of a run
+# are committed (the old traces stay in git history)
+evals/agent/results/**/*-r*.json
+
+# HW4: raw per-request benchmark data (make bench); only the PII-masked summary.{json,md} of a run are committed
+bench/results/*/raw.jsonl
+# per-run copies of the live judge cache (the shared cache is evals/agent/judge_cache.jsonl)
+evals/agent/results/*/judge_cache.jsonl

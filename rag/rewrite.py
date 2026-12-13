@@ -11,6 +11,8 @@ the code, not the model, turns the period into a date range.
 
 Answers are cached in evals/rewrite_cache.jsonl by (prompt version, model, question): a rerun costs
 nothing and gives the same queries, and the cache shows exactly what the model returned.
+Rewriter(cache=None) neither reads nor writes any cache: every question goes to the model (the HW2 CI
+runs this way, so the gate measures the live pipeline, not committed answers).
 """
 import hashlib
 import json
@@ -104,7 +106,8 @@ def corpus_companies() -> str:
 
 
 class Rewriter:
-    def __init__(self, prompt_version: str | None = None, run: str | None = None, cache: Path = CACHE):
+    def __init__(self, prompt_version: str | None = None, run: str | None = None,
+                 cache: Path | None = CACHE):
         cfg = load_config()
         self.prompt_version = prompt_version or cfg["rewrite"]["prompt_version"]
         self.run_cfg = cfg["runs"][run or cfg["rewrite"]["run"]]
@@ -112,7 +115,7 @@ class Rewriter:
         self.system_prompt = load_prompt(self.prompt_version).replace("{companies}", corpus_companies())
         self.cache_path = cache
         self.cache = {}
-        if cache.exists():
+        if cache is not None and cache.exists():
             for line in cache.read_text(encoding="utf-8").splitlines():
                 if line.strip():
                     rec = json.loads(line)
@@ -132,7 +135,7 @@ class Rewriter:
 
     def rewrite(self, question: str) -> Rewrite:
         key = self.key(question)
-        if key in self.cache:
+        if self.cache_path is not None and key in self.cache:
             rec = self.cache[key]
             return Rewrite(question, rec["query_en"], rec["tickers"], rec["period"], None,
                            rec.get("cost_usd"), rec.get("latency_s", 0.0))
@@ -151,6 +154,8 @@ class Rewriter:
         rec = {"key": key, "prompt": self.prompt_version, "model": self.run_cfg["model"], "question": question,
                "query_en": out.query_en, "tickers": out.tickers, "period": out.period,
                "cost_usd": out.cost_usd, "latency_s": out.latency_s}
+        if self.cache_path is None:
+            return out
         self.cache[key] = rec
         with self.cache_path.open("a", encoding="utf-8") as f:
             f.write(json.dumps(rec, ensure_ascii=False) + "\n")

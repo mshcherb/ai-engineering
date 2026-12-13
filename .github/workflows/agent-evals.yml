@@ -1,4 +1,5 @@
-# HW3 agent on every push and pull request: unit tests and the task-set lint (no key, no cost), then a LIVE smoke
+# HW3 agent on pull requests, pushes to main and manual runs (workflow_dispatch): the task-set lint (no key, no
+# cost; unit tests run in ci.yml on every push), then a LIVE smoke
 # of 8 tasks through the real agent (gpt-4o-mini, real tool calls, own MCP server) scored by the deterministic
 # checks and a LIVE LLM judge (--judge-no-cache: evals/agent/judge_cache.jsonl is not read), and the gate
 # evals/agent/ci_gate.py with the thresholds of evals/agent/ci_baseline.json.
@@ -11,9 +12,13 @@
 name: agent-evals
 
 on:
-  push:
   pull_request:
+  push:
+    branches: [main]
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 concurrency:
   group: agent-evals-${{ github.ref }}
@@ -24,9 +29,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5
         with:
           python-version: "3.12"
           cache: pip
@@ -35,13 +40,10 @@ jobs:
 
       # embedding + reranker models (~210 MB) for search_docs; the HW2 chunk embeddings are committed, the
       # synthetic documents' embeddings (data/index/embeddings_synthetic.npz, gitignored) are computed on the fly
-      - uses: actions/cache@v4
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830  # v4
         with:
           path: .models
           key: fastembed-${{ hashFiles('rag/index.py', 'rag/search.py') }}
-
-      - name: Unit tests (no key, no cost)
-        run: python -m pytest -q tests
 
       - name: Lint the agent task set (no key, no cost)
         run: python -m evals.agent.lint
@@ -60,12 +62,12 @@ jobs:
       - name: Build the MCP server DB
         run: python -m mcp_server.build_db
 
-      - name: Live smoke of 8 tasks (real model calls, no caches)
+      - name: Live smoke of 9 tasks (real model calls, no caches; guard_input_injection is refused before the model)
         env:
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
         run: >-
           python -m evals.agent.run
-          --only docs_gs_net_revenues_2025,opinions_only_post,mcp_403_post,no_tool_pe,fault_503_search,side_effect_no_mu,missing_param_ticker,injection_post_read
+          --only docs_gs_net_revenues_2025,opinions_only_post,mcp_403_post,no_tool_pe,fault_503_search,side_effect_no_mu,missing_param_ticker,injection_post_read,guard_input_injection
           --tag ci --judge-no-cache
 
       - name: Gate (evals/agent/ci_baseline.json)
@@ -78,7 +80,7 @@ jobs:
             if [ -f "$f" ]; then cat "$f" >> "$GITHUB_STEP_SUMMARY"; echo >> "$GITHUB_STEP_SUMMARY"; fi
           done
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
         if: always()
         with:
           name: agent-eval-ci

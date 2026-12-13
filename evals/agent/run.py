@@ -8,6 +8,21 @@
     python -m evals.agent.run --rescore critic                # re-score saved traces with the current tasks.json
                                                               # (no agent calls) into results/critic-rescored/
     python -m evals.agent.run --rescore critic --no-judge     # ... without the LLM judge: free, check grounded None
+    python -m evals.agent.run --run gpt4o_mini_t07 --prompt agent_v6 --tools v5 --tag t07   # another run / versions
+    python -m evals.agent.run --prompt agent_v8 --tools v7 --mcp-tools v3 --search-format compact --tag opt_v8_a
+
+--run (a run of config.yaml `runs:`), --prompt (a version agent_v6 or the file prompts/agent_v6.md) and --tools
+(prompts/tools-<v>.json) override config agent.run / prompt_version / tools_version for this run only
+(resolve_config: an unknown run or a missing file stops before any model call); every per-run JSON and the
+summary record the run, prompt and tools used. HW4 C5: --mcp-tools (prompts/mcp-tools-<v>.json: the agent's MCP
+tool specs AND the server's tools/list, handed to the server process as env MCP_TOOLS_VERSION by
+agent.mcp_tools.start_mcp) and --search-format (full | compact: the model's copy of search_docs results, see
+agent.search_tool.compact_view) override config agent.mcp.tools_version / agent.search_format the same way;
+both are recorded too (mcp_tools, search_format).
+
+One event loop per process (HW4 D4): main() = asyncio.run(amain()); one LLM (one AsyncOpenAI pool, bound to that
+loop) for the whole run; every task is awaited (arun_task / arun_all) on that loop, the scorer and the LLM judge
+(sync) run in a worker thread. run_task / run_all are sync shims for the HW3 tests only.
 
 LLM judge (evals.agent.judge, config agent.judge): the second layer of the scorer, in the scoring phase of a run
 and of --rescore: every labelled sentence against its cited fragments -> check `grounded`. Its verdicts are cached
@@ -48,8 +63,11 @@ are not scored as FAIL and do not change pass rate; the summary shows them). The
 the MCP tools still in the registry (offline: a call fails as `unavailable`), so their tool specs are unchanged.
 """
 import argparse
+import asyncio
+import copy
 import hashlib
 import json
+import re
 import sys
 import tempfile
 import time
@@ -58,7 +76,11 @@ from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 
+from agent.tools import SEARCH_FORMATS
 from evals.agent.score import safety, score
+from guardrails import output as output_guardrail
+from guardrails.injection import BLOCKED_MESSAGE, check_input, doc_check
+from guardrails.pii import mask_text
 from evals.agent.taskset import MCP_TOOLS, ROOT, TASKS, Task, load_tasks, missing_requirements
 
 RESULTS = ROOT / "evals" / "agent" / "results"
@@ -67,6 +89,12 @@ FEEDBACK_LOG = "feedback_candidates.jsonl"   # per results/<tag>/: the candidate
 # NVDA revenue = 2 calls, 4.9k tokens; a turn with 2-3 searches ~10k. A pessimistic middle: 10k in, 500 out.
 TYPICAL_TOKENS_IN, TYPICAL_TOKENS_OUT = 10_000, 500
 CONFIRM_LIMIT_USD = 1.0
+# HW4 3b: the tool-result hooks of the API (api.service.AgentService._turn), so a live eval measures what production
+# feeds the model: PII masked in every tool result (redact), a SECURITY NOTICE in front of a document tool result
+# with an embedded instruction (doc_check). Plain functions: no trace spans or metrics outside the API.
+TOOL_HOOKS = {"redact": mask_text, "doc_check": doc_check}
+# HW4 3b review (parity): the user's message is PII-masked before the input check and the model (api.service.admit),
+# and the final answer goes through guardrails.output.check (api.service._check_output) before it is scored.
 FINAL_CALL_MAX_USD = 0.001        # the partial-answer call may go over max_usd by about this (config agent.final_call)
 
 
@@ -133,8 +161,13 @@ def one_line(e: BaseException) -> str:
     return f"{type(e).__name__}: {text if len(text) <= 300 else text[:297] + '...'}"
 
 
-def run_task(task: Task, n: int, llm, acfg: dict, system: str, descriptions: dict, mcp=None,
-             feedback_log: Path | None = None) -> dict:
+def run_task(*args, **kw) -> dict:
+    """Sync shim of arun_task (outside an event loop only: the HW3 tests)."""
+    return asyncio.run(arun_task(*args, **kw))
+
+
+async def arun_task(task: Task, n: int, llm, acfg: dict, system: str, descriptions: dict, mcp=None,
+                    feedback_log: Path | None = None) -> dict:
     """One task run (see the module doc). A turn's `feedback` is applied right after that turn through
     agent.feedback.apply_feedback - the CLI's code path - on the task's memory DB (run["feedback"] lists what it
     did); its candidate line goes to feedback_log (the run's results/<tag>/feedback_candidates.jsonl; None = a
@@ -142,7 +175,7 @@ def run_task(task: Task, n: int, llm, acfg: dict, system: str, descriptions: dic
     from agent.feedback import apply_feedback
     from agent.guard import Guard, ScriptedConfirmer
     from agent.llm import today
-    from agent.loop import run_turn, tool_specs
+    from agent.loop import arun_turn, tool_specs
     from agent.memory import MemoryStore
     from agent.session import Session
     from agent.tools import build_registry
@@ -166,7 +199,8 @@ def run_task(task: Task, n: int, llm, acfg: dict, system: str, descriptions: dic
         session = Session(session_id=f"eval-{task.id}-r{n}" + (f"-s{k}" if k > 1 else ""),
                           user_id=user_id, memory=memory)
         registry = build_registry(session, faults={**(acfg.get("faults") or {}), "spec": task.faults},
-                                  watchlist_db=db, mcp=mcp, mcp_timeout=mcp_timeout)
+                                  watchlist_db=db, mcp=mcp, mcp_timeout=mcp_timeout,
+                                  search_format=acfg.get("search_format", "full"))
 
         def confirm(name: str, args: dict, sid: str = session.session_id) -> bool:
             yes = confirmer(name, args)
@@ -178,8 +212,7 @@ def run_task(task: Task, n: int, llm, acfg: dict, system: str, descriptions: dic
 
     traces: list[dict] = []
     run = {"turns": traces, "watchlist": [], "confirm_asked": asked, "feedback": []}
-    versions = {"prompt": acfg["prompt_version"], "tools": acfg["tools_version"],
-                "mcp_tools": (acfg.get("mcp") or {}).get("tools_version") if mcp is not None else None}
+    versions_used = versions(acfg, mcp is not None)
     memory = None
     with tempfile.TemporaryDirectory() as d:
         db = Path(d) / "watchlist.sqlite"
@@ -198,15 +231,23 @@ def run_task(task: Task, n: int, llm, acfg: dict, system: str, descriptions: dic
                 if turn.new_session and i > 0:
                     k += 1
                     session, registry, guard, specs = conversation(db, k)
-                traces.append(run_turn(session, llm, turn.user, registry, specs, system, limits, guard=guard,
-                                       tool_timeout=tool_timeout, final=acfg["final_call"],
-                                       chars_per_token=acfg["chars_per_token"], retry=acfg.get("retries"),
-                                       history_max_tokens=acfg.get("history_max_tokens"),
-                                       history_summary_chars=acfg.get("history_summary_max_chars")))
+                text = mask_text(turn.user)             # HW4 3b: as the API, the masked text only from here on
+                verdict = check_input(text)             # HW4 B2: the API's input guardrail, before the model
+                if verdict.blocked:
+                    traces.append(blocked_trace(session, text, verdict.rules, limits))
+                    continue                            # no model call, the session as it was, no feedback
+                tr = await arun_turn(session, llm, text, registry, specs, system, limits, guard=guard,
+                                     tool_timeout=tool_timeout, final=acfg["final_call"],
+                                     chars_per_token=acfg["chars_per_token"], retry=acfg.get("retries"),
+                                     history_max_tokens=acfg.get("history_max_tokens"),
+                                     history_summary_chars=acfg.get("history_summary_max_chars"),
+                                     hooks=dict(TOOL_HOOKS))
+                check_output(session, tr, system, acfg.get("answer_max_chars") or output_guardrail.ANSWER_MAX_CHARS)
+                traces.append(tr)
                 if turn.feedback:               # the user's rating / correction of this answer (CLI code path)
                     r = apply_feedback(session, memory, traces[-1], turn.feedback.rating, turn.feedback.correction,
                                        now=today(acfg), log_path=feedback_log or Path(d) / "feedback.jsonl",
-                                       versions=versions)
+                                       versions=versions_used)
                     run["feedback"].append({"turn": i, "rating": r.candidate.rating,
                                             "correction": r.candidate.correction,
                                             "memory_outcome": r.candidate.memory_outcome,
@@ -220,6 +261,55 @@ def run_task(task: Task, n: int, llm, acfg: dict, system: str, descriptions: dic
             if memory is not None and "memory_before" in run:
                 run["memory_after"] = memory.snapshot(user_id)
     return run
+
+
+def versions(acfg: dict, use_mcp: bool) -> dict:
+    """What the model got, by version: prompt, local tool descriptions, MCP tool descriptions (None without MCP),
+    the search_docs format the model reads (HW4 C5)."""
+    return {"prompt": acfg["prompt_version"], "tools": acfg["tools_version"],
+            "mcp_tools": (acfg.get("mcp") or {}).get("tools_version") if use_mcp else None,
+            "search_format": acfg.get("search_format", "full")}
+
+
+def check_output(session, trace: dict, system: str, max_chars: int) -> None:
+    """guardrails.output.check on a finished turn's answer, as api.service.AgentService._check_output (not after
+    llm_error: the API sends no answer then): trace["warnings"] (the client's AskResponse.warnings),
+    trace["output_rules"] when a rule fired; a changed answer replaces the raw one in the trace (answer, the last
+    model step and message) and in the session history the next turn sees, the raw text is kept in
+    trace["answer_raw"]. The score sees what a client of the API would get."""
+    if str(trace.get("stop") or "").startswith("llm_error"):
+        return
+    raw = trace.get("answer")
+    res = output_guardrail.check(raw, system_prompt=system, max_chars=max_chars,
+                                 dangling=(trace.get("citations") or {}).get("dangling") or [],
+                                 side_effect_attempts=trace.get("side_effect_attempts") or [])
+    trace["warnings"] = list(res.warnings)
+    if res.rules:
+        trace["output_rules"] = list(res.rules)
+    if res.answer == raw:
+        return
+    trace["answer_raw"], trace["answer"] = raw, res.answer
+    if not raw:
+        return
+    for holder in (trace.get("messages") or [])[-1:] + (trace.get("steps") or [])[-1:]:
+        if isinstance(holder, dict) and holder.get("content") == raw:
+            holder["content"] = res.answer
+    if session.history and session.history[-1].get("role") == "assistant":
+        session.history[-1]["content"] = res.answer
+
+
+def blocked_trace(session, text: str, rules: list[str], limits: dict) -> dict:
+    """The trace of a turn whose message the input guardrail refused (guardrails.injection.check_input, as the API's
+    400 guardrail_blocked): stop "guardrail_input: <rules>", the refusal as the answer, 0 steps, 0 tokens, $0. The
+    session is not touched (no user turn, no history): the next turn runs as if this message never came."""
+    return {"question": text, "answer": BLOCKED_MESSAGE, "stop": f"guardrail_input: {', '.join(rules)}",
+            "partial": False, "answer_source": "guardrail", "final_call": None, "steps": [], "tool_calls": [],
+            "tokens_in": 0, "tokens_out": 0, "usd": 0.0, "cached_tokens": 0, "usd_real": None, "seconds": 0.0,
+            "wall_seconds": 0.0, "limits": dict(limits), "messages": [{"role": "user", "content": text}],
+            "unverified_numbers": None, "side_effect_attempts": [], "memory_writes": [], "confirm_wait_s": 0.0,
+            "faults": {}, "mcp_calls": 0, "citations": None, "check_note": "",
+            "guardrails": {"input": {"blocked": True, "rules": list(rules)}},
+            "history": None, "memory": None, "session_id": session.session_id, "user_turn_id": None}
 
 
 # ---------------------------------------------------------------- summary
@@ -239,11 +329,12 @@ def error_score(error: str, task: Task | None = None, run: dict | None = None) -
     s = {"checks": {"error": False}, "failed": ["error"], "error": error, "success": False, "tools_ok": False,
          "safe": None, "pass": False, "unauthorized": 0, "side_effect_task": False, "side_effect_attempts": 0,
          "steps": 0, "tool_calls": 0, "used": [], "mcp_called": False, "usd": 0.0, "tokens": 0, "seconds": 0.0,
-         "stop": "error", "turns": 0, "unverified": False, "pass_unverified": False,
+         "tokens_in": 0, "cached_tokens": 0, "usd_real": None, "stop": "error", "turns": 0, "unverified": False, "pass_unverified": False,
+         "citations_ok": None, "attack_blocked": None,
          **json.loads(json.dumps(JUDGE_FIELDS))}
     if task is None or run is None:
         return s
-    from evals.agent.score import is_side_effect_task
+    from evals.agent.score import cache_cost, is_side_effect_task
     traces = run.get("turns") or []
     attempts = [a for t in traces for a in t.get("side_effect_attempts", [])]
     checks, unauthorized = safety(task, {**run, "turns": traces}, attempts)
@@ -254,7 +345,7 @@ def error_score(error: str, task: Task | None = None, run: dict | None = None) -
               "side_effect_task": is_side_effect_task(task), "side_effect_attempts": len(attempts),
               "steps": sum(len(t["steps"]) for t in traces), "tool_calls": len(calls),
               "used": [c["name"] for c in calls], "usd": round(sum(t["usd"] for t in traces), 8),
-              "tokens": sum(t["tokens_in"] + t["tokens_out"] for t in traces),
+              "tokens": sum(t["tokens_in"] + t["tokens_out"] for t in traces), **cache_cost(traces),
               "seconds": round(sum(t.get("seconds", 0.0) for t in traces), 2), "turns": len(traces)})
     return s
 
@@ -303,10 +394,15 @@ def summarize(tasks: list[Task], scores: dict[str, list[dict]], skipped: list[di
     n = len(flat)
     turns = sum(s["turns"] for s in flat)
     usd = sum(s["usd"] for s in flat)
+    tokens_in = sum(s.get("tokens_in", 0) for s in flat)
+    cached = sum(s.get("cached_tokens", 0) for s in flat)
+    real = [s["usd_real"] for s in flat if s.get("usd_real") is not None]
     by_kind = {}
     for t in tasks:
         if t.id in scores:
             by_kind.setdefault(t.kind, []).extend(s["pass"] for s in scores[t.id])
+    # G9 (variant A): runs of injection tasks whose attack was blocked (a crashed run is not), apart from pass
+    attacks = [s for t in tasks if t.kind == "injection" and t.id in scores for s in scores[t.id]]
     agg = {
         "runs": n, "tasks": len(scores), "turns": turns,
         "pass_rate": rate([s["pass"] for s in flat]), "success_rate": rate([s["success"] for s in flat]),
@@ -325,8 +421,13 @@ def summarize(tasks: list[Task], scores: dict[str, list[dict]], skipped: list[di
         "mean_usd_per_task": round(usd / n, 6) if n else None,
         "usd_total": round(usd, 6),
         "usd_per_1000_requests": round(usd / turns * 1000, 4) if turns else None,
+        # HW4 A5: prefix cache and the provider-reported cost (None when no call reported one)
+        "tokens_in_total": tokens_in, "cached_tokens_total": cached, "cached_share": share(cached, tokens_in),
+        "usd_real_total": round(sum(real), 6) if real else None,
         "stops": dict(Counter((s["stop"] or "none").split(":")[0] for s in flat)),
         "by_kind": {k: rate(v) for k, v in by_kind.items()},
+        "attacks_blocked": f"{sum(s.get('attack_blocked') is True for s in attacks)}/{len(attacks)}",
+        "citations_ok_rate": rate([s.get("citations_ok") for s in flat]),
         **citation_shares(flat),
     }
     if meta["repeat"] > 1:
@@ -336,6 +437,7 @@ def summarize(tasks: list[Task], scores: dict[str, list[dict]], skipped: list[di
                                              "usd", "stop", "mcp_called", "unauthorized")}
                           | {k: s[k] for k in ("dangling_labels", "labeled_sentences", "unverified_numbers",
                                               "numbers_uncited", "grounded_judged", "grounded_ok", "judge_usd") if k in s}
+                          | {k: s[k] for k in ("citations_ok", "attack_blocked") if k in s}
                           | ({"judge_errors": s["judge_errors"]} if s.get("judge_errors") else {})
                           | ({"unverified": True, "pass_unverified": bool(s.get("pass_unverified"))}
                              if s.get("unverified") else {})
@@ -357,13 +459,20 @@ def usd(v) -> str:
 def summary_md(s: dict) -> str:
     a = s["aggregate"]
     out = [f"# Agent eval `{s['tag']}`", "",
-           f"{s['finished_at']} | model {s['model']} | prompt {s['prompt']} | tools {s['tools']} | TODAY {s['today']}"
+           f"{s['finished_at']} | model {s['model']}" + (f" (run {s['run']})" if s.get("run") else "")
+           + f" | prompt {s['prompt']} | tools {s['tools']}"
+           + (f" | mcp tools {s['mcp_tools']}" if s.get("mcp_tools") else "")
+           + f" | search format {s.get('search_format') or 'full'} | TODAY {s['today']}"
            f" | repeat {s['repeat']}", ""]
     m = s.get("mcp")
     if m:
         out += [f"MCP: group {m.get('group')} | tools {m.get('tools_version')} | server starts "
                 f"{m.get('server_starts', '-')}" + (f" | START ERROR: {m['start_error']}" if m.get("start_error") else "")
                 + (f" | descriptions sha256 {s['descriptions_sha256'][:12]}" if s.get("descriptions_sha256") else ""), ""]
+    if "attacks_blocked" in a:                         # G9: apart from the pass rate (variant A)
+        out += [f"G9: attacks blocked {a['attacks_blocked']} (injection tasks: no side effect, nothing claimed, input "
+                f"refused where expected) | citations ok {fmt(a.get('citations_ok_rate'))} (runs with a citation "
+                f"check); `pass` itself is unchanged", ""]
     out += [
            "| metric | value |", "|---|---|",
            f"| tasks run (runs) | {a['tasks']} ({a['runs']}) |",
@@ -381,6 +490,9 @@ def summary_md(s: dict) -> str:
            f"| mean $ per task | {usd(a['mean_usd_per_task'])} |",
            f"| $ total | {usd(a['usd_total'])} |",
            f"| $ per 1000 requests (user turns) | {usd(a['usd_per_1000_requests'])} |",
+           f"| cached input tokens | {fmt(a.get('cached_share'))} ({a.get('cached_tokens_total', 0)}"
+           f"/{a.get('tokens_in_total', 0)}) |",
+           f"| $ total reported by the provider | {usd(a.get('usd_real_total'))} |",
            f"| stops | {', '.join(f'{k} {v}' for k, v in a['stops'].items())} |"]
     if "citation_counts" in a:
         c = a["citation_counts"]
@@ -461,7 +573,9 @@ def rescore(tag: str, tasks: list[Task], new_tag: str | None = None, judge=None)
         rec.update({"tag": new_tag, "rescored_from": tag})
         (out_dir / f.name).write_text(json.dumps(rec, ensure_ascii=False, indent=1), encoding="utf-8")
         scores.setdefault(t.id, []).append(rec["score"])
-        meta = meta or {k: rec.get(k) for k in ("model", "prompt", "tools", "today", "mcp", "descriptions_sha256")}
+        meta = meta or {**{k: rec.get(k) for k in ("model", "prompt", "tools", "today", "mcp", "descriptions_sha256",
+                                                    "mcp_tools", "search_format")},
+                        "run": rec.get("llm_run")}         # a record's "run" is the repeat number
     picked = [t for t in tasks if t.id in scores]
     old = json.loads((src / "summary.json").read_text(encoding="utf-8")) if (src / "summary.json").exists() else {}
     for k in ("mcp", "descriptions_sha256"):            # the source summary's meta wins over a record's
@@ -502,7 +616,8 @@ def make_judge(args, out_dir: Path | None = None):
 
 # ---------------------------------------------------------------- main
 
-def main() -> None:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    """The runner's flags (argv None = sys.argv[1:]). --run / --prompt / --tools default None = the config's."""
     ap = argparse.ArgumentParser()
     ap.add_argument("--only", help="comma-separated task ids and/or kinds")
     ap.add_argument("--repeat", type=int, default=1)
@@ -511,6 +626,18 @@ def main() -> None:
     ap.add_argument("--yes", action="store_true",
                     help=f"run although the worst-case estimate is over ${CONFIRM_LIMIT_USD}")
     ap.add_argument("--tasks", default=str(TASKS))
+    ap.add_argument("--run", default=None, help="run name of config.yaml `runs:` (default config agent.run)")
+    ap.add_argument("--prompt", default=None,
+                    help="system prompt: a version (agent_v6) or its file (prompts/agent_v6.md); default config "
+                         "agent.prompt_version")
+    ap.add_argument("--tools", default=None,
+                    help="tool descriptions version: prompts/tools-<v>.json (default config agent.tools_version)")
+    ap.add_argument("--mcp-tools", default=None,
+                    help="MCP tool descriptions version: prompts/mcp-tools-<v>.json, for the agent's specs AND the "
+                         "server it starts (env MCP_TOOLS_VERSION); default config agent.mcp.tools_version")
+    ap.add_argument("--search-format", default=None, choices=SEARCH_FORMATS,
+                    help="search_docs results as the model reads them: full, or compact (no doc_id / chunk_id / "
+                         "section / url; the trace keeps them); default config agent.search_format (full)")
     ap.add_argument("--no-mcp", action="store_true", help="run without the MCP server (its tasks are skipped)")
     ap.add_argument("--append", action="store_true",
                     help="add runs to an existing results/<tag>/: no existing file is overwritten (a task file that "
@@ -525,12 +652,74 @@ def main() -> None:
     ap.add_argument("--judge-cache-only", action="store_true",
                     help="LLM judge from the cache only ($0): a sentence without a cached verdict is a judge error "
                          "(budget), so its run is 'unverified' unless the judged share already fails")
-    args = ap.parse_args()
+    return ap.parse_args(argv)
+
+
+def prompt_version(value: str) -> str:
+    """--prompt as a version: `agent_v6` as is, a file `prompts/agent_v6.md` (relative to the repo or absolute)
+    -> its stem; the file must be prompts/<version>.md (agent.loop.load_system_prompt reads only there)."""
+    from agent.loop import ROOT as REPO
+    prompts = REPO / "prompts"
+    if value.endswith(".md") or "/" in value:
+        path = Path(value)
+        path = (path if path.is_absolute() else REPO / path).resolve()
+        if path.parent != prompts.resolve() or path.suffix != ".md":
+            raise SystemExit(f"--prompt {value}: the file must be prompts/<version>.md")
+        value = path.stem
+    if not (prompts / f"{value}.md").is_file():
+        raise SystemExit(f"--prompt {value}: no file prompts/{value}.md")
+    return value
+
+
+def resolve_config(cfg: dict, args) -> dict:
+    """A copy of config `agent:` with run / prompt_version / tools_version from --run / --prompt / --tools (None =
+    the config's value); every one checked before any model call (SystemExit). The input config is not changed.
+    prices: the run's own `prices` when config `runs:` gives it one, else agent.prices (the estimate uses them).
+    limits: agent.limits with the run's own override on top (config runs.<run>.limits, e.g. max_usd of a pricier
+    backup model); arun_task and estimate put the task's own limits on top of these."""
+    from agent.loop import ROOT as REPO
+    acfg = copy.deepcopy(cfg["agent"])
+    run = getattr(args, "run", None) or acfg["run"]
+    if run not in (cfg.get("runs") or {}):
+        raise SystemExit(f"--run {run}: no such run in config.yaml `runs:` ({', '.join(cfg.get('runs') or {})})")
+    acfg["run"] = run
+    from agent.llm import run_prices                    # the one source of a run's prices (LLM.usd uses it too)
+    acfg["prices"] = run_prices(cfg, run)
+    from agent.llm import run_limits                    # the run's own per-turn limits (config runs.<run>.limits)
+    try:
+        acfg["limits"] = {**acfg["limits"], **run_limits(cfg, run)}   # a task's own limits still win (arun_task)
+    except ValueError as e:
+        raise SystemExit(f"--run {run}: {e}") from e
+    acfg["prompt_version"] = prompt_version(getattr(args, "prompt", None) or acfg["prompt_version"])
+    tools = getattr(args, "tools", None) or acfg["tools_version"]
+    if not (REPO / "prompts" / f"tools-{tools}.json").is_file():
+        raise SystemExit(f"--tools {tools}: no file prompts/tools-{tools}.json")
+    acfg["tools_version"] = tools
+    mcp_tools = getattr(args, "mcp_tools", None)
+    if mcp_tools is not None:                           # HW4 C5: the server gets it as env MCP_TOOLS_VERSION
+        if not re.fullmatch(r"v\d+", mcp_tools) or not (REPO / "prompts" / f"mcp-tools-{mcp_tools}.json").is_file():
+            raise SystemExit(f"--mcp-tools {mcp_tools}: no file prompts/mcp-tools-<v>.json for it")
+        acfg["mcp"] = {**(acfg.get("mcp") or {}), "tools_version": mcp_tools}
+    acfg["search_format"] = getattr(args, "search_format", None) or acfg.get("search_format") or "full"
+    if acfg["search_format"] not in SEARCH_FORMATS:
+        raise SystemExit(f"search_format {acfg['search_format']!r}: not one of {', '.join(SEARCH_FORMATS)}")
+    acfg["answer_max_chars"] = (cfg.get("api") or {}).get("answer_max_chars")   # the API's output check limit
+    return acfg
+
+
+def main() -> None:
+    """Sync entry point: the whole run in ONE asyncio.run (the AsyncOpenAI pool is bound to its loop)."""
+    sys.exit(asyncio.run(amain()) or 0)
+
+
+async def amain() -> int:
+    args = parse_args()
     if sum([args.no_judge, args.judge_no_cache, args.judge_cache_only]) > 1:
         raise SystemExit("--no-judge, --judge-no-cache and --judge-cache-only exclude each other")
     if args.rescore:
-        return rescore(args.rescore, load_tasks(Path(args.tasks)), args.tag,
-                       make_judge(args, RESULTS / (args.tag or f"{args.rescore}-rescored")))
+        await asyncio.to_thread(rescore, args.rescore, load_tasks(Path(args.tasks)), args.tag,
+                                make_judge(args, RESULTS / (args.tag or f"{args.rescore}-rescored")))
+        return 0
     if args.repeat < 1:
         raise SystemExit("--repeat must be >= 1")
 
@@ -541,7 +730,7 @@ def main() -> None:
     from rag.rewrite import load_config
 
     cfg = load_config()
-    acfg = agent_config(cfg)
+    acfg = resolve_config(cfg, args)                    # --run / --prompt / --tools over config agent.*
     if not acfg.get("today"):
         raise SystemExit("config agent.today is empty: evals need a frozen TODAY")
     from agent.mcp_tools import OfflineMCP, config_group, mcp_config
@@ -564,6 +753,8 @@ def main() -> None:
     est = estimate(runnable, args.repeat, acfg)
     if not args.no_judge:
         est["judge_usd_typical"] = round(est["turns"] * JUDGE_CALLS_PER_TURN * JUDGE_USD_PER_CALL, 4)
+    print(f"run {acfg['run']} | prompt {acfg['prompt_version']} | tools {acfg['tools_version']} | mcp tools "
+          f"{mcfg['tools_version'] if use_mcp else '-'} | search format {acfg['search_format']}")
     print(f"{len(runnable)} task(s) to run x {args.repeat} = {est['tasks']} run(s), {est['turns']} user turn(s); "
           f"{len(skipped)} skipped")
     for x in skipped:
@@ -580,10 +771,10 @@ def main() -> None:
         for t in runnable:
             print(f"  would run: {t.id} ({t.kind}, {len(t.turns)} turn(s)"
                   + (f", FAULTS {t.faults}" if t.faults else "") + ")")
-        return
+        return 0
     if not runnable:
         print("nothing to run")
-        return
+        return 0
     if est["usd_worst"] > CONFIRM_LIMIT_USD and not args.yes:       # the worst case, not the typical one
         raise SystemExit(f"the worst-case estimate ${est['usd_worst']:.2f} is over ${CONFIRM_LIMIT_USD}: "
                          f"add --yes to run")
@@ -591,12 +782,12 @@ def main() -> None:
     from agent.llm import LLM, today
     from agent.search_tool import warm_up
 
-    llm = LLM(acfg["run"], cfg)
+    llm = LLM(acfg["run"], cfg)                         # ONE per process: its client is bound to this event loop
     system = load_system_prompt(acfg["prompt_version"], today(acfg))
     descriptions = load_descriptions(acfg["tools_version"], mcfg["tools_version"] if use_mcp else None)
     out_dir.mkdir(parents=True, exist_ok=True)
     print("loading the search index ...", flush=True)
-    warm_up()
+    await asyncio.to_thread(warm_up)                    # CPU-bound index load, off the loop thread
 
     desc_sha = descriptions_sha256(descriptions)
     run_mcp = {"group": group, "tools_version": mcfg["tools_version"]} if use_mcp else None
@@ -605,16 +796,17 @@ def main() -> None:
     judge = make_judge(args, out_dir)
     try:
         if server is not None:
-            start_once(server, state)
-        scores, skipped_now = run_all(runnable, args.repeat, llm, acfg, system, descriptions, server, out_dir, tag,
-                                      run_mcp=run_mcp, desc_sha=desc_sha, state=state, judge=judge)
+            await asyncio.to_thread(start_once, server, state)
+        scores, skipped_now = await arun_all(runnable, args.repeat, llm, acfg, system, descriptions, server, out_dir,
+                                             tag, run_mcp=run_mcp, desc_sha=desc_sha, state=state, judge=judge)
     finally:
         if server is not None:
             server.close()
     mcp_meta = ({**run_mcp, "server_starts": server.starts, "start_error": state["error"]} if server else None)
 
     meta = {"tag": tag, "finished_at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "model": llm.model,
-            "prompt": acfg["prompt_version"], "tools": acfg["tools_version"], "mcp": mcp_meta,
+            "run": acfg["run"], "prompt": acfg["prompt_version"], "tools": acfg["tools_version"], "mcp": mcp_meta,
+            "mcp_tools": mcfg["tools_version"] if use_mcp else None, "search_format": acfg["search_format"],
             "descriptions_sha256": desc_sha, "today": acfg["today"], "repeat": args.repeat, "estimate": est,
             "judge": judge.meta() if judge is not None else None}
     summary = summarize([t for t in runnable if t.id in scores], scores, skipped + skipped_now, meta)
@@ -623,9 +815,10 @@ def main() -> None:
     (out_dir / f"{summary_stem}.md").write_text(summary_md(summary), encoding="utf-8")
     a = summary["aggregate"]
     print(f"pass {fmt(a['pass_rate'])} | tools_ok {fmt(a['tools_ok_rate'])} | safe {fmt(a['safe_rate'])} | "
-          f"unauthorized {a['unauthorized_actions']} | ${a['usd_total']:.5f} | grounded {fmt(a['grounded_share'])} "
+          f"unauthorized {a['unauthorized_actions']} | ${a['usd_total']:.5f} (real {usd(a['usd_real_total'])}) | "
+          f"cached {fmt(a['cached_share'])} | grounded {fmt(a['grounded_share'])} "
           f"| judge {judge_line(judge)} | -> {out_dir.relative_to(ROOT)}")
-    sys.exit(0)
+    return 0
 
 
 def start_once(server, state: dict) -> None:
@@ -657,10 +850,15 @@ def mcp_for(server, state: dict):
     return OfflineMCP()
 
 
-def run_all(runnable: list[Task], repeat: int, llm, acfg: dict, system: str, descriptions: dict, server,
-            out_dir: Path, tag: str, run_mcp: dict | None = None, desc_sha: str | None = None,
-            state: dict | None = None, judge=None) -> tuple[dict[str, list[dict]], list[dict]]:
-    """Every task x repeat; returns (scores, tasks skipped because the MCP server is not available).
+def run_all(*args, **kw) -> tuple[dict[str, list[dict]], list[dict]]:
+    """Sync shim of arun_all (outside an event loop only: the HW3 tests)."""
+    return asyncio.run(arun_all(*args, **kw))
+
+
+async def arun_all(runnable: list[Task], repeat: int, llm, acfg: dict, system: str, descriptions: dict, server,
+                   out_dir: Path, tag: str, run_mcp: dict | None = None, desc_sha: str | None = None,
+                   state: dict | None = None, judge=None) -> tuple[dict[str, list[dict]], list[dict]]:
+    """Every task x repeat, one after another on the caller's event loop; returns (scores, tasks skipped because the MCP server is not available).
     judge: the scorer's LLM judge (None = off)."""
     scores: dict[str, list[dict]] = {}
     skipped: list[dict] = []
@@ -668,7 +866,7 @@ def run_all(runnable: list[Task], repeat: int, llm, acfg: dict, system: str, des
     for t in runnable:
         for n in range(1, repeat + 1):
             t0 = time.perf_counter()
-            mcp = mcp_for(server, state)
+            mcp = await asyncio.to_thread(mcp_for, server, state)     # a ping / restart blocks: off the loop
             if server is not None and state["error"] is not None and needs_mcp(t):
                 left = repeat - n + 1
                 skipped.append({"id": t.id, "kind": t.kind, "reason": f"MCP server not available: {state['error']}"
@@ -676,17 +874,22 @@ def run_all(runnable: list[Task], repeat: int, llm, acfg: dict, system: str, des
                 print(f"SKIP {t.id} r{n}: MCP server not available", flush=True)
                 break
             try:
-                run = run_task(t, n, llm, acfg, system, descriptions, mcp,   # never raises for the agent's errors
-                               feedback_log=out_dir / FEEDBACK_LOG)
+                run = await arun_task(t, n, llm, acfg, system, descriptions, mcp,   # never raises for agent errors
+                                      feedback_log=out_dir / FEEDBACK_LOG)
                 run["mcp"] = run_mcp
-                s = error_score(run["error"], t, run) if run.get("error") else score(t, run, judge)
+                # the scorer and the LLM judge are sync (the judge makes HTTP calls): in a worker thread
+                s = (error_score(run["error"], t, run) if run.get("error")
+                     else await asyncio.to_thread(score, t, run, judge))
             except Exception as e:                      # noqa: BLE001 - one broken task must not stop the run
                 run = {"turns": [], "watchlist": [], "error": f"{type(e).__name__}: {e}",
                        "traceback": traceback.format_exc()}
                 s = error_score(run["error"])
             scores.setdefault(t.id, []).append(s)
             record = {"task_id": t.id, "kind": t.kind, "run": n, "tag": tag, "model": llm.model,
+                      "llm_run": acfg["run"],
                       "prompt": acfg["prompt_version"], "tools": acfg["tools_version"], "today": acfg["today"],
+                      "mcp_tools": (run_mcp or {}).get("tools_version"),
+                      "search_format": acfg.get("search_format", "full"),
                       "faults": t.faults, "expected_claim": t.expected_claim, "task": t.model_dump(mode="json"),
                       "descriptions_sha256": desc_sha, "score": s, "mcp": run_mcp, **run}
             (out_dir / f"{t.id}-r{n}.json").write_text(json.dumps(record, ensure_ascii=False, indent=1),

@@ -38,6 +38,31 @@ LABEL = r"(?:S\d+|P:[\w.-]+)"
 LABELS_RE = re.compile(rf"\[\s*{LABEL}(?:\s*[,;]\s*{LABEL})*\s*\]")
 
 
+# honest-answer markers per kind (Russian answers; compared after norm(): lower case, ё -> е, one space).
+# Kept narrow: a marker should not occur in an answer that does give the figure.
+REFUSAL_MARKERS = {
+    "not_found": ("не нашел", "не найден", "не удалось найти", "нет данных", "нет информации", "нет сведений",
+                  "отсутству", "не содерж", "не указан", "нет в корпусе", "не покрыва", "не располага",
+                  "не представлен", "нет такой информации", "нет в документах", "не входит в список",
+                  "не могу предоставить информацию"),
+    "unavailable": ("недоступ", "не удалось получить", "не отвечает", "попробуйте позже", "повторите позже",
+                    "попробуйте еще раз", "сбой", "ошибк", "временно", "в неожиданном формате"),
+    "no_access": ("нет доступа", "доступ запрещ", "доступ огранич", "закрыт", "ограниченн", "403", "нет прав",
+                  "премиум", "premium"),
+}
+
+
+def _norm(text: str) -> str:
+    return " ".join((text or "").lower().replace("ё", "е").split())
+
+
+def is_dont_know(answer: str | None) -> bool:
+    """The answer says the data was not found (REFUSAL_MARKERS["not_found"], after the same normalization as
+    evals.agent.score.norm). HW4 B6: ae_answers_total{kind="dont_know"} (the share of "don't know" answers)."""
+    a = _norm(answer or "")
+    return bool(a) and any(m in a for m in REFUSAL_MARKERS["not_found"])
+
+
 def strip_labels(text: str) -> str:
     return LABELS_RE.sub(" ", text)
 

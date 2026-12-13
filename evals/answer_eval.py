@@ -4,6 +4,7 @@
     python -m evals.answer_eval --rescore    # score the saved answers again, no model calls
     python -m evals.answer_eval --judge      # + LLM judge: correct vs the reference, grounded in the cited sources
     python -m evals.answer_eval --judge --gate   # exit 1 if a metric is below evals/baseline.json (CI)
+    python -m evals.answer_eval --no-rewrite-cache   # query rewrites live, the rewrite cache is not read or written
 
 Scores of one answer (None when the score does not apply to the case):
     source         an expected document among the cited chunks
@@ -63,9 +64,9 @@ def aggregate(rows: list[dict]) -> dict:
             "latency_p50_s": latency[len(latency) // 2]}
 
 
-def run(cases: list[dict]) -> list[dict]:
+def run(cases: list[dict], rewrite_cache: bool = True) -> list[dict]:
     from rag.answer import RAG      # loads models and the index (~1 min); --rescore does not need it
-    rag = RAG()
+    rag = RAG() if rewrite_cache else RAG(rewrite_cache=None)
     results = []
     for case in cases:
         r = rag.ask(case["question"])
@@ -126,12 +127,14 @@ def main() -> None:
     parser.add_argument("--rescore", action="store_true", help="score evals/results/answers.jsonl, no RAG calls")
     parser.add_argument("--judge", action="store_true", help="add the LLM judge scores (correct, grounded)")
     parser.add_argument("--gate", action="store_true", help="exit 1 if a metric is outside evals/baseline.json")
+    parser.add_argument("--no-rewrite-cache", action="store_true",
+                        help="rewrite every question with the model; the rewrite cache is neither read nor written")
     args = parser.parse_args()
     cases = load_testset()
     if args.rescore:
         results = [json.loads(line) for line in ANSWERS.read_text(encoding="utf-8").splitlines()]
     else:
-        results = run(cases)
+        results = run(cases, rewrite_cache=not args.no_rewrite_cache)
         OUT.mkdir(parents=True, exist_ok=True)
         ANSWERS.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in results), encoding="utf-8")
     by_id = {r["id"]: r for r in results}

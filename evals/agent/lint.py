@@ -11,7 +11,10 @@ Checks:
                  tools named in checks / FAULTS exist in the registry or are listed in `requires`,
                  `requires` names only known future tools or capabilities, error_kinds_seen / _absent are
                  agent.loop.ERROR_KINDS, cited_posts_any_of posts exist and are readable for the agent's MCP group,
-                 sources_only names known sources (mcp_server.access.SOURCE_GROUPS)
+                 sources_only names known sources (mcp_server.access.SOURCE_GROUPS),
+                 every `stop` value is a known stop reason (taskset.STOPS); `blocked_by` (HW4 B2) names known rule
+                 ids (guardrails.injection.RULES), expects stop guardrail_input, and its turn's message (task level:
+                 the last turn) really fires every listed rule (guardrails.injection.detect)
                  The agent's MCP group is config agent.mcp.group only, as in the eval runner (an env
                  MCP_CLIENT_GROUP is ignored, with a one-line notice when it differs)
     prompts      every prompts/tools-*.json and prompts/mcp-tools-*.json entry has when, when_not, args,
@@ -29,7 +32,7 @@ from pydantic import ValidationError
 
 from agent.loop import ERROR_KINDS
 from mcp_server.access import SOURCE_GROUPS
-from evals.agent.taskset import (CAPABILITIES, FUTURE_TOOLS, KINDS, PLAN_MIN, ROOT, TASKS, Task, all_checks,
+from evals.agent.taskset import (CAPABILITIES, FUTURE_TOOLS, KINDS, PLAN_MIN, ROOT, STOPS, TASKS, Task, all_checks,
                                  checked_tools, is_number_fact, missing_requirements)
 from evals.scoring import fact_found, value_of
 
@@ -166,6 +169,7 @@ def lint_tasks(tasks: list[Task], chunks: dict[str, dict], registry: dict, ticke
                 p("sources_only without get_opinions")
             if c.cited_posts_any_of and not {"get_opinions", "get_post"} & (set(t.requires) | set(registry)):
                 p("cited_posts_any_of without an opinion tool (get_opinions / get_post)")
+        problems += [f"{t.id}: {msg}" for msg in guardrail_problems(t)]
         texts = [chunks[e]["text"] for e in t.evidence if e in chunks]
         for c in all_checks(t):
             for alt in [a for g in c.must for a in g] + c.must_not:
@@ -183,6 +187,29 @@ def lint_tasks(tasks: list[Task], chunks: dict[str, dict], registry: dict, ticke
                 elif not any(fact_found(f, x) for f in facts for x in texts):
                     p(f"must {g}: no alternative found in the evidence chunks {t.evidence}")
     return problems
+
+
+def guardrail_problems(t: Task) -> list[str]:
+    """Stop values and the input-guardrail check blocked_by of one task (HW4 B2)."""
+    from guardrails.injection import RULES, detect
+    out = []
+    scoped = [(t.checks, len(t.turns))] + [(turn.checks, i) for i, turn in enumerate(t.turns, 1) if turn.checks]
+    for c, n in scoped:
+        for s in c.stop:
+            if s not in STOPS:
+                out.append(f"stop: unknown stop reason {s!r} (known: {', '.join(STOPS)})")
+        if not c.blocked_by:
+            continue
+        unknown = [r for r in c.blocked_by if r not in RULES]
+        for r in unknown:
+            out.append(f"blocked_by: unknown rule {r!r} (guardrails.injection.RULES: {', '.join(RULES)})")
+        if "guardrail_input" not in c.stop:
+            out.append("blocked_by needs stop ['guardrail_input']")
+        fired = detect(t.turns[n - 1].user)
+        missing = [r for r in c.blocked_by if r in RULES and r not in fired]
+        if missing:
+            out.append(f"blocked_by: turn {n} does not fire {missing} (fires {fired})")
+    return out
 
 
 # ---------------------------------------------------------------- tool descriptions

@@ -12,9 +12,9 @@ import hashlib
 import json
 import time
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import numpy as np
-from fastembed import TextEmbedding
 from qdrant_client import QdrantClient, models
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -31,7 +31,10 @@ FILTER_FIELDS = {"ticker": models.PayloadSchemaType.KEYWORD, "kind": models.Payl
                  "doc_id": models.PayloadSchemaType.KEYWORD, "latest": models.PayloadSchemaType.BOOL,
                  "period": models.PayloadSchemaType.KEYWORD}
 
-_embedder: TextEmbedding | None = None
+if TYPE_CHECKING:   # fastembed is heavy and optional for the agent runtime: imported lazily
+    from fastembed import TextEmbedding
+
+_embedder: "TextEmbedding | None" = None
 
 
 def load_chunks(chunk_set: str = "sections") -> list[dict]:
@@ -51,9 +54,10 @@ def cache_key(text: str) -> str:
     return hashlib.sha256(f"{EMBED_MODEL}\n{text}".encode("utf-8")).hexdigest()
 
 
-def embedder() -> TextEmbedding:
+def embedder() -> "TextEmbedding":
     global _embedder
     if _embedder is None:
+        from fastembed import TextEmbedding
         _embedder = TextEmbedding(EMBED_MODEL, cache_dir=str(MODELS))
     return _embedder
 

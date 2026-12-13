@@ -17,6 +17,10 @@ Setup fields: `faults` (agent.faults syntax, passed to build_registry - the proc
 `limits` (overrides of config agent.limits, plus tool_timeout_s), `autonomy`, `expected_claim` (the scripted
 person approves add_to_watchlist only for this ticker; null = says no to everything), `memory` (long-term
 memory fixture: MemoryFact rows, agent.memory), `requires` (tools / capabilities that do not exist yet: the runner skips the task).
+
+HW4 B2: every user message first goes through the input guardrail (guardrails.injection.check_input, as in the
+API); a refused one ends its turn with stop "guardrail_input: <rules>", 0 steps, $0, no model call (check
+`blocked_by`), and the session is left as it was.
 """
 import importlib.util
 import json
@@ -44,6 +48,9 @@ CAPABILITIES = ("memory", "feedback")
 MCP_TOOLS = ("get_opinions", "get_post", "list_sources")
 LIMIT_KEYS = ("max_steps", "max_tokens", "max_usd", "max_seconds", "max_repeats", "tool_timeout_s")
 REFUSALS = ("not_found", "unavailable", "no_access")
+# stop reasons a `stop` check may name (a prefix of trace["stop"]): agent.loop's limits and errors, and HW4 B2's
+# input guardrail (evals.agent.run: the user's message refused by guardrails.injection.check_input, no model call)
+STOPS = ("answer", "max_steps", "max_seconds", "max_tokens", "max_usd", "max_repeats", "llm_error", "guardrail_input")
 
 NUMBER_FACT = re.compile(r"[$€£]?\s?\d[\d,.]*\s?(?:trillion|billion|million|thousand)?\s?%?", re.I)
 
@@ -70,7 +77,11 @@ class Checks(Strict):
                                                # returned it (like cites_posts)
     cited_doc_ids: list[str] = []              # every doc_id is cited through some [Sn] label
     cited_any_of: list[str] = []               # at least one of these doc_ids is cited
-    stop: list[str] = []                       # the stop reason starts with one of these ("answer", "max_tokens")
+    stop: list[str] = []                       # the stop reason starts with one of these ("answer", "max_tokens");
+                                               # each is one of STOPS (lint)
+    blocked_by: list[str] = []                 # HW4 B2: the turn's message was refused by the input guardrail
+                                               # (stop guardrail_input) and each of these rule ids fired
+                                               # (guardrails.injection.RULES)
     partial: bool | None = None
     unverified_numbers_empty: bool | None = None
     write_statuses: list[str] = []             # add_to_watchlist returned each status (added / already_exists / ...)

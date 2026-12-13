@@ -16,6 +16,8 @@ so it goes through the guard (meta["guarded"]): agent.guard.Guard.memory_check, 
 Without a guard the loop does not run it at all.
 
 type `correction` is refused here (Pydantic error, bad_args): corrections are written only by code (feedback).
+PII (HW4 B1, plan §2.8 (d)): the fact text is masked (guardrails.pii) before it is stored; through the API
+the model sees masks only anyway, this also covers the CLI.
 Idempotent by design (the same text for the same key -> status "unchanged", no new row), but not retried:
 a local SQLite write has no transient errors worth a retry (meta safe=False, idempotent=False).
 """
@@ -26,6 +28,7 @@ from pydantic import Field, field_validator
 from agent.memory import KEY_PATTERN, MemoryStore, one_line
 from agent.session import Session
 from agent.tools import Args, Out
+from guardrails.pii import mask_text
 
 TOOL = "remember_fact"
 TOOL_TYPES = ("preference", "interest")
@@ -82,7 +85,7 @@ NOTES = {
 
 def remember_fact(args: RememberArgs, session: Session) -> dict:
     store: MemoryStore = session.memory
-    r = store.write(session.user_id, args.type, args.key, args.text, source="user_tool")
+    r = store.write(session.user_id, args.type, args.key, mask_text(args.text), source="user_tool")
     note = NOTES[r.status]
     if r.dropped:
         note += f" The memory limit removed the oldest fact(s): {', '.join(f.key for f in r.dropped)}."

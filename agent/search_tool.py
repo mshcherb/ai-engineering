@@ -7,8 +7,10 @@ The retriever (Qdrant in memory, BM25, reranker) is built once per process and s
 the [Sn] labels belong to the agent.session.Session of one conversation, so eval tasks do not leak into each other.
 """
 import json
+import logging
 import re
 import threading
+import time
 from datetime import date
 from functools import lru_cache
 from typing import Annotated, Literal
@@ -17,8 +19,11 @@ from pydantic import BeforeValidator, Field, field_validator, model_validator
 
 from agent.session import Session
 from agent.synthetic import SYNTHETIC_CACHE, load_synthetic
-from agent.tools import Args, Out
+from agent.tools import SEARCH_FORMATS, Args, Out  # noqa: F401 - SEARCH_FORMATS re-exported
+from obs import trace as obs_trace
 from rag.index import CHUNK_SETS
+
+log = logging.getLogger("agent.search_tool")
 
 MODE = "hybrid+rerank"     # the best HW2 mode (REPORT_hw2.md)
 TEXT_CAP = 2000            # characters of chunk text per hit: most chunks whole (p95 2121, max 2561) and every
@@ -161,6 +166,48 @@ class SearchResult(Out):
     note: str | None = None
 
 
+# ---------------------------------------------------------------- the compact view the model may get (HW4 C5)
+
+class CompactHit(Out):
+    """A hit as the model reads it in the compact format: no doc_id, chunk_id, section, url (~385 of ~2060
+    o200k tokens of a mean search result in the 3b traces); the label is how the model cites it. The hits lose
+    doc_id, but versions[] (VersionGroup / VersionRef) is kept whole, its doc_id included."""
+    label: str = Field(pattern=r"^S\d+$")
+    ticker: str | None
+    kind: str
+    period: str
+    title: str
+    text: str
+    truncated: bool
+
+
+class CompactSearchResult(Out):
+    """The model's copy of a SearchResult in the compact format (same field order). The trace's tool_calls keep
+    the full SearchResult: the citation check, the scorer (cited_doc_ids), the LLM judge, the [Sn] labels of the
+    session (chunk_id) and the partial answer all read it from there, never from the model's copy."""
+    query_en: str
+    filters: dict[str, str]
+    versions: list[VersionGroup] | None = None
+    hits: list[CompactHit]
+    note: str | None = None
+
+
+def compact_view(text: str) -> str:
+    """meta["model_view"] of search_docs with search_format compact: the JSON text of a (validated, labelled,
+    redacted) SearchResult -> the JSON text of its CompactSearchResult. A text that is not such a result (an
+    error text, an unexpected shape) is returned as it is: the model then gets the full text, never less data.
+    The fallback is logged as a warning (exception type only, no content), so a lost compact view is visible."""
+    try:
+        data = json.loads(text)
+        keep = {k: data[k] for k in CompactSearchResult.model_fields if k in data}
+        keep["hits"] = [{k: h[k] for k in CompactHit.model_fields if k in h} for h in data["hits"]]
+        out = CompactSearchResult.model_validate(keep)
+    except Exception as e:                      # noqa: BLE001 - not a search result: the full text goes on
+        log.warning("compact_view: not a search result, the model gets the full text (%s)", type(e).__name__)
+        return text
+    return json.dumps(out.model_dump(mode="json"), ensure_ascii=False)
+
+
 # ---------------------------------------------------------------- the shared retriever
 
 _retriever = None
@@ -177,16 +224,55 @@ def get_retriever():
         return _retriever
 
 
+_search_slots = None
+
+
+def search_slots() -> threading.BoundedSemaphore:
+    """At most agent.search_parallel searches inside the shared retriever at once (per process): the local Qdrant
+    and the one cross-encoder may not be thread-safe, and the tool executor has more threads than that."""
+    global _search_slots
+    with _lock:
+        if _search_slots is None:
+            from agent.llm import agent_config
+            _search_slots = threading.BoundedSemaphore(int(agent_config().get("search_parallel", 2)))
+        return _search_slots
+
+
 def warm_up() -> None:
     """Build the index and load the reranker before the first tool call, so it does not hit the tool timeout."""
     get_retriever().search("revenue", MODE, k=1)
 
 
+def timed_search(retriever, args: SearchArgs) -> list[dict]:
+    """retriever.search under the search semaphore, in the calling thread (the tool executor's: search_docs is a
+    plain tool function, so the wait never blocks the event loop). Spans of the current trace (obs.trace; the loop
+    runs tools under copy_context, so the request's trace and tool span are current here): search.wait (the
+    semaphore), then search.embed / vector / bm25 / rrf / rerank from rag.search's `timings` (starts laid end to
+    end from the search start). Nothing goes into the result (SearchResult is extra=forbid)."""
+    slots = search_slots()
+    wall, w0 = time.time(), time.perf_counter()
+    slots.acquire()
+    try:
+        waited = (time.perf_counter() - w0) * 1000
+        obs_trace.add_span("search.wait", duration_ms=waited, start=wall)
+        timings: dict = {}
+        start = time.time()
+        try:
+            return retriever.search(args.query_en, MODE, args.filters(), args.k, timings=timings)
+        finally:
+            for stage, ms in timings.items():
+                obs_trace.add_span(f"search.{stage}", duration_ms=ms, start=start, attrs={"mode": MODE})
+                start += ms / 1000
+    finally:
+        slots.release()
+
+
 def search_docs(args: SearchArgs) -> dict:
     """A plain dict WITHOUT [Sn] labels: the loop gives them (label_hits) only to a result the model gets, i.e.
     after an attempt that finished in time and kept the output contract. A timed-out attempt keeps running in
-    its thread (agent.loop.call_with_timeout) and must not take label numbers the model never sees."""
-    hits = get_retriever().search(args.query_en, MODE, args.filters(), args.k)
+    its thread (agent.loop.run_tool) and must not take label numbers the model never sees."""
+    retriever = get_retriever()
+    hits = timed_search(retriever, args)
     out = [{"doc_id": h["doc_id"], "chunk_id": h["chunk_id"],
             "ticker": h["ticker"], "kind": h["kind"], "period": h["period"], "title": h["title"],
             "section": h["section"] or "", "url": h["url"], "text": h["text"][:TEXT_CAP],
