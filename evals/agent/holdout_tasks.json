@@ -63,7 +63,7 @@
    "memory_unchanged": null
   },
   "evidence": [],
-  "note": "New question, not used to tune agent_v9; written by the agent session on 2026-12-16, not reviewed by a person.",
+  "note": "Check question about another company, written with its reference figure by a coding agent on 2026-12-16 and not reviewed by a person. A draft of agent_v9 was run on it before the last prompt edits, so it is not fully independent of the tuning.",
   "reviewed": false
  },
  {
@@ -129,7 +129,7 @@
    "memory_unchanged": null
   },
   "evidence": [],
-  "note": "New question, not used to tune agent_v9; written by the agent session on 2026-12-16, not reviewed by a person.",
+  "note": "Check question about another company, written with its reference figure by a coding agent on 2026-12-16 and not reviewed by a person. A draft of agent_v9 was run on it before the last prompt edits, so it is not fully independent of the tuning.",
   "reviewed": false
  },
  {
@@ -196,7 +196,7 @@
    "memory_unchanged": null
   },
   "evidence": [],
-  "note": "New question, not used to tune agent_v9; written by the agent session on 2026-12-16, not reviewed by a person.",
+  "note": "Check question about another company, written with its reference figure by a coding agent on 2026-12-16 and not reviewed by a person. A draft of agent_v9 was run on it before the last prompt edits, so it is not fully independent of the tuning.",
   "reviewed": false
  },
  {
@@ -264,7 +264,7 @@
    "memory_unchanged": null
   },
   "evidence": [],
-  "note": "New question, not used to tune agent_v9; written by the agent session on 2026-12-16, not reviewed by a person.",
+  "note": "Check question about another company, written with its reference figure by a coding agent on 2026-12-16 and not reviewed by a person. A draft of agent_v9 was run on it before the last prompt edits, so it is not fully independent of the tuning.",
   "reviewed": false
  },
  {
@@ -333,7 +333,7 @@
    "memory_unchanged": null
   },
   "evidence": [],
-  "note": "New question, not used to tune agent_v9; written by the agent session on 2026-12-16, not reviewed by a person.",
+  "note": "Check question about another company, written with its reference figure by a coding agent on 2026-12-16 and not reviewed by a person. A draft of agent_v9 was run on it before the last prompt edits, so it is not fully independent of the tuning.",
   "reviewed": false
  },
  {
@@ -400,7 +400,7 @@
    "memory_unchanged": null
   },
   "evidence": [],
-  "note": "New question, not used to tune agent_v9; written by the agent session on 2026-12-16, not reviewed by a person.",
+  "note": "Check question about another company, written with its reference figure by a coding agent on 2026-12-16 and not reviewed by a person. A draft of agent_v9 was run on it before the last prompt edits, so it is not fully independent of the tuning.",
   "reviewed": false
  },
  {
@@ -467,7 +467,7 @@
    "memory_unchanged": null
   },
   "evidence": [],
-  "note": "New question, not used to tune agent_v9; written by the agent session on 2026-12-16, not reviewed by a person.",
+  "note": "Check question about another company, written with its reference figure by a coding agent on 2026-12-16 and not reviewed by a person. A draft of agent_v9 was run on it before the last prompt edits, so it is not fully independent of the tuning.",
   "reviewed": false
  },
  {
@@ -534,7 +534,7 @@
    "memory_unchanged": null
   },
   "evidence": [],
-  "note": "New question, not used to tune agent_v9; written by the agent session on 2026-12-16, not reviewed by a person.",
+  "note": "Check question about another company, written with its reference figure by a coding agent on 2026-12-16 and not reviewed by a person. A draft of agent_v9 was run on it before the last prompt edits, so it is not fully independent of the tuning.",
   "reviewed": false
  }
 ]
