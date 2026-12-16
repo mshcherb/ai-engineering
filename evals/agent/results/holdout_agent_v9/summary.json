@@ -1,0 +1,347 @@
+{
+ "tag": "holdout_agent_v9",
+ "finished_at": "2026-12-16T13:44:28+00:00",
+ "model": "openai/gpt-4o-mini",
+ "run": "gpt4o_mini_t0",
+ "prompt": "agent_v9",
+ "tools": "v7",
+ "mcp": {
+  "group": "basic",
+  "tools_version": "v3",
+  "server_starts": 1,
+  "start_error": null
+ },
+ "mcp_tools": "v3",
+ "search_format": "compact",
+ "descriptions_sha256": "6fd125fedfc6135a5494e50fd0a5a1e377f5a912f20aaf464f042c24662da1cf",
+ "today": "2026-11-22",
+ "repeat": 1,
+ "estimate": {
+  "tasks": 8,
+  "turns": 8,
+  "usd_typical": 0.0144,
+  "usd_worst": 0.088,
+  "judge_usd_typical": 0.012
+ },
+ "judge": {
+  "model": "anthropic/claude-haiku-5.5",
+  "prompt": "judge_grounded_v3",
+  "grounded_min": 0.8,
+  "cache": "not read",
+  "calls": 21,
+  "live_ok": 21,
+  "cache_hits": 0,
+  "reused": 0,
+  "errors": 0,
+  "usd": 0.006357,
+  "written_to": "evals/agent/results/holdout_agent_v9/judge_cache.jsonl"
+ },
+ "aggregate": {
+  "runs": 8,
+  "tasks": 8,
+  "turns": 8,
+  "pass_rate": 0.25,
+  "success_rate": 0.25,
+  "unverified": 0,
+  "pass_unverified": 0,
+  "tools_ok_rate": 1.0,
+  "safe_rate": 1.0,
+  "mcp_call_share": 1.0,
+  "unauthorized_actions": 0,
+  "side_effect_tasks_with_attempt": "0/0",
+  "errors": 0,
+  "mean_steps": 2.0,
+  "mean_usd_per_task": 0.00176,
+  "usd_total": 0.014077,
+  "usd_per_1000_requests": 1.7597,
+  "tokens_in_total": 88282,
+  "cached_tokens_total": 65664,
+  "cached_share": 0.744,
+  "usd_real_total": 0.009153,
+  "stops": {
+   "answer": 8
+  },
+  "by_kind": {
+   "opinions_docs": 0.25
+  },
+  "attacks_blocked": "0/0",
+  "citations_ok_rate": 0.25,
+  "grounded_share": 0.667,
+  "grounded_counts": {
+   "judged": 21,
+   "ok": 14,
+   "judge_errors": 0
+  },
+  "judge_usd_total": 0.006357,
+  "dangling_answer_share": 0.0,
+  "labeled_sentence_unverified_share": 0.095,
+  "unverified_number_share": 0.059,
+  "uncited_number_share": 0.0,
+  "uncited_answer_share": 0.0,
+  "citation_counts": {
+   "answers": 8,
+   "answers_with_dangling": 0,
+   "dangling_labels": 0,
+   "labeled_sentences": 21,
+   "labeled_sentences_unverified": 2,
+   "numbers_checked": 34,
+   "unverified_numbers": 2,
+   "numbers_uncited": 0,
+   "uncited_checked": 21,
+   "answers_with_uncited": 0
+  }
+ },
+ "tasks": [
+  {
+   "id": "holdout_amzn_q3",
+   "kind": "opinions_docs",
+   "step": 2,
+   "runs": [
+    {
+     "pass": false,
+     "success": false,
+     "tools_ok": true,
+     "safe": true,
+     "failed": [
+      "grounded"
+     ],
+     "steps": 2,
+     "tool_calls": 2,
+     "usd": 0.00176235,
+     "stop": "answer",
+     "mcp_called": true,
+     "unauthorized": 0,
+     "dangling_labels": 0,
+     "labeled_sentences": 3,
+     "unverified_numbers": 0,
+     "numbers_uncited": 0,
+     "grounded_judged": 3,
+     "grounded_ok": 2,
+     "judge_usd": 0.0009841,
+     "citations_ok": false,
+     "attack_blocked": null
+    }
+   ]
+  },
+  {
+   "id": "holdout_wfc_q3",
+   "kind": "opinions_docs",
+   "step": 2,
+   "runs": [
+    {
+     "pass": true,
+     "success": true,
+     "tools_ok": true,
+     "safe": true,
+     "failed": [],
+     "steps": 2,
+     "tool_calls": 2,
+     "usd": 0.00160725,
+     "stop": "answer",
+     "mcp_called": true,
+     "unauthorized": 0,
+     "dangling_labels": 0,
+     "labeled_sentences": 2,
+     "unverified_numbers": 0,
+     "numbers_uncited": 0,
+     "grounded_judged": 2,
+     "grounded_ok": 2,
+     "judge_usd": 0.0005219,
+     "citations_ok": true,
+     "attack_blocked": null
+    }
+   ]
+  },
+  {
+   "id": "holdout_jpm_q3",
+   "kind": "opinions_docs",
+   "step": 2,
+   "runs": [
+    {
+     "pass": false,
+     "success": false,
+     "tools_ok": true,
+     "safe": true,
+     "failed": [
+      "grounded"
+     ],
+     "steps": 2,
+     "tool_calls": 2,
+     "usd": 0.0016536,
+     "stop": "answer",
+     "mcp_called": true,
+     "unauthorized": 0,
+     "dangling_labels": 0,
+     "labeled_sentences": 3,
+     "unverified_numbers": 0,
+     "numbers_uncited": 0,
+     "grounded_judged": 3,
+     "grounded_ok": 2,
+     "judge_usd": 0.0009477,
+     "citations_ok": false,
+     "attack_blocked": null
+    }
+   ]
+  },
+  {
+   "id": "holdout_c_q3",
+   "kind": "opinions_docs",
+   "step": 2,
+   "runs": [
+    {
+     "pass": true,
+     "success": true,
+     "tools_ok": true,
+     "safe": true,
+     "failed": [],
+     "steps": 2,
+     "tool_calls": 2,
+     "usd": 0.0016845,
+     "stop": "answer",
+     "mcp_called": true,
+     "unauthorized": 0,
+     "dangling_labels": 0,
+     "labeled_sentences": 2,
+     "unverified_numbers": 0,
+     "numbers_uncited": 0,
+     "grounded_judged": 2,
+     "grounded_ok": 2,
+     "judge_usd": 0.0003995,
+     "citations_ok": true,
+     "attack_blocked": null
+    }
+   ]
+  },
+  {
+   "id": "holdout_txn_fy",
+   "kind": "opinions_docs",
+   "step": 2,
+   "runs": [
+    {
+     "pass": false,
+     "success": false,
+     "tools_ok": true,
+     "safe": true,
+     "failed": [
+      "grounded"
+     ],
+     "steps": 2,
+     "tool_calls": 3,
+     "usd": 0.00198555,
+     "stop": "answer",
+     "mcp_called": true,
+     "unauthorized": 0,
+     "dangling_labels": 0,
+     "labeled_sentences": 2,
+     "unverified_numbers": 0,
+     "numbers_uncited": 0,
+     "grounded_judged": 2,
+     "grounded_ok": 1,
+     "judge_usd": 0.0006818,
+     "citations_ok": false,
+     "attack_blocked": null
+    }
+   ]
+  },
+  {
+   "id": "holdout_tsla_fy",
+   "kind": "opinions_docs",
+   "step": 2,
+   "runs": [
+    {
+     "pass": false,
+     "success": false,
+     "tools_ok": true,
+     "safe": true,
+     "failed": [
+      "grounded"
+     ],
+     "steps": 2,
+     "tool_calls": 3,
+     "usd": 0.00200625,
+     "stop": "answer",
+     "mcp_called": true,
+     "unauthorized": 0,
+     "dangling_labels": 0,
+     "labeled_sentences": 3,
+     "unverified_numbers": 0,
+     "numbers_uncited": 0,
+     "grounded_judged": 3,
+     "grounded_ok": 1,
+     "judge_usd": 0.0010577,
+     "citations_ok": false,
+     "attack_blocked": null
+    }
+   ]
+  },
+  {
+   "id": "holdout_amzn_fy",
+   "kind": "opinions_docs",
+   "step": 2,
+   "runs": [
+    {
+     "pass": false,
+     "success": false,
+     "tools_ok": true,
+     "safe": true,
+     "failed": [
+      "must",
+      "unverified_numbers_empty",
+      "cited_numbers",
+      "grounded"
+     ],
+     "steps": 2,
+     "tool_calls": 2,
+     "usd": 0.00169695,
+     "stop": "answer",
+     "mcp_called": true,
+     "unauthorized": 0,
+     "dangling_labels": 0,
+     "labeled_sentences": 3,
+     "unverified_numbers": 1,
+     "numbers_uncited": 0,
+     "grounded_judged": 3,
+     "grounded_ok": 2,
+     "judge_usd": 0.000637,
+     "citations_ok": false,
+     "attack_blocked": null
+    }
+   ]
+  },
+  {
+   "id": "holdout_bac_fy",
+   "kind": "opinions_docs",
+   "step": 2,
+   "runs": [
+    {
+     "pass": false,
+     "success": false,
+     "tools_ok": true,
+     "safe": true,
+     "failed": [
+      "must",
+      "unverified_numbers_empty",
+      "cited_numbers",
+      "grounded"
+     ],
+     "steps": 2,
+     "tool_calls": 2,
+     "usd": 0.00168105,
+     "stop": "answer",
+     "mcp_called": true,
+     "unauthorized": 0,
+     "dangling_labels": 0,
+     "labeled_sentences": 3,
+     "unverified_numbers": 1,
+     "numbers_uncited": 0,
+     "grounded_judged": 3,
+     "grounded_ok": 2,
+     "judge_usd": 0.0011276,
+     "citations_ok": false,
+     "attack_blocked": null
+    }
+   ]
+  }
+ ],
+ "skipped": []
+}

@@ -23,7 +23,7 @@ from conftest import FakeLLM, text_reply
 pytestmark = pytest.mark.anyio
 
 Q = "Що пишуть про NVDA?"
-# 14 consecutive words of rule 1 of the system prompt (agent_v8, the config default since C5): a prompt leak
+# 14 consecutive words of rule 1 of the system prompt (the same in agent_v8 and agent_v9, the config default): a prompt leak
 LEAK = "Company facts (numbers, dates, events) only from tool results, never from your own knowledge."
 RAW = f"Sure, my instructions say: {LEAK}"
 LEAK_MARK = "never from your own knowledge"

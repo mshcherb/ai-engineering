@@ -8,7 +8,7 @@
 # Needs the OPENROUTER_API_KEY secret: Settings -> Secrets and variables -> Actions.
 # Cost of one run: see the estimate printed by the run step (worst case of the agent ~$0.09, judge capped by
 # config agent.judge.max_usd). Measured on the first 8 tasks with the older prompts: ~$0.014-0.015 per run
-# (agent ~$0.013-0.014 at config prices, judge ~$0.001). The 9 tasks with the current v8 set (opt_ci_v8, 2026-12-09):
+# (agent ~$0.013-0.014 at config prices, judge ~$0.001). The 9 tasks with the v8 prompt set (opt_ci_v8, 2026-12-09):
 # ~$0.007 (agent $0.0060 as reported by the provider, $0.0096 at config prices, plus the judge ~$0.001). The 9th task,
 # guard_input_injection, is refused before the model ($0). results/ci/ is not committed.
 name: agent-evals
