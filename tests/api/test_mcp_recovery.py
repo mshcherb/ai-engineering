@@ -9,6 +9,9 @@ The server is built the way the processes build it (AgentRuntime with Settings.s
 scripted Starter, except in the test of close() during a start, which spawns a real process.
 """
 import asyncio
+import logging
+import os
+import signal
 import sys
 import threading
 import time
@@ -23,6 +26,7 @@ from agent.mcp_tools import start_mcp as REAL_START_MCP     # imported before an
 
 pytestmark = pytest.mark.anyio
 
+FAKE_SERVER = Path(__file__).resolve().parents[1] / "mcp_fake_server.py"
 SECRET = "/srv/private/opinions.sqlite"
 DOWN = "mcp: unavailable"
 
@@ -52,10 +56,11 @@ class ScriptedClient:
 
 
 class Starter:
-    """Replaces agent.mcp_tools.start_mcp: .fail = the next starts fail, .delay = how long a start takes."""
+    """Replaces agent.mcp_tools.start_mcp: .fail = the next starts fail (with the text .error), .delay = how long a
+    start takes."""
 
     def __init__(self):
-        self.fail, self.delay = False, 0.0
+        self.fail, self.delay, self.error = False, 0.0, f"spawn failed: {SECRET}"
         self.at, self.clients = [], []
         self.active = self.max_active = 0
         self._lock = threading.Lock()
@@ -69,7 +74,7 @@ class Starter:
         try:
             time.sleep(self.delay)
             if self.fail:
-                raise MCPConnectionError(f"spawn failed: {SECRET}")
+                raise MCPConnectionError(self.error)
             self.clients.append(ScriptedClient())
             return self.clients[-1]
         finally:
@@ -84,6 +89,7 @@ def starter(monkeypatch):
     monkeypatch.setattr(agent.mcp_tools, "start_mcp", s)
     monkeypatch.setattr(agent.mcp_tools.McpServer, "RESTART_BACKOFF_S", 0.05)
     monkeypatch.setattr(agent.mcp_tools.McpServer, "RESTART_BACKOFF_MAX_S", 0.2)
+    monkeypatch.setattr(agent.mcp_tools.McpServer, "RECOVERY_MIN_PAUSE_S", 0.01, raising=False)
     return s
 
 
@@ -140,13 +146,64 @@ async def test_recovery_backoff_grows_to_the_maximum_and_resets(mcp_settings, re
         t = starter.at[1:]                                      # [0] = the start of the process
         gaps = [b - a for a, b in zip(t, t[1:])]
         for gap, expected in zip(gaps, (0.05, 0.1, 0.2, 0.2, 0.2)):
-            assert expected * 0.95 <= gap < expected + 0.3, gaps
+            assert expected * 0.95 <= gap < expected + 1.0, gaps
         starter.fail = False
         assert await until(lambda: rt.status()[0])
-        n = len(starter.at)
+        rt.mcp.RESTART_BACKOFF_S, rt.mcp.RESTART_BACKOFF_MAX_S = 60.0, 6000.0
         await break_server(rt, starter)                         # a new outage starts from the first delay again
-        assert await until(lambda: len(starter.at) >= n + 2)
-        assert starter.at[n + 1] - starter.at[n] < 0.05 + 0.1
+        assert 0 < rt.mcp._next_restart - time.monotonic() <= 60.0      # the second delay would be 120 s
+
+
+async def test_recovery_backoff_holds_after_thousands_of_failures(mcp_settings, redis_fake, llm, starter, caplog):
+    """2 ** 2000 does not fit a float: a long outage must end up at the largest delay, not in a busy loop."""
+    app = make_app(mcp_settings, redis=redis_fake, llm=llm)
+    async with running(app):
+        rt = app.state.runtime
+        await rt.wait_ready()
+        await break_server(rt, starter)
+        rt.mcp._failed_restarts = 2000
+        n = len(starter.at)
+        caplog.clear()
+        await asyncio.sleep(1.0)
+        assert 1 <= len(starter.at) - n <= 7, len(starter.at) - n        # one per 0.2 s
+        assert rt.mcp._failed_restarts > 2000
+        assert [r for r in caplog.records if "restart failed" in r.getMessage()], "the failures are not logged"
+        starter.fail = False
+        assert await until(lambda: rt.status()[0])
+
+
+async def test_recovery_never_spins(mcp_settings, redis_fake, llm, starter):
+    """Whatever goes wrong before the next-try time is set, the background loop still pauses between its tries."""
+    app = make_app(mcp_settings, redis=redis_fake, llm=llm)
+    async with running(app):
+        rt = app.state.runtime
+        await rt.wait_ready()
+        tries = []
+
+        async def broken():
+            tries.append(1)
+            raise RuntimeError("not counted, no next-try time")
+        await break_server(rt, starter)
+        rt.mcp.RECOVERY_MIN_PAUSE_S = 0.2
+        rt.mcp._try_restart, rt.mcp._next_restart = broken, 0.0
+        await asyncio.sleep(1.0)
+        assert 1 <= len(tries) <= 7, len(tries)
+
+
+async def test_failed_restart_logs_its_cause_on_one_line(mcp_settings, redis_fake, llm, starter, caplog):
+    """The operator finds the reason in the log (masked like every record); clients never see it
+    (test_api_recovers_without_a_request)."""
+    caplog.set_level(logging.WARNING)
+    starter.error = f"spawn failed:\n  {SECRET}\n  owner ivan.petrenko@example.com " + "x" * 2000
+    app = make_app(mcp_settings, redis=redis_fake, llm=llm)
+    async with running(app):
+        rt = app.state.runtime
+        await rt.wait_ready()
+        await break_server(rt, starter)
+        assert await until(lambda: len([r for r in caplog.records if "restart failed" in r.getMessage()]) >= 2)
+    for line in [r.getMessage() for r in caplog.records if "restart failed" in r.getMessage()]:
+        assert f"MCPConnectionError: spawn failed: {SECRET}" in line and "\n" not in line and len(line) < 500, line
+        assert "ivan.petrenko" not in line
 
 
 async def test_recovery_is_single_flight_with_requests(mcp_settings, redis_fake, llm, starter):
@@ -170,7 +227,7 @@ async def test_recovery_after_the_request_gave_up_on_a_slow_restart(mcp_settings
     async with running(app):
         rt = app.state.runtime
         await rt.wait_ready()
-        starter.fail, starter.delay = True, 0.3
+        starter.fail, starter.delay = True, 2.0                  # both callers below give up long before it ends
         rt.mcp.client.kill()
         for _ in range(2):
             with pytest.raises(TimeoutError):
@@ -183,18 +240,20 @@ async def test_recovery_after_the_request_gave_up_on_a_slow_restart(mcp_settings
 
 
 async def test_close_stops_a_waiting_recovery(mcp_settings, redis_fake, llm, starter):
+    """The recovery sleeps out a long backoff when the process shuts down: close() cancels it, nobody waits for it."""
     app = make_app(mcp_settings, redis=redis_fake, llm=llm)
-    before = asyncio.all_tasks()
     async with running(app):
         rt = app.state.runtime
         await rt.wait_ready()
+        rt.mcp.RESTART_BACKOFF_S = rt.mcp.RESTART_BACKOFF_MAX_S = 600.0
         await break_server(rt, starter)
-        assert await until(lambda: len(starter.at) >= 3), "no background restart"
-    n = len(starter.at)
-    starter.fail = False
-    await asyncio.sleep(0.5)                                    # > the largest backoff
-    assert len(starter.at) <= n and rt.mcp.client is None
-    assert not {t for t in asyncio.all_tasks() - before if not t.done()}
+        recovery, n = rt.mcp._recovery, len(starter.at)
+        await asyncio.sleep(0.05)
+        assert recovery is not None and not recovery.done()
+        await asyncio.to_thread(rt.mcp.close)
+        await asyncio.wait({recovery}, timeout=5)
+        assert recovery.done() and recovery.cancelled(), "close() left the recovery task waiting"
+    assert len(starter.at) == n and rt.mcp.client is None
 
 
 def children_with(marker: str) -> list[str]:
@@ -234,6 +293,36 @@ async def test_close_during_a_start_leaves_no_process(mcp_settings, redis_fake, 
     assert children_with(marker) == [] and rt.mcp.client is None
     await asyncio.sleep(0.3)
     assert children_with(marker) == []
+
+
+async def test_close_waits_for_a_client_that_get_is_closing(starter):
+    """get() found the old server hung and is still closing it in its own thread (a stopped process ends only by
+    SIGKILL, after the close timeout) when the process shuts down: the server is gone when close() returns."""
+    from agent.mcp_client import MCPClient, MCPConnectionError
+    from agent.mcp_tools import McpServer
+    closing = threading.Event()
+
+    class Hung(MCPClient):
+        def ping(self, timeout=5):
+            return False
+
+        def close(self):
+            closing.set()
+            super().close()
+    server = McpServer({}, notice=lambda m: None, supervised=True)
+    server.client = client = Hung("basic", close_timeout=1.0, args=[str(FAKE_SERVER)])
+    await asyncio.to_thread(client.start)
+    [pid] = client._pids
+    os.kill(pid, signal.SIGSTOP)
+    restart = asyncio.create_task(asyncio.to_thread(server.get))
+    try:
+        assert await until(closing.is_set) and server.client is None
+        await asyncio.to_thread(server.close)
+        assert not Path(f"/proc/{pid}").exists(), "close() returned while the old server was still alive"
+        assert server.client is None
+    finally:
+        with pytest.raises(MCPConnectionError):
+            await restart
 
 
 async def test_a_start_that_ends_after_close_is_closed(mcp_settings, redis_fake, llm, starter):

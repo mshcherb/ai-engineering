@@ -77,9 +77,10 @@ class TraceIdMiddleware:
         rds = metrics_redis(app)
         recorder = obs_metrics.Recorder()
         settings = getattr(getattr(app, "state", None), "settings", None)
-        counted = rds is not None and await _safe_redis(obs_metrics.inflight_add(rds, trace_id, settings))
         code, seconds = 500, 0.0
         try:
+            if rds is not None:
+                await _safe_redis(obs_metrics.inflight_add(rds, trace_id, settings))
             with obs_trace.bind(trace_id, summary=summary), obs_metrics.bind(recorder):
                 with obs_trace.span("api", root=True, method=scope.get("method"), path=scope.get("path")) as sp:
                     try:
@@ -93,7 +94,7 @@ class TraceIdMiddleware:
                                            status=summary.get("status") or sp.status,
                                            attrs=obs_trace.request_attrs(summary, status_code=code))
         finally:
-            if counted:                             # an add that failed half-way ages out of the gauge
+            if rds is not None:                     # also after a failed add: Redis may have applied it
                 await _safe_redis(obs_metrics.inflight_remove(rds, trace_id))
             route = scope.get("route")
             endpoint = getattr(route, "path", None) or "unmatched"      # the template, never the raw path
@@ -101,14 +102,12 @@ class TraceIdMiddleware:
                                      settings, proc="api", trace_id=trace_id)
 
 
-async def _safe_redis(coro) -> bool:
-    """A metrics Redis call that may fail (logged, False) without touching the request or the startup."""
+async def _safe_redis(coro) -> None:
+    """A metrics Redis call that may fail (logged) without touching the request or the startup."""
     try:
         await coro
-        return True
     except Exception as e:                          # noqa: BLE001 - metrics never break a request
         log.warning("metrics: redis call failed: %s", type(e).__name__)
-        return False
 
 
 def metrics_redis(app):

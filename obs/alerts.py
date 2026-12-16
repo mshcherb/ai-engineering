@@ -38,11 +38,14 @@ DEDUP_S = 900
 WEBHOOK_TIMEOUT_S = 5.0
 FIRED_KEY = "ae:alert:{}:fired"
 RUNBOOK = ("README.md, 'Runbook: llm_provider_degraded': 1) /metrics ae_llm_responses_total by status + OpenRouter "
-           "status page; 2) 429: check credits and key limits, reduce traffic; 401: the key is invalid or revoked, "
-           "402: credits are exhausted, 403: check the key's limits and model access (no fallback for these: fix the "
-           "key or top up, then restart api and worker if the key changed); 3) 5xx/timeout: check that "
-           "ae_llm_fallback_total grows and answers stay 200; if clients get 503, switch agent.run / "
-           "agent.fallback_run and restart api and worker; 4) after recovery: no new alerts")
+           "status page; 2) by status: 429: check credits and key limits, reduce traffic; 401: the key is invalid or "
+           "revoked, put a new one into .env; 402: credits are exhausted, top up; 403: no access, or the provider's "
+           "moderation refused the text of one client: check the key limits and model access, if other requests pass "
+           "find the refused one in logs/trace.jsonl; 5xx/timeout/conn: check that ae_llm_fallback_total grows and "
+           "answers stay 200 (no fallback for 401/402/403: the key is the same); 3) apply: a new key in .env: docker "
+           "compose up -d --force-recreate api worker (restart does not re-read .env); if clients get 503 on 5xx, "
+           "switch agent.run / agent.fallback_run in config.yaml and docker compose restart api worker; 4) after "
+           "recovery: no new alerts")
 _lock = threading.Lock()
 
 

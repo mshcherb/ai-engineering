@@ -144,6 +144,14 @@ async def test_fires_when_the_provider_refuses_the_key(rds, alerts_file, code):
     assert len(lines(alerts_file)) == 1
 
 
+def test_runbook_says_how_to_apply_a_new_key_and_what_a_403_can_be():
+    """`docker compose restart` keeps the old environment: a new key in .env needs new containers."""
+    from obs.alerts import RUNBOOK
+    assert "docker compose up -d --force-recreate api worker" in RUNBOOK
+    assert "moderation" in RUNBOOK
+    assert "key or top up, then restart" not in RUNBOOK
+
+
 async def test_not_fired_on_bad_requests(rds, alerts_file):
     """A 400 is our own request: no provider failure, whatever the count."""
     from obs import alerts

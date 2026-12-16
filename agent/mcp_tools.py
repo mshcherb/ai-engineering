@@ -70,6 +70,12 @@ def config_group(acfg: dict, notice=print, who: str = "eval") -> str:
 
 
 CLOSED = "the MCP server is closed"
+MAX_CAUSE_CHARS = 300
+
+
+def one_line(e: BaseException) -> str:
+    """An exception for a log line: its type and the start of its text, without line breaks."""
+    return f"{type(e).__name__}: {' '.join(str(e).split())[:MAX_CAUSE_CHARS]}"
 
 
 class MCPToolsMismatch(MCPConnectionError):
@@ -151,11 +157,12 @@ class McpServer:
     (the CLI and the eval runner call get() before each turn / task and report its error themselves) nothing runs in
     the background, and get() after close() starts the server again.
 
-    close() may come from any thread, also during a start: that start is aborted and its server process is gone when
-    close() returns."""
+    close() may come from any thread, also while get() starts a server or closes a dead one: the start is aborted, and
+    the server processes of both are gone when close() returns."""
 
     RESTART_BACKOFF_S = 1.0
     RESTART_BACKOFF_MAX_S = 30.0
+    RECOVERY_MIN_PAUSE_S = 0.5              # between two background tries, whatever the next-try time says
 
     def __init__(self, acfg: dict, notice=print, message: str = "MCP server does not answer: restarting it",
                  group: str | None = None, supervised: bool = False):
@@ -163,8 +170,8 @@ class McpServer:
         supervised: recover in the background after a failed restart (class docstring)."""
         self.acfg, self.client, self.starts, self.group = acfg, None, 0, group
         self.notice, self.message, self.supervised = notice, message, supervised
-        self._mutex = threading.Lock()          # client / _starting / _closes: get() and close() run in threads
-        self._starting: MCPClient | None = None     # the client get() is starting now
+        self._mutex = threading.Lock()          # client / _busy / _closes: get() and close() run in threads
+        self._busy: list[MCPClient] = []        # the clients get() is starting or closing now: close() closes them too
         self._closes = 0                        # close() calls so far: a start that began before one is void
         self._attempt: asyncio.Task | None = None       # the restart in flight (single-flight)
         self._recovery: asyncio.Task | None = None      # supervised: the background restarts
@@ -185,26 +192,44 @@ class McpServer:
             with self._mutex:
                 if self.client is client:
                     self.client = None
-            client.close()
+                self._busy.append(client)
+            self._discard(client)
+        created: list[MCPClient] = []
 
-        def created(new: MCPClient) -> None:
+        def on_create(new: MCPClient) -> None:
             with self._mutex:
                 if self._closes != closes:
                     raise MCPConnectionError(CLOSED)
-                self._starting = new
+                created.append(new)
+                self._busy.append(new)
 
         try:
-            client = start_mcp(self.acfg, on_create=created, **({"group": self.group} if self.group else {}))
-        finally:
+            client = start_mcp(self.acfg, on_create=on_create, **({"group": self.group} if self.group else {}))
+        except BaseException:                   # start_mcp has closed the client
             with self._mutex:
-                self._starting = None
+                self._forget(*created)
+            raise
         with self._mutex:
+            self._forget(*created)
             if self._closes == closes:
                 self.client = client
                 self.starts += 1
                 return client
-        client.close()                          # close() came between the end of the start and here
+            self._busy.append(client)           # close() came at the very end of the start
+        self._discard(client)
         raise MCPConnectionError(CLOSED)
+
+    def _forget(self, *clients) -> None:
+        """Out of _busy (the caller holds the mutex)."""
+        self._busy = [c for c in self._busy if not any(c is x for x in clients)]
+
+    def _discard(self, client: MCPClient) -> None:
+        """Close a client of _busy; it stays there until its server is gone, so close() does not miss it."""
+        try:
+            client.close()
+        finally:
+            with self._mutex:
+                self._forget(client)
 
     def call(self, name: str, args: dict, timeout: float) -> dict:
         if self.client is None:
@@ -242,14 +267,16 @@ class McpServer:
         closes = self._closes
         try:
             client = await asyncio.to_thread(self.get)          # ping -> close -> start_mcp (blocking)
-        except Exception:
+        except Exception as e:
             if self._closes == closes:                          # a start aborted by close() is not a failure
                 self._failed_restarts += 1
-                delay = min(self.RESTART_BACKOFF_MAX_S, self.RESTART_BACKOFF_S * 2 ** (self._failed_restarts - 1))
+                # the exponent is capped: after ~1000 failures 2 ** n no longer fits a float (OverflowError)
+                factor = 2 ** min(self._failed_restarts - 1, 30)
+                delay = min(self.RESTART_BACKOFF_MAX_S, self.RESTART_BACKOFF_S * factor)
                 self._next_restart = time.monotonic() + delay
-                self.notice(f"MCP server restart failed; next try in {delay:.0f} s or later")
                 if self.supervised and not self._active(self._recovery):
                     self._recovery = asyncio.create_task(self._recover(), name="mcp-recovery")
+                self.notice(f"MCP server restart failed ({one_line(e)}); next try in {delay:.0f} s or later")
             raise
         self._failed_restarts, self._next_restart = 0, 0.0
         return client
@@ -258,7 +285,7 @@ class McpServer:
         """Restart the server until it is up, one try per backoff (shared with the restarts requests trigger).
         Ends when a restart succeeded (its own or a request's) or at close()."""
         while self.client is None and not self._closes:
-            await asyncio.sleep(max(0.0, self._next_restart - time.monotonic()))
+            await asyncio.sleep(max(self.RECOVERY_MIN_PAUSE_S, self._next_restart - time.monotonic()))
             try:
                 await self._restart(None)
             except Exception:                                   # noqa: BLE001 - counted and logged in _try_restart
@@ -268,16 +295,16 @@ class McpServer:
     def close(self) -> None:
         with self._mutex:
             self._closes += 1
-            client, self.client = self.client, None
-            starting, recovery = self._starting, self._recovery
+            clients, self.client = [self.client, *self._busy], None
+            recovery = self._recovery
         if recovery is not None and not recovery.done():
             try:
                 recovery.get_loop().call_soon_threadsafe(recovery.cancel)
             except RuntimeError:                # its event loop is closed
                 pass
-        for c in (client, starting):
+        for c in clients:
             if c is not None:
-                c.close()
+                c.close()                       # idempotent, and it waits for a close() under way in another thread
 
 
 class OfflineMCP:
