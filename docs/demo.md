@@ -1,4 +1,4 @@
-# Демо ДЗ4: сценарій показу
+# Курсовий проєкт: сценарій показу
 
 Сценарій на локальному стеку (≈ 5–7 хв). Усі команди — з кореня репозиторію на хості; API слухає `127.0.0.1:8000`.
 Живі виклики моделі (gpt-4o-mini через OpenRouter) — лише в кроках 1, 2, 4, 5 і 7: разом ≈ $0.01–0.02 (оцінка за
@@ -11,7 +11,7 @@
 
 ```bash
 cp .env.example .env              # один раз: вписати OPENROUTER_API_KEY і API_KEYS=ім'я:ключ
-docker compose up -d --build --wait  # ≈ make up (без --wait); перший старт до ~3 хв (моделі пошуку в .models)
+docker compose up -d --build --wait  # перший старт довший: моделі пошуку завантажуються в .models
 docker compose ps                 # redis, api, worker — healthy
 curl -s localhost:8000/readyz     # 200, коли індекс і MCP прогріті
 
@@ -79,7 +79,8 @@ curl -si localhost:8000/v1/ask -H "X-API-Key: $KEY" -H 'Content-Type: applicatio
 ```
 
 Очікується: `HTTP/1.1 200`, `X-Fallback: backup`, у тілі `"fallback":"backup"` — відповіла запасна модель
-(`gpt41_mini_t0_azure`, openai/gpt-4.1-mini через Azure), клієнт не бачить помилки. Далі обидві моделі «впали» ($0: збій вводиться до відправки):
+(`gpt41_mini_t0_azure`, openai/gpt-4.1-mini через Azure), клієнт не бачить помилки. Перевіряємо саме код 200 і
+`X-Fallback`: сама відповідь може бути «не знаю», як у прогоні CI-гейту запасної моделі 2026-12-09 на це саме питання. Далі обидві моделі «впали» ($0: збій вводиться до відправки):
 
 ```bash
 LLM_FAULTS=503 docker compose up -d --no-deps --wait api
@@ -89,7 +90,8 @@ docker compose up -d --no-deps --wait api                              # ОБО�
 ```
 
 Очікується: `HTTP/1.1 503`, `Retry-After: 30`, `{"error": "model_unavailable", ...}` — не 500. Без `no_cache`
-ця сама ситуація дала б 200 зі stale-копії кешу (`X-Degraded: stale-cache`).
+ця сама ситуація дала б 200 зі stale-копії кешу (`X-Degraded: stale-cache`), якщо на це питання вже відповідали
+без `no_cache` за останні 7 днів (крок 4).
 
 ## 6. Алерт
 
