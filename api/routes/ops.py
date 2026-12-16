@@ -2,8 +2,9 @@
 
 /healthz: the process answers (200 always, Redis or not).
 /readyz:  Redis answers a PING within api.redis_timeout_s, the runtime has started (MCP server, index warm-up) and
-          its MCP server is up (a failed restart in McpServer.acall -> "mcp: unavailable"); otherwise 503 +
-          Retry-After (fail closed) with a generic reason only (the exception text stays in the log).
+          its MCP server is up (after a failed restart: "mcp: unavailable" until the background recovery of
+          agent.mcp_tools.McpServer has it up again, no request needed); otherwise 503 + Retry-After (fail closed)
+          with a generic reason only (the exception text stays in the log).
 /metrics: Prometheus text exposition 0.0.4 (obs.metrics.render: every ae_* family, shared by api and worker via
           Redis). No key, like the probes (compose publishes the port on 127.0.0.1 only); it holds no user text,
           key_id is a hash. Redis down -> 503 + Retry-After (the app's RedisError handler)."""

@@ -312,7 +312,7 @@ async def test_mcp_group_from_env(openai_fake, tmp_path, redis_fake, monkeypatch
             sent.append((name, dict(args)))
             return {"client_group": self.group, "sources": [], "note": "fake"}
 
-    def fake_start(acfg, group=None):
+    def fake_start(acfg, group=None, on_create=None):
         started.append(group)
         return FakeClient(group)
     monkeypatch.setattr(agent.mcp_tools, "start_mcp", fake_start)

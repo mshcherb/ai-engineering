@@ -6,7 +6,8 @@ Seams assumed (to implement in api/ and agent/):
 - F8  AgentService.admit(question, key_id, session_id, ...): the one admission path of /v1/ask, /v1/ask/stream
       and /v1/jobs (sync or async; looked up on the class, so a monkeypatched spy sees every call).
 - F10 McpServer.acall: on MCPConnectionError one single-flight restart (to_thread(get)) and one retry; a failed
-      restart leaves McpServer.client None, and /readyz then answers 503 "mcp: unavailable" (generic).
+      restart leaves McpServer.client None, and /readyz and /v1/ask then answer 503 "mcp: unavailable" (generic)
+      until the background recovery has the server up again (the recovery itself: test_mcp_recovery.py).
 - F12 ae:job:{job_id}:turn (SET NX) and the finished response stored under the job; a retry of a job whose turn
       completed returns the stored response (no second turn, no second charge).
 - F13 SessionStore.save(session, token=...) writes only while the lock holds `token` (else refused: False or an
@@ -418,7 +419,9 @@ async def test_f10_restart_only_once_then_error(monkeypatch):
     assert len(starts) == 1, starts
 
 
-async def test_f10_readyz_mcp_unavailable_generic(client, app, monkeypatch):
+async def test_f10_readyz_mcp_unavailable_generic(client, app, auth, monkeypatch):
+    """While the server is down (the supervised server of a process, its recovery waiting out the 1 s backoff and
+    failing again): 503 with the generic reason, never the cause."""
     import agent.mcp_tools
     from agent.mcp_client import MCPConnectionError
     from agent.mcp_tools import McpServer
@@ -427,15 +430,16 @@ async def test_f10_readyz_mcp_unavailable_generic(client, app, monkeypatch):
         raise MCPConnectionError(f"spawn failed: {SECRET}")
     monkeypatch.setattr(agent.mcp_tools, "start_mcp", failing_start)
     rt = app.state.runtime
-    rt.mcp = McpServer(rt.acfg, notice=lambda m: None)
+    rt.mcp = McpServer(rt.acfg, notice=lambda m: None, supervised=True)     # as api.runtime builds it
     rt.mcp.client = DeadClient()
     with pytest.raises(MCPConnectionError):
         await asyncio.wait_for(rt.mcp.acall("list_sources", {}, 5), 10)
     assert rt.mcp.client is None                              # the restart failed
-    r = await client.get("/readyz")
-    assert r.status_code == 503, r.text
-    assert "mcp" in r.json()["message"] and "unavailable" in r.json()["message"], r.text
-    assert SECRET not in r.text and "MCPConnectionError" not in r.text, r.text
+    for r in (await client.get("/readyz"),
+              await client.post("/v1/ask", json={"question": Q}, headers=auth)):
+        assert r.status_code == 503, r.text
+        assert r.json()["error"] == "not_ready" and "mcp: unavailable" in r.json()["message"], r.text
+        assert SECRET not in r.text and "MCPConnectionError" not in r.text, r.text
 
 
 # ================================================================ F11: the model stream is closed and bounded

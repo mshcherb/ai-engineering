@@ -73,7 +73,8 @@ def precheck(body: AskRequest, request: Request, settings) -> None:
 
 
 def precheck_ready(request: Request, settings) -> None:
-    """503 not_ready while the runtime warms up or after its start failed (a generic reason only)."""
+    """503 not_ready while the runtime warms up, after its start failed, or while its MCP server is down (it comes
+    back in the background, so a refused request is never needed for that). A generic reason only."""
     ready, why = request.app.state.runtime.status()
     if not ready:
         raise ApiError(503, "not_ready", f"the service is not ready ({why})",

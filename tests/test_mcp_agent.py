@@ -350,7 +350,7 @@ def test_cli_ctrl_c_during_startup(mcp_cfg, monkeypatch, capsys, tmp_path):
     import agent.mcp_tools as mcp_tools
     cli = cli_startup(mcp_cfg, monkeypatch, tmp_path)
 
-    def interrupted(acfg):
+    def interrupted(acfg, on_create=None):
         raise KeyboardInterrupt
     monkeypatch.setattr(mcp_tools, "start_mcp", interrupted)
     with pytest.raises(SystemExit) as e:
