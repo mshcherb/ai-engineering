@@ -1,7 +1,7 @@
 """HW4 B7 (plan §2.6, Q9): one actionable alert, `llm_provider_degraded`.
 
-Rule: in the last 5 minutes, on the PRIMARY run (config agent.run), failed model calls (5xx, 429, timeout, conn)
->= 20 % with >= 10 calls. At most once per 15 minutes (ae:alert:{rule}:fired, SET NX EX 900). Channel: one
+Rule: in the last 5 minutes, on the PRIMARY run (config agent.run), failed model calls (5xx, 429, 401, 402, 403,
+timeout, conn) >= 20 % with >= 10 calls. At most once per 15 minutes (ae:alert:{rule}:fired, SET NX EX 900). Channel: one
 `level=ALERT` JSON line in ALERTS_PATH (logs/alerts.jsonl by default; tmp_path here) and a line on stderr, masked;
 plus a POST to ALERT_WEBHOOK_URL when it is set (httpx.AsyncClient, mocked here: no network). The webhook URL is
 a secret (never logged); a failing webhook never breaks anything. The window is fed by obs.metrics (one model call
@@ -75,6 +75,82 @@ async def test_counts_only_failures_of_the_primary_run(rds, alerts_file):
     assert alert is None
     await feed(rds, ok=0, failed=1, status="5xx")       # 4 of 17 = 23.5 %
     assert (await alerts.evaluate(rds, RUN))["failed"] == 4
+
+
+def provider_error(code: int):
+    """The exception the real openai client raises for an HTTP error answer of the provider."""
+    import httpx
+    import openai
+    request = httpx.Request("POST", "https://openrouter.ai/api/v1/chat/completions")
+    response = httpx.Response(code, request=request, json={"error": {"message": "refused", "code": code}})
+    client = openai.AsyncOpenAI(api_key="test-dummy", base_url="https://openrouter.ai/api/v1")
+    return client._make_status_error_from_response(response)
+
+
+@pytest.mark.parametrize("code, cls, status", [
+    (400, "BadRequestError", "error"), (401, "AuthenticationError", "401"), (402, "APIStatusError", "402"),
+    (403, "PermissionDeniedError", "403"), (404, "NotFoundError", "error"), (422, "UnprocessableEntityError", "error"),
+    (429, "RateLimitError", "429"), (500, "InternalServerError", "5xx"), (503, "InternalServerError", "5xx")])
+def test_call_status_of_http_errors(code, cls, status):
+    from agent.llm import call_status
+    from obs import metrics
+    e = provider_error(code)
+    assert type(e).__name__ == cls and e.status_code == code
+    assert call_status(e) == status
+    assert (status in metrics.FAILED_STATUSES) == (status != "error")
+
+
+async def refused_calls(rds, code: int, n: int) -> int:
+    """n model calls through agent.llm.FallbackLLM whose provider answers `code`; -> requests really sent."""
+    from types import SimpleNamespace
+
+    from agent.llm import LLM, FallbackLLM
+    from conftest import llm_cfg
+    from obs import metrics
+
+    class Refusing:
+        sent = 0
+
+        def __init__(self):
+            self.chat = SimpleNamespace(completions=self)
+
+        def with_options(self, **kwargs):
+            return self
+
+        async def create(self, **kwargs):
+            type(self).sent += 1
+            raise provider_error(code)
+    cfg = llm_cfg()
+    cfg["runs"] = {RUN: cfg["runs"]["r"], "backup": cfg["runs"]["r"]}
+    llm = FallbackLLM(LLM(RUN, cfg, client=Refusing()), LLM("backup", cfg, client=Refusing()))
+    rec = metrics.Recorder()
+    with metrics.bind(rec):
+        for _ in range(n):
+            with pytest.raises(type(provider_error(code))):
+                await llm.achat([{"role": "user", "content": "hi"}])
+    await rec.flush(rds)
+    return Refusing.sent
+
+
+@pytest.mark.parametrize("code", [401, 402, 403])
+async def test_fires_when_the_provider_refuses_the_key(rds, alerts_file, code):
+    """Invalid key, no credits, no access: every answer fails until a person acts, so somebody must be told. Such an
+    error is still neither retried nor sent to the backup run (the same key): one request per call."""
+    from obs import alerts
+    assert await refused_calls(rds, code, 10) == 10
+    alert = await alerts.evaluate(rds, RUN)
+    assert alert is not None and alert["failed"] == alert["calls"] == 10
+    assert all(word in alert["runbook"] for word in ("401", "402", "403", "credits"))
+    assert len(lines(alerts_file)) == 1
+
+
+async def test_not_fired_on_bad_requests(rds, alerts_file):
+    """A 400 is our own request: no provider failure, whatever the count."""
+    from obs import alerts
+    assert await refused_calls(rds, 400, 20) == 20
+    assert await alerts.window(rds, RUN) == (20, 0)
+    assert await alerts.evaluate(rds, RUN) is None
+    assert lines(alerts_file) == []
 
 
 async def test_not_fired_below_min_calls(rds, alerts_file):

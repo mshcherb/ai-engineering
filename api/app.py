@@ -16,8 +16,9 @@ them at shutdown (api.routes.ask.drain_turns), then cancels the rest.
 Middleware: a trace_id (uuid4 hex) per request -> request.state.trace_id and the X-Trace-Id response header;
 request.state.t0 = time.perf_counter() when the request came in (the TTFT clocks of the SSE route start there);
 a /v1 request is traced as spans (obs.trace: the root `api` span and the `request` summary) and measured (obs.metrics,
-B6: a Recorder bound for the request, ae:inflight INCR / DECR, at the end the request metrics + one flush to Redis,
-then the alert rule, obs.alerts, B7; never an error for the client). GET /metrics renders them (api.routes.ops).
+B6: a Recorder bound for the request, its entry in the in-flight set, at the end the request metrics + one flush to
+Redis, then the alert rule, obs.alerts, B7; never an error for the client). GET /metrics renders them (api.routes.ops).
+At startup the lifespan empties the in-flight set (entries of a killed process); Redis down: a warning, no failure.
 At shutdown the lifespan also shuts the tool thread pool down (agent.loop.shutdown_tool_executor).
 Errors are ErrorBody JSON: 422 invalid_request, 401 unauthorized, Redis errors 503 + Retry-After.
 Logging: create_app installs the PII log filter (obs.logging.install: every record masked, any logger).
@@ -75,7 +76,8 @@ class TraceIdMiddleware:
         app = scope.get("app")
         rds = metrics_redis(app)
         recorder = obs_metrics.Recorder()
-        inflight = await _safe_redis(rds.incr(obs_metrics.INFLIGHT_KEY)) if rds is not None else None
+        settings = getattr(getattr(app, "state", None), "settings", None)
+        counted = rds is not None and await _safe_redis(obs_metrics.inflight_add(rds, trace_id, settings))
         code, seconds = 500, 0.0
         try:
             with obs_trace.bind(trace_id, summary=summary), obs_metrics.bind(recorder):
@@ -91,22 +93,22 @@ class TraceIdMiddleware:
                                            status=summary.get("status") or sp.status,
                                            attrs=obs_trace.request_attrs(summary, status_code=code))
         finally:
-            if inflight is not None:
-                await _safe_redis(rds.decr(obs_metrics.INFLIGHT_KEY))
+            if counted:                             # an add that failed half-way ages out of the gauge
+                await _safe_redis(obs_metrics.inflight_remove(rds, trace_id))
             route = scope.get("route")
             endpoint = getattr(route, "path", None) or "unmatched"      # the template, never the raw path
             await obs_metrics.finish(rds, recorder, summary, endpoint, code, seconds,
-                                     getattr(getattr(app, "state", None), "settings", None), proc="api",
-                                     trace_id=trace_id)
+                                     settings, proc="api", trace_id=trace_id)
 
 
-async def _safe_redis(coro):
-    """A metrics Redis call that may fail (logged, None) without touching the request."""
+async def _safe_redis(coro) -> bool:
+    """A metrics Redis call that may fail (logged, False) without touching the request or the startup."""
     try:
-        return await coro
+        await coro
+        return True
     except Exception as e:                          # noqa: BLE001 - metrics never break a request
         log.warning("metrics: redis call failed: %s", type(e).__name__)
-        return None
+        return False
 
 
 def metrics_redis(app):
@@ -164,6 +166,7 @@ def create_app(settings=None) -> FastAPI:
                                             socket_connect_timeout=s.redis_timeout_s)
         app.state.arq = arq_from_url(s.redis_url, socket_timeout=s.redis_timeout_s,
                                      socket_connect_timeout=s.redis_timeout_s)    # jobs, JSON; no connect here
+        await _safe_redis(obs_metrics.inflight_clear(metrics_redis(app), s.redis_timeout_s))
         runtime = AgentRuntime(s)
         app.state.runtime, app.state.service = runtime, AgentService(runtime)
         await runtime.start()

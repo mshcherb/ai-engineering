@@ -1,8 +1,9 @@
 """One actionable alert (HW4 B7, plan §2.6, Q9): `llm_provider_degraded`.
 
 Rule: in the last WINDOW_MIN minutes, on the PRIMARY run (config agent.run), the failed model call attempts
-(status 5xx, 429, timeout, conn; obs.metrics.FAILED_STATUSES) are >= 20 % of all attempts, with >= MIN_CALLS
-attempts. Read from the alert window of obs.metrics (ae:m:w:llm:{run}:{epoch_min}, the last 5 minute keys).
+(status 5xx, 429, timeout, conn, 401, 402, 403; obs.metrics.FAILED_STATUSES) are >= 20 % of all attempts, with
+>= MIN_CALLS attempts. Other errors (a 400: our own request) count as attempts, never as failed. Read from the
+alert window of obs.metrics (ae:m:w:llm:{run}:{epoch_min}, the last 5 minute keys).
 Evaluated after each request / job (obs.metrics.finish, plan §1.2). At most once per DEDUP_S (15 min):
 ae:alert:{rule}:fired SET NX EX.
 For whom: the service owner / on-call. Channel: one JSON line {"level": "ALERT", "rule", "run", window numbers,
@@ -37,7 +38,9 @@ DEDUP_S = 900
 WEBHOOK_TIMEOUT_S = 5.0
 FIRED_KEY = "ae:alert:{}:fired"
 RUNBOOK = ("README.md, 'Runbook: llm_provider_degraded': 1) /metrics ae_llm_responses_total by status + OpenRouter "
-           "status page; 2) 429: check credits and key limits, reduce traffic; 3) 5xx/timeout: check that "
+           "status page; 2) 429: check credits and key limits, reduce traffic; 401: the key is invalid or revoked, "
+           "402: credits are exhausted, 403: check the key's limits and model access (no fallback for these: fix the "
+           "key or top up, then restart api and worker if the key changed); 3) 5xx/timeout: check that "
            "ae_llm_fallback_total grows and answers stay 200; if clients get 503, switch agent.run / "
            "agent.fallback_run and restart api and worker; 4) after recovery: no new alerts")
 _lock = threading.Lock()

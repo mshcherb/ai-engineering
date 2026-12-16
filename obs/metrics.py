@@ -7,7 +7,9 @@ Shared by the api and the worker processes through Redis (no prometheus_client: 
     ae:m:w:{name}:{epoch_min}     hash, TTL 900 s: the alert window (obs.alerts); name "llm:{run}", fields calls, failed
     ae:m:g:{name}                 hash, no TTL: a per-process gauge (ae_tool_threads_busy, field proc="api|worker"),
                                   written by each process at every flush, its own value read live at scrape time
-    ae:inflight                   int: HTTP requests in flight (INCR / DECR in the API middleware)
+    ae:inflight:started           sorted set: the HTTP requests in flight (member trace_id, score = start time), added
+                                  and removed by the API middleware; what a killed process left there ages out
+                                  (inflight_max_age_s) and is cleared when the api starts
 Gauges read at scrape time: ae_queue_length = ZCARD arq:queue; ae_budget_used_ratio{key_id} = today's usd_micro of
 ae:budget:{key_id}:{day} / api.budget.daily_usd; ae_ratelimit_window_max_ratio = the largest count of this minute's
 ae:rl:{key_id}:{epoch_min} / api.rate_limit.per_minute.
@@ -24,6 +26,7 @@ Labels are made by code only (route templates, run names, rule ids, PII types, k
 sanitized once more on the way out (label_value): no label carries user text. A metrics failure is logged, never
 raised into a request.
 """
+import asyncio
 import contextvars
 import logging
 import re
@@ -36,10 +39,13 @@ log = logging.getLogger("obs.metrics")
 
 C_KEY, H_KEY, G_KEY = "ae:m:c:{}", "ae:m:h:{}", "ae:m:g:{}"
 W_KEY = "ae:m:w:{}:{}"
-INFLIGHT_KEY = "ae:inflight"
+# not "ae:inflight": the persisted Redis may still hold that name as a string of an older version (WRONGTYPE)
+INFLIGHT_KEY = "ae:inflight:started"
+INFLIGHT_MARGIN_S = 60.0                # inflight_max_age_s: what a request does outside its turn
 QUEUE_KEY = "arq:queue"
 WINDOW_TTL_S = 900
-FAILED_STATUSES = ("5xx", "429", "timeout", "conn")      # provider failures (the alert's numerator)
+# provider failures (the alert's numerator); 401 / 402 / 403: the key or the account is refused, every call fails
+FAILED_STATUSES = ("5xx", "429", "timeout", "conn", "401", "402", "403")
 LATENCY_BUCKETS = (0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 20.0, 40.0, 80.0)
 FAST_BUCKETS = (0.001, 0.005, 0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0)
 
@@ -58,8 +64,8 @@ FAMILIES: dict[str, tuple[str, str, tuple | None]] = {
     "ae_llm_cost_usd_total": ("counter", "Model cost in USD by run and source=real (provider)|config (prices)", None),
     "ae_cache_total": ("counter", "Response cache by result=hit|miss|bypass|stale", None),
     # errors
-    "ae_llm_responses_total": ("counter", "Model call attempts by run and status=ok|429|5xx|timeout|conn|error",
-                               None),
+    "ae_llm_responses_total": ("counter", "Model call attempts by run and status=ok|429|5xx|timeout|conn|401|402|403|"
+                               "error", None),
     "ae_llm_fallback_total": ("counter", "Switches from the primary run to the backup run", None),
     "ae_guardrail_blocks_total": ("counter", "Guardrail hits by stage=input (blocked) | document (annotated) | "
                                   "output (answer replaced, cut or flagged) and rule", None),
@@ -70,7 +76,7 @@ FAMILIES: dict[str, tuple[str, str, tuple | None]] = {
     # saturation
     "ae_ratelimit_rejections_total": ("counter", "Requests refused by the per-key limits, reason=rate|budget", None),
     "ae_queue_length": ("gauge", "Jobs waiting in the arq queue (ZCARD arq:queue)", None),
-    "ae_inflight_requests": ("gauge", "HTTP /v1 requests in flight (all API processes)", None),
+    "ae_inflight_requests": ("gauge", "HTTP /v1 requests in flight (entries of a killed process age out)", None),
     "ae_budget_used_ratio": ("gauge", "Today's spend of an API key / its daily budget (key_id = sha256 prefix)", None),
     "ae_ratelimit_window_max_ratio": ("gauge", "Largest per-key request count of this minute / the per-minute limit",
                                       None),
@@ -85,6 +91,41 @@ MAX_LABEL = 64
 def now() -> float:
     """Epoch seconds: the one clock of the metrics and the alert window (tests replace it)."""
     return time.time()
+
+
+def inflight_max_age_s(settings) -> float:
+    """An entry of INFLIGHT_KEY older than this was left by a killed process; longer than any request can run.
+    A turn ends by agent.limits.max_seconds (60 s: it bounds the model calls, tools and the final call), and
+    api.session.lock_ttl_ms (120 s) is set above the longest turn or confirm, so the larger of the two bounds the
+    work under the session lock. The margin covers the rest: admission, the wait for `meta` (5 s), the saves and
+    other Redis calls (each <= api.redis_timeout_s), the response body. Only a client that reads its SSE stream for
+    minutes can outlive it; such a request merely drops out of the gauge."""
+    return max(float(settings.cfg["agent"]["limits"]["max_seconds"]),
+               settings.session.lock_ttl_ms / 1000) + INFLIGHT_MARGIN_S
+
+
+async def inflight_add(redis, trace_id: str, settings) -> None:
+    """A request started; entries over the maximum age are dropped on the way, so the set stays small."""
+    t = now()
+    async with redis.pipeline(transaction=False) as pipe:
+        pipe.zadd(INFLIGHT_KEY, {trace_id: t})
+        if settings is not None:
+            pipe.zremrangebyscore(INFLIGHT_KEY, "-inf", t - inflight_max_age_s(settings))
+        await pipe.execute()
+
+
+async def inflight_remove(redis, trace_id: str) -> None:
+    await redis.zrem(INFLIGHT_KEY, trace_id)
+
+
+async def inflight_clear(redis, timeout_s: float) -> None:
+    """At the start of the api: whatever is there belongs to a process that is gone (compose runs one api process)."""
+    await asyncio.wait_for(redis.delete(INFLIGHT_KEY), timeout_s)
+
+
+async def inflight_count(redis, settings) -> int:
+    oldest = "-inf" if settings is None else now() - inflight_max_age_s(settings)
+    return int(await redis.zcount(INFLIGHT_KEY, oldest, "+inf"))
 
 
 def label_value(v) -> str:
@@ -192,8 +233,8 @@ def observe(name: str, value: float, **labels) -> None:
 
 
 def llm_call(run: str | None, status: str) -> None:
-    """One model call attempt of `run` ended with status ok | 429 | 5xx | timeout | conn | error (agent.llm):
-    ae_llm_responses_total and the alert window llm:{run} (calls, failed)."""
+    """One model call attempt of `run` ended with status ok | 429 | 5xx | timeout | conn | 401 | 402 | 403 | error
+    (agent.llm.call_status): ae_llm_responses_total and the alert window llm:{run} (calls, failed)."""
     rec = _current.get()
     if rec is None:
         return
@@ -330,7 +371,7 @@ async def gauges(redis, settings, proc: str) -> dict[str, dict[str, float]]:
     t = limits_now()
     out: dict[str, dict[str, float]] = {}
     out["ae_queue_length"] = {"": float(await redis.zcard(QUEUE_KEY))}
-    out["ae_inflight_requests"] = {"": float(max(0, int(await redis.get(INFLIGHT_KEY) or 0)))}
+    out["ae_inflight_requests"] = {"": float(await inflight_count(redis, settings))}
     budget: dict[str, float] = {}
     rate_max = 0.0
     if settings is not None:
