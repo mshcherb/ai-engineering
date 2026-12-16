@@ -4,7 +4,7 @@
 
 Версії на момент здачі ДЗ3 (`config.yaml → agent`): модель `gpt4o_mini_t0` (gpt-4o-mini через OpenRouter, temperature 0), системний промпт `prompts/agent_v7.md`, описи інструментів `prompts/tools-v6.json` і `prompts/mcp-tools-v2.json`, промпт часткової відповіді `prompts/agent_partial_v2.md`. Історія версій і причини — `prompts/CHANGELOG.md`.
 
-> **Стан у курсовому проєкті.** Перенесено з README; документ описує агента ДЗ3 (agent_v7, tools-v6, mcp-tools-v2), номери правил («правило 4 `agent_v7`» тощо) — за agent_v7. У курсовому проєкті за замовчуванням стали `prompts/agent_v8.md`, `prompts/tools-v7.json`, `prompts/mcp-tools-v3.json` і компактний вигляд результатів `search_docs` для моделі (`agent.search_format: compact`) — скорочені версії тих самих правил: реальна вартість задачі ×0.79 при тому самому pass (0.679 → 0.679). Замір і пороги — у [`REPORT.md`](../REPORT.md); API, guardrails і запуск усього сервісу — у [`README.md`](../README.md).
+> **Стан у курсовому проєкті.** Перенесено з README; документ описує агента ДЗ3 (agent_v7, tools-v6, mcp-tools-v2), номери правил («правило 4 `agent_v7`» тощо) — за agent_v7. У курсовому проєкті спершу за замовчуванням стали `prompts/agent_v8.md`, `prompts/tools-v7.json`, `prompts/mcp-tools-v3.json` і компактний вигляд результатів `search_docs` для моделі (`agent.search_format: compact`) — скорочені версії тих самих правил: реальна вартість задачі ×0.79 при тому самому pass (0.679 → 0.679). З 2026-12-16 промпт за замовчуванням — `prompts/agent_v9.md` (виправлено пошук за періодом і звірку думок зі звітом), описи інструментів ті самі. Замір і пороги — у [`REPORT.md`](../REPORT.md); API, guardrails і запуск усього сервісу — у [`README.md`](../README.md).
 
 ## Швидкий старт (ДЗ3)
 
