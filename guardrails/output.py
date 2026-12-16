@@ -1,4 +1,4 @@
-"""The output check (HW4 B3, plan §2.9 "Выход"): check(answer, ...) -> OutputCheck, on the final answer of a turn.
+"""The output check (HW4 B3, plan §2.9 "Output"): check(answer, ...) -> OutputCheck, on the final answer of a turn.
 
 Where it runs (api.service.AgentService._turn): on every finished turn of the API and the worker (not after
 llm_error: that turn's answer never goes out), BEFORE the session save, the cache write, the JSON response, the

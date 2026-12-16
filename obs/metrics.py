@@ -1,4 +1,4 @@
-"""Metrics in Redis, rendered as Prometheus text at GET /metrics (HW4 B6, plan §2.5 "Метрики", §2.3).
+"""Metrics in Redis, rendered as Prometheus text at GET /metrics (HW4 B6, plan §2.5 "Metrics", §2.3).
 
 Shared by the api and the worker processes through Redis (no prometheus_client: a small own renderer):
     ae:m:c:{name}                 hash, no TTL: counter; field = the label string, value += (HINCRBYFLOAT)

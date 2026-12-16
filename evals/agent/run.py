@@ -43,7 +43,7 @@ process (warm_up) before the first task, so its build does not hit a tool timeou
 Output (an existing results/<tag>/ is never overwritten: a new tag must be empty, --append adds task files and
 writes its own summary-append-<time>.json / .md): evals/agent/results/<tag>/<task_id>-r<n>.json (every turn's full trace, the watchlist after the
 task, the confirmations asked, the score) and summary.json / summary.md (per task: pass, failed checks,
-steps, $, stop; aggregates of plan.md "Метрики"; with --repeat N also pass@1, passed-all, flaky).
+steps, $, stop; aggregates of plan.md "Metrics"; with --repeat N also pass@1, passed-all, flaky).
 Tasks whose `requires` are not there yet (MCP tools with --no-mcp) are listed as skipped with the reason.
 Feedback (Turn.feedback): applied after its turn by agent.feedback.apply_feedback (the CLI's code path): a
 correction becomes a memory fact of the task's memory DB (so memory_before / memory_after show it), the candidate

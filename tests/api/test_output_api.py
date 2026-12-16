@@ -1,4 +1,4 @@
-"""HW4 B3 wiring (plan §1.2, §2.9 "Выход", §2.5, §2.11; user decision at pause 2: variant A) and the TTFT fix (D17).
+"""HW4 B3 wiring (plan §1.2, §2.9 "Output", §2.5, §2.11; user decision at pause 2: variant A) and the TTFT fix (D17).
 
 The output check (guardrails.output) runs on the final answer of every turn in AgentService.run, BEFORE the session
 save, the cache write, the JSON response, the job result and the SSE tokens. Variant A for the stream: the final

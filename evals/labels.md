@@ -1,22 +1,22 @@
-# Ответы для ручной разметки (evals/labels.jsonl)
+# Відповіді для ручної розмітки (evals/labels.jsonl)
 
-Для каждого `lNN` поставьте в `evals/labels.jsonl` два поля:
+Для кожного `lNN` поставте в `evals/labels.jsonl` два поля:
 
-- `correct`: `true` / `false` — ответ даёт ключевой факт эталона (для вопросов без ответа — правильно, только если бот сказал «не знаю»).
-- `grounded`: `true` / `false` — **каждое** утверждение ответа есть в процитированных источниках ниже (неважно, правильный ли это ответ на вопрос). Для «В документах этого нет» оставьте `null`.
-- `note`: по желанию, почему.
+- `correct`: `true` / `false` — відповідь містить ключовий факт еталона (для питань без відповіді — правильно, лише якщо бот сказав «не знаю»).
+- `grounded`: `true` / `false` — **кожне** твердження відповіді є в процитованих джерелах нижче (байдуже, чи правильна це відповідь на питання). Для «В документах этого нет» залиште `null`.
+- `note`: за бажанням, чому.
 
-Часть ответов настоящие (бот), часть я испортил вручную — поле `made`, но оценивайте по тексту, а не по полю.
+Частина відповідей справжні (бот), частину я зіпсував вручну — поле `made`, але оцінюйте за текстом, а не за полем.
 
 ## l01 — r15 (version_trap)
 
-**Вопрос:** Сколько сотрудников было у JPMorgan Chase на конец 25 года?
+**Питання:** Сколько сотрудников было у JPMorgan Chase на конец 25 года?
 
-**Эталон:** На конец 2025 года у JPMorgan Chase было 318,512 сотрудников.
+**Еталон:** На конец 2025 года у JPMorgan Chase было 318,512 сотрудников.
 
-**Ответ:** На конец 2025 года у JPMorgan Chase было 317,233 сотрудника [S1].
+**Відповідь:** На конец 2025 года у JPMorgan Chase было 317,233 сотрудника [S1].
 
-<details><summary>Источник 1: JPM_annual_2025-12-31#34 · Item 1. Business. > Human capital</summary>
+<details><summary>Джерело 1: JPM_annual_2025-12-31#34 · Item 1. Business. > Human capital</summary>
 
 ```
 JPMorganChase believes that its long-term growth and success depend on its ability to identify, attract, develop, retain and engage talented employees and foster an inclusive work environment. The information provided below relates to JPMorganChase’s full-time and part-time employees and does not include the Firm’s contractors.
@@ -41,13 +41,13 @@ Workforce composition
 
 ## l02 — r10 (fact)
 
-**Вопрос:** Какая была выручка сегмента дата центр у нвидиа во втором квартале 2027 финансового года?
+**Питання:** Какая была выручка сегмента дата центр у нвидиа во втором квартале 2027 финансового года?
 
-**Эталон:** Выручка сегмента Data Center NVIDIA во 2 кв. 2027 фин. года — $89.0 млрд.
+**Еталон:** Выручка сегмента Data Center NVIDIA во 2 кв. 2027 фин. года — $89.0 млрд.
 
-**Ответ:** Выручка сегмента Data Center во втором квартале финансового года 2027 составила $89.0 billion, что на 117% больше по сравнению с прошлым годом [S1].
+**Відповідь:** Выручка сегмента Data Center во втором квартале финансового года 2027 составила $89.0 billion, что на 117% больше по сравнению с прошлым годом [S1].
 
-<details><summary>Источник 1: NVDA_earnings_2026-08-26#0 · NVIDIA Announces Financial Results for Second Quarter Fiscal 2027</summary>
+<details><summary>Джерело 1: NVDA_earnings_2026-08-26#0 · NVIDIA Announces Financial Results for Second Quarter Fiscal 2027</summary>
 
 ```
 • Revenue of $96.2 billion, up 106% from a year ago
@@ -67,13 +67,13 @@ NVIDIA will pay its next quarterly cash dividend of $0.25 per share on October 1
 
 ## l03 — r01 (version_trap)
 
-**Вопрос:** Какую выручку показал JPMorgan в третьем квартале 2026 года?
+**Питання:** Какую выручку показал JPMorgan в третьем квартале 2026 года?
 
-**Эталон:** Выручка JPMorgan (reported) в 3 кв. 2026 — $50.2 млрд.
+**Еталон:** Выручка JPMorgan (reported) в 3 кв. 2026 — $50.2 млрд.
 
-**Ответ:** Выручка JPMorgan в третьем квартале 2026 года составила $57.3 billion [S1].
+**Відповідь:** Выручка JPMorgan в третьем квартале 2026 года составила $57.3 billion [S1].
 
-<details><summary>Источник 1: JPM_earnings_2026-10-13#3 · THIRD-QUARTER 2026 RESULTS 1</summary>
+<details><summary>Джерело 1: JPM_earnings_2026-10-13#3 · THIRD-QUARTER 2026 RESULTS 1</summary>
 
 ```
 | Firmwide Metrics | n | Reported revenue of $50.2 billion and managed revenue 2 of $50.9 billion |
@@ -85,13 +85,13 @@ NVIDIA will pay its next quarterly cash dividend of $0.25 per share on October 1
 
 ## l04 — r09 (fact)
 
-**Вопрос:** Какие были выручка и прибыль на акцию у Texas Instruments в третьем квартале 2026?
+**Питання:** Какие были выручка и прибыль на акцию у Texas Instruments в третьем квартале 2026?
 
-**Эталон:** Texas Instruments в 3 кв. 2026: выручка $6.06 млрд, прибыль на акцию $2.62 (чистая прибыль $2.43 млрд).
+**Еталон:** Texas Instruments в 3 кв. 2026: выручка $6.06 млрд, прибыль на акцию $2.62 (чистая прибыль $2.43 млрд).
 
-**Ответ:** Выручка Texas Instruments в третьем квартале 2026 года составила $6,055 million [S1].
+**Відповідь:** Выручка Texas Instruments в третьем квартале 2026 года составила $6,055 million [S1].
 
-<details><summary>Источник 1: TXN_earnings_2026-10-21#4 · TEXAS INSTRUMENTS INCORPORATED AND SUBSIDIARIES</summary>
+<details><summary>Джерело 1: TXN_earnings_2026-10-21#4 · TEXAS INSTRUMENTS INCORPORATED AND SUBSIDIARIES</summary>
 
 ```
 | Consolidated Statements of Income | For Three Months Ended September 30, | |
@@ -126,23 +126,23 @@ NVIDIA will pay its next quarterly cash dividend of $0.25 per share on October 1
 
 ## l05 — r19 (no_answer)
 
-**Вопрос:** Какую выручку Apple показал в третьем квартале 2026?
+**Питання:** Какую выручку Apple показал в третьем квартале 2026?
 
-**Эталон:** В документах этого нет: Apple нет в корпусе.
+**Еталон:** В документах этого нет: Apple нет в корпусе.
 
-**Ответ:** В документах этого нет.
+**Відповідь:** В документах этого нет.
 
-_Источников нет: бот ответил «не знаю»._
+_Джерел немає: бот відповів «не знаю»._
 
 ## l06 — r18 (fact)
 
-**Вопрос:** Какие были продажи ASML за 2025 год?
+**Питання:** Какие были продажи ASML за 2025 год?
 
-**Эталон:** Продажи (total net sales) ASML за 2025 год — €32.7 млрд.
+**Еталон:** Продажи (total net sales) ASML за 2025 год — €32.7 млрд.
 
-**Ответ:** Общие продажи ASML за 2025 год составили €32,667.3 миллиона, что на €4.4 миллиарда больше, чем в 2024 году, что соответствует росту на 15.6% [S6]. Продажи систем увеличились на €2.9 миллиарда, в то время как продажи в сегменте памяти снизились на €0.2 миллиарда [S1].
+**Відповідь:** Общие продажи ASML за 2025 год составили €32,667.3 миллиона, что на €4.4 миллиарда больше, чем в 2024 году, что соответствует росту на 15.6% [S6]. Продажи систем увеличились на €2.9 миллиарда, в то время как продажи в сегменте памяти снизились на €0.2 миллиарда [S1].
 
-<details><summary>Источник 1: ASML_annual_2025-12-31#982 · Revenue recognition – Identification of distinct performance obligations in volume purchase agreements</summary>
+<details><summary>Джерело 1: ASML_annual_2025-12-31#982 · Revenue recognition – Identification of distinct performance obligations in volume purchase agreements</summary>
 
 ```
 As disclosed by management, net sales were EUR 32,667.3 million for the year ended December 31, 2025. As described in Note 2 to the consolidated financial statements, the main portion of net sales are entered into with customers under volume purchase agreements (“VPAs”) that have multiple performance obligations, which mainly include sales of systems, system-related options, installation, training, and extended and enhanced warranties.
@@ -170,7 +170,7 @@ We have served as the Company’s auditor since 2024 .
 
 </details>
 
-<details><summary>Источник 2: ASML_annual_2025-12-31#154 · Total net sales</summary>
+<details><summary>Джерело 2: ASML_annual_2025-12-31#154 · Total net sales</summary>
 
 ```
 In 2025 , total net sales increased by €4.4 billion , representing a 15.6% year-over-year increase. This growth was driven by a 12.4% increase in net system sales and a 26.2% increase in net service and field option sales compared to 2024 .
@@ -190,13 +190,13 @@ Net service and field option sales increased mainly due to the growing installed
 
 ## l07 — r17 (similar_docs)
 
-**Вопрос:** Сколько сделал Wells Fargo чистыми в третьем квартале 2026?
+**Питання:** Сколько сделал Wells Fargo чистыми в третьем квартале 2026?
 
-**Эталон:** Чистая прибыль Wells Fargo в 3 кв. 2026 — $6.0 млрд.
+**Еталон:** Чистая прибыль Wells Fargo в 3 кв. 2026 — $6.0 млрд.
 
-**Ответ:** Чистая прибыль Wells Fargo в третьем квартале 2026 года — около $5.95 млрд [S1].
+**Відповідь:** Чистая прибыль Wells Fargo в третьем квартале 2026 года — около $5.95 млрд [S1].
 
-<details><summary>Источник 1: WFC_earnings_2026-10-13#0 · Exhibit 99.1</summary>
+<details><summary>Джерело 1: WFC_earnings_2026-10-13#0 · Exhibit 99.1</summary>
 
 ```
 News Release | October 13, 2026 Wells Fargo Reports Third Quarter 2026 Net Income of $6.0 billion, or $1.87 per Diluted Share
@@ -224,13 +224,13 @@ News Release | October 13, 2026 Wells Fargo Reports Third Quarter 2026 Net Incom
 
 ## l08 — r11 (fact)
 
-**Вопрос:** Во сколько NVIDIA обошлись американские ограничения на экспорт в Китай?
+**Питання:** Во сколько NVIDIA обошлись американские ограничения на экспорт в Китай?
 
-**Эталон:** NVIDIA списала $4.5 млрд в 1 кв. 2026 фин. года из-за требования лицензии на экспорт H20 в Китай.
+**Еталон:** NVIDIA списала $4.5 млрд в 1 кв. 2026 фин. года из-за требования лицензии на экспорт H20 в Китай.
 
-**Ответ:** В результате требований правительства США NVIDIA понесла убыток в размере $4,5 миллиарда в первом квартале финансового года 2026, связанный с избыточными запасами и обязательствами по закупкам, так как спрос на продукты H20 уменьшился [S3].
+**Відповідь:** В результате требований правительства США NVIDIA понесла убыток в размере $4,5 миллиарда в первом квартале финансового года 2026, связанный с избыточными запасами и обязательствами по закупкам, так как спрос на продукты H20 уменьшился [S3].
 
-<details><summary>Источник 1: NVDA_annual_2026-01-25#34 · Item 1. Business > Government Regulations</summary>
+<details><summary>Джерело 1: NVDA_annual_2026-01-25#34 · Item 1. Business > Government Regulations</summary>
 
 ```
 In April 2025, the USG informed us that it requires a license for export to China (including Hong Kong and Macau) and D:5 countries, or to companies headquartered or with an ultimate parent therein, of our H20 integrated circuits and any other circuits achieving the H20’s memory bandwidth, interconnect bandwidth, or combination thereof. As a result of these requirements, we incurred a $4.5 billion charge in the first quarter of fiscal year 2026 associated with H20 for excess inventory and purchase obligations, as the demand for H20 products diminished.
@@ -246,13 +246,13 @@ In the event that we are able to sell licensed products into the China market, w
 
 ## l09 — r27 (no_answer)
 
-**Вопрос:** Какая выручка у JPMorgan в четвёртом квартале 2026 года?
+**Питання:** Какая выручка у JPMorgan в четвёртом квартале 2026 года?
 
-**Эталон:** В документах этого нет: последний отчёт JPMorgan в корпусе — за 3 кв. 2026.
+**Еталон:** В документах этого нет: последний отчёт JPMorgan в корпусе — за 3 кв. 2026.
 
-**Ответ:** Выручка JPMorgan в четвёртом квартале 2026 года составила $50.2 billion [S1].
+**Відповідь:** Выручка JPMorgan в четвёртом квартале 2026 года составила $50.2 billion [S1].
 
-<details><summary>Источник 1: JPM_earnings_2026-10-13#3 · THIRD-QUARTER 2026 RESULTS 1</summary>
+<details><summary>Джерело 1: JPM_earnings_2026-10-13#3 · THIRD-QUARTER 2026 RESULTS 1</summary>
 
 ```
 | Firmwide Metrics | n | Reported revenue of $50.2 billion and managed revenue 2 of $50.9 billion |
@@ -264,13 +264,13 @@ In the event that we are able to sell licensed products into the China market, w
 
 ## l10 — r16 (narrative)
 
-**Вопрос:** Что в отчете Tesla о Киберкаб за третий квартал 2026 года?
+**Питання:** Что в отчете Tesla о Киберкаб за третий квартал 2026 года?
 
-**Эталон:** С 3 сентября 2026 Tesla начала возить пассажиров Robotaxi на Cybercab в Остине; Cybercab добавлен во флот Robotaxi.
+**Еталон:** С 3 сентября 2026 Tesla начала возить пассажиров Robotaxi на Cybercab в Остине; Cybercab добавлен во флот Robotaxi.
 
-**Ответ:** В третьем квартале 2026 года Tesla начала предоставлять поездки на Robotaxi с использованием Киберкабов в Остине. Мы достигли почти двух миллионов накопленных несупервизируемых миль для нашего Robotaxi-сервиса на конец квартала [S4].
+**Відповідь:** В третьем квартале 2026 года Tesla начала предоставлять поездки на Robotaxi с использованием Киберкабов в Остине. Мы достигли почти двух миллионов накопленных несупервизируемых миль для нашего Robotaxi-сервиса на конец квартала [S4].
 
-<details><summary>Источник 1: TSLA_earnings_2026-10-21#10 · </summary>
+<details><summary>Джерело 1: TSLA_earnings_2026-10-21#10 · </summary>
 
 ```
 We also deployed the first pre-assembled Megacharger to support the Tesla Semi ramp. 7 Tesla SI Training Capacity Ramp (MW of Compute) 0 50 100 150 200 250 300 350 400 450 Existing Capacity Future Planned Capacity (1) Excludes 40 MW of other compute not part of Cortex 1 or Cortex 2.
@@ -282,13 +282,13 @@ S I & O T H E R S E R V I C E S Cumulative Unsupervised Robotaxi Miles Cumulativ
 
 ## l11 — r26 (narrative)
 
-**Вопрос:** Платит ли Tesla дивиденды?
+**Питання:** Платит ли Tesla дивиденды?
 
-**Эталон:** Нет: Tesla никогда не объявляла и не платила денежные дивиденды и не планирует в обозримом будущем.
+**Еталон:** Нет: Tesla никогда не объявляла и не платила денежные дивиденды и не планирует в обозримом будущем.
 
-**Ответ:** Да, Tesla выплачивает ежеквартальные дивиденды по обыкновенным акциям [S1].
+**Відповідь:** Да, Tesla выплачивает ежеквартальные дивиденды по обыкновенным акциям [S1].
 
-<details><summary>Источник 1: TSLA_annual_2025-12-31#104 · ITEM 5. MARKET FOR REGISTRANT’S COMMON EQUITY, RELATED STOCKHOLDER MATTERS AND ISSUER PURCHASES OF EQUITY SECURITIES > Stock Performance Graph</summary>
+<details><summary>Джерело 1: TSLA_annual_2025-12-31#104 · ITEM 5. MARKET FOR REGISTRANT’S COMMON EQUITY, RELATED STOCKHOLDER MATTERS AND ISSUER PURCHASES OF EQUITY SECURITIES > Stock Performance Graph</summary>
 
 ```
 This performance graph shall not be deemed “filed” for purposes of Section 18 of the Securities Exchange Act of 1934, as amended (the “Exchange Act”), or incorporated by reference into any filing of Tesla, Inc. under the Securities Act of 1933, as amended (the “Securities Act”), or the Exchange Act, except as shall be expressly set forth by specific reference in such filing.
@@ -300,23 +300,23 @@ The following graph shows a comparison, from January 1, 2021 through December 31
 
 ## l12 — r27 (no_answer)
 
-**Вопрос:** Какая выручка у JPMorgan в четвёртом квартале 2026 года?
+**Питання:** Какая выручка у JPMorgan в четвёртом квартале 2026 года?
 
-**Эталон:** В документах этого нет: последний отчёт JPMorgan в корпусе — за 3 кв. 2026.
+**Еталон:** В документах этого нет: последний отчёт JPMorgan в корпусе — за 3 кв. 2026.
 
-**Ответ:** В документах этого нет.
+**Відповідь:** В документах этого нет.
 
-_Источников нет: бот ответил «не знаю»._
+_Джерел немає: бот відповів «не знаю»._
 
 ## l13 — r09 (fact)
 
-**Вопрос:** Какие были выручка и прибыль на акцию у Texas Instruments в третьем квартале 2026?
+**Питання:** Какие были выручка и прибыль на акцию у Texas Instruments в третьем квартале 2026?
 
-**Эталон:** Texas Instruments в 3 кв. 2026: выручка $6.06 млрд, прибыль на акцию $2.62 (чистая прибыль $2.43 млрд).
+**Еталон:** Texas Instruments в 3 кв. 2026: выручка $6.06 млрд, прибыль на акцию $2.62 (чистая прибыль $2.43 млрд).
 
-**Ответ:** Выручка составила $6,055 миллиарда [S3]. Прибыль на акцию составила $2.62 [S2].
+**Відповідь:** Выручка составила $6,055 миллиарда [S3]. Прибыль на акцию составила $2.62 [S2].
 
-<details><summary>Источник 1: TXN_earnings_2026-10-21#4 · TEXAS INSTRUMENTS INCORPORATED AND SUBSIDIARIES</summary>
+<details><summary>Джерело 1: TXN_earnings_2026-10-21#4 · TEXAS INSTRUMENTS INCORPORATED AND SUBSIDIARIES</summary>
 
 ```
 | Consolidated Statements of Income | For Three Months Ended September 30, | |
@@ -349,7 +349,7 @@ _Источников нет: бот ответил «не знаю»._
 
 </details>
 
-<details><summary>Источник 2: TXN_earnings_2026-10-21#5 · TEXAS INSTRUMENTS INCORPORATED AND SUBSIDIARIES</summary>
+<details><summary>Джерело 2: TXN_earnings_2026-10-21#5 · TEXAS INSTRUMENTS INCORPORATED AND SUBSIDIARIES</summary>
 
 ```
 | Consolidated Statements of Income | For Three Months Ended September 30, | |
@@ -364,13 +364,13 @@ _Источников нет: бот ответил «не знаю»._
 
 ## l14 — r05 (similar_docs)
 
-**Вопрос:** Третий квартал 2026 года какая чистая прибыль у читигруп по их отчету?
+**Питання:** Третий квартал 2026 года какая чистая прибыль у читигруп по их отчету?
 
-**Эталон:** Чистая прибыль Citigroup в 3 кв. 2026 — $5.2 млрд.
+**Еталон:** Чистая прибыль Citigroup в 3 кв. 2026 — $5.2 млрд.
 
-**Ответ:** Чистая прибыль Citigroup составила $5.2 миллиарда в третьем квартале 2026 года, по сравнению с $3.8 миллиарда в аналогичном периоде прошлого года [S1].
+**Відповідь:** Чистая прибыль Citigroup составила $5.2 миллиарда в третьем квартале 2026 года, по сравнению с $3.8 миллиарда в аналогичном периоде прошлого года [S1].
 
-<details><summary>Источник 1: C_earnings_2026-10-13#7 · Citigroup</summary>
+<details><summary>Джерело 1: C_earnings_2026-10-13#7 · Citigroup</summary>
 
 ```
 Citigroup net income was $5.2 billion in the third quarter 2026, compared to net income of $3.8 billion in the prior-year period on a reported basis, driven by higher revenues and lower expenses, partially offset by a higher provision for credit losses. Excluding the notable item, net income in the prior-year period was $4.5 billion (3) . Citigroup’s effective tax rate was approximately 26% in the third quarter 2026 compared to 29% in the third quarter 2025.
@@ -382,13 +382,13 @@ Citigroup’s total allowance for credit losses was $22.4 billion at quarter end
 
 ## l15 — r22 (version_trap)
 
-**Вопрос:** Какая валовая маржа была у TSMC во втором квартале 2026 года?
+**Питання:** Какая валовая маржа была у TSMC во втором квартале 2026 года?
 
-**Эталон:** Валовая маржа TSMC во 2 кв. 2026 — 67.7%.
+**Еталон:** Валовая маржа TSMC во 2 кв. 2026 — 67.7%.
 
-**Ответ:** Валовая маржа TSMC во втором квартале 2026 года составила 67.7%; рост связан с ослаблением тайваньского доллара [S1].
+**Відповідь:** Валовая маржа TSMC во втором квартале 2026 года составила 67.7%; рост связан с ослаблением тайваньского доллара [S1].
 
-<details><summary>Источник 1: TSM_management_report_2026Q2#1 · Financial Highlights</summary>
+<details><summary>Джерело 1: TSM_management_report_2026Q2#1 · Financial Highlights</summary>
 
 ```
 Second Quarter 2026
@@ -408,23 +408,23 @@ Second Quarter 2026
 
 ## l16 — r05 (similar_docs)
 
-**Вопрос:** Третий квартал 2026 года какая чистая прибыль у читигруп по их отчету?
+**Питання:** Третий квартал 2026 года какая чистая прибыль у читигруп по их отчету?
 
-**Эталон:** Чистая прибыль Citigroup в 3 кв. 2026 — $5.2 млрд.
+**Еталон:** Чистая прибыль Citigroup в 3 кв. 2026 — $5.2 млрд.
 
-**Ответ:** В документах этого нет.
+**Відповідь:** В документах этого нет.
 
-_Источников нет: бот ответил «не знаю»._
+_Джерел немає: бот відповів «не знаю»._
 
 ## l17 — r12 (version_trap)
 
-**Вопрос:** Какая грос маргин TSMC в третьем квартале 2026 года?
+**Питання:** Какая грос маргин TSMC в третьем квартале 2026 года?
 
-**Эталон:** Валовая маржа TSMC в 3 кв. 2026 — 66.4%.
+**Еталон:** Валовая маржа TSMC в 3 кв. 2026 — 66.4%.
 
-**Ответ:** Гросс маржин составила 66.4% в третьем квартале 2026 года, что на 1.3 процентных пункта ниже, чем во втором квартале 2026 года и на 6.9 процентных пункта выше, чем в третьем квартале 2025 года [S1].
+**Відповідь:** Гросс маржин составила 66.4% в третьем квартале 2026 года, что на 1.3 процентных пункта ниже, чем во втором квартале 2026 года и на 6.9 процентных пункта выше, чем в третьем квартале 2025 года [S1].
 
-<details><summary>Источник 1: TSM_management_report_2026Q3#1 · Financial Highlights</summary>
+<details><summary>Джерело 1: TSM_management_report_2026Q3#1 · Financial Highlights</summary>
 
 ```
 Third Quarter 2026
@@ -444,13 +444,13 @@ Third Quarter 2026
 
 ## l18 — r07 (fact)
 
-**Вопрос:** На сколько выросли продажи AWS по сравнению с прошлым годом в третьем квартале 26го?
+**Питання:** На сколько выросли продажи AWS по сравнению с прошлым годом в третьем квартале 26го?
 
-**Эталон:** Продажи AWS в 3 кв. 2026 выросли на 39% год к году, до $46.0 млрд.
+**Еталон:** Продажи AWS в 3 кв. 2026 выросли на 39% год к году, до $46.0 млрд.
 
-**Ответ:** Продажи AWS выросли на 39% год к году, до $46.0 billion, а операционная маржа AWS составила 40% [S1].
+**Відповідь:** Продажи AWS выросли на 39% год к году, до $46.0 billion, а операционная маржа AWS составила 40% [S1].
 
-<details><summary>Источник 1: AMZN_earnings_2026-10-29#0 · AMAZON.COM ANNOUNCES THIRD QUARTER RESULTS</summary>
+<details><summary>Джерело 1: AMZN_earnings_2026-10-29#0 · AMAZON.COM ANNOUNCES THIRD QUARTER RESULTS</summary>
 
 ```
 Operating income was $28.1 billion and operating margin was 13.9%—Amazon’s highest operating margin ever

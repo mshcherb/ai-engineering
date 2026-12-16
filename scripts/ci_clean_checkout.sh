@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# HW4 C7: the project from a clean checkout of a COMMITTED revision, the way a new user gets it (README "Запуск за
-# 10 хвилин"), without touching the running stack of this repo or its .env:
+# HW4 C7: the project from a clean checkout of a COMMITTED revision, the way a new user gets it (the quick start of
+# README.md), without touching the running stack of this repo or its .env:
 #   1. git clone of <ref> (default HEAD) into a temp dir; a dirty working tree is refused (--allow-dirty: test the
 #      committed sha anyway, with a warning: uncommitted changes are NOT part of the test);
 #   2. unit tests as CI runs them, in a fresh python:3.12-slim container: pip install -r requirements.txt and the

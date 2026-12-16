@@ -1,4 +1,4 @@
-"""HW4 B6 (plan §2.5 "Метрики", §2.3): Prometheus metrics at GET /metrics, shared by api and worker via Redis.
+"""HW4 B6 (plan §2.5 "Metrics", §2.3): Prometheus metrics at GET /metrics, shared by api and worker via Redis.
 
 Counters live in ae:m:c:{name}, histograms in ae:m:h:{name} (hashes, no TTL); the alert window of the model calls
 in ae:m:w:{name}:{epoch_min}; the requests in flight in a sorted set; the gauges are read at scrape time (ZCARD arq:queue, the budgets and
