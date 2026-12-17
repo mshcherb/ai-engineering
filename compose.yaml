@@ -3,7 +3,6 @@
 # Secrets come only from .env (optional; template .env.example), never from this file.
 
 x-app: &app
-  build: .
   image: ai-engineering-app
   working_dir: /workspace
   env_file:
@@ -58,6 +57,8 @@ services:
 
   api:
     <<: *app
+    # the only builder of the ai-engineering-app tag: two services building one tag race ("already exists")
+    build: .
     ports:
       - "127.0.0.1:8000:8000"
     healthcheck:
@@ -65,18 +66,22 @@ services:
       interval: 10s
       timeout: 5s
       retries: 3
-      # the first start downloads the embedding / reranker models into .models
-      start_period: 180s
+      # The first start downloads the embedding / reranker models into .models, and `up --wait` fails as soon as a
+      # service turns unhealthy. The checks run inside start_period too, so a fast start is not delayed by it.
+      start_period: 600s
 
   worker:
     <<: *app
+    # reuses the image the api service builds (one `up --build` builds it before any container is created); the
+    # tag is local only, so never ask a registry for it
+    pull_policy: never
     command: ["arq", "api.worker.WorkerSettings"]
     healthcheck:
       test: ["CMD", "arq", "api.worker.WorkerSettings", "--check"]
       interval: 30s
       timeout: 10s
       retries: 3
-      start_period: 180s
+      start_period: 600s          # as for the api: the models are downloaded on the first start
 
   # Local LLM server (course block 3), OpenAI-compatible API on :11434/v1. Only with --profile ollama.
   ollama:

@@ -36,11 +36,15 @@ FALLBACK_ON = RETRYABLE + (httpx.TransportError,)
 
 def call_status(e: BaseException) -> str:
     """The status of a failed model call attempt for ae_llm_responses_total (B6) and the alert (B7):
-    429 | 5xx | timeout | conn (provider failures) | error (anything else, e.g. a 400)."""
+    429 | 5xx | timeout | conn | 401 | 402 | 403 (provider failures; the last three: it refuses our key or account
+    until a person acts) | error (anything else, e.g. a 400: our own request). Only a label: what is retried or sent
+    to the backup run is decided by RETRYABLE / FALLBACK_ON."""
     import openai
     if isinstance(e, openai.RateLimitError):
         return "429"
     if isinstance(e, openai.APIStatusError):
+        if e.status_code in (401, 402, 403):
+            return str(e.status_code)
         return "5xx" if e.status_code >= 500 else "error"
     if isinstance(e, (openai.APITimeoutError, httpx.TimeoutException, TimeoutError)):
         return "timeout"

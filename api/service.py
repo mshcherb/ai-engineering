@@ -61,7 +61,7 @@ Metrics (3b B6, plan §2.5): the stages note what the request metrics need into 
 limit_rejected = rate | budget, answer_kind = obs.metrics.answer_kind); the document guardrail counts its hits
 (ae_guardrail_blocks_total{stage="document"}); the root (API middleware / worker) records and flushes them
 (obs.metrics.finish), then the alert is evaluated (B7).
-Output check (3b B3, plan §2.9 "Выход", §1.2): _turn runs guardrails.output.check on the final answer of every
+Output check (3b B3, plan §2.9 "Output", §1.2): _turn runs guardrails.output.check on the final answer of every
 turn that did not end in llm_error, BEFORE note_turn, the session save, the cache write and the response (JSON, job
 result, SSE tokens): the checked answer replaces the raw one in the trace and in the session history (what the
 model sees next turn); trace["warnings"] -> AskResponse.warnings; one `guardrail.output` span (status ok | flagged |

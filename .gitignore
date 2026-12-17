@@ -24,7 +24,7 @@ mlruns/
 .docker/
 /START.md
 
-# Локальные заметки: в git только notes/README.md
+# Local notes: only notes/README.md is tracked
 notes/**
 !notes/README.md
 

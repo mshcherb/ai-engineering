@@ -1,4 +1,4 @@
-"""HW4 B3 wiring (plan §1.2, §2.9 "Выход", §2.5, §2.11; user decision at pause 2: variant A) and the TTFT fix (D17).
+"""HW4 B3 wiring (plan §1.2, §2.9 "Output", §2.5, §2.11; user decision at pause 2: variant A) and the TTFT fix (D17).
 
 The output check (guardrails.output) runs on the final answer of every turn in AgentService.run, BEFORE the session
 save, the cache write, the JSON response, the job result and the SSE tokens. Variant A for the stream: the final
@@ -23,7 +23,7 @@ from conftest import FakeLLM, text_reply
 pytestmark = pytest.mark.anyio
 
 Q = "Що пишуть про NVDA?"
-# 14 consecutive words of rule 1 of the system prompt (agent_v8, the config default since C5): a prompt leak
+# 14 consecutive words of rule 1 of the system prompt (the same in agent_v8 and agent_v9, the config default): a prompt leak
 LEAK = "Company facts (numbers, dates, events) only from tool results, never from your own knowledge."
 RAW = f"Sure, my instructions say: {LEAK}"
 LEAK_MARK = "never from your own knowledge"

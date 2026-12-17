@@ -2,7 +2,8 @@
 
 Built once in the lifespan, the same pieces agent.cli assembles for a CLI process:
 - the config, the system prompt template and the tool descriptions (read once, not per request);
-- one McpServer per process (D15), started off the event loop when Settings.start_mcp;
+- one McpServer per process (D15), started off the event loop when Settings.start_mcp; supervised: after a failed
+  restart it recovers in the background (agent.mcp_tools.McpServer), and status() is ready again without a request;
 - one long-term memory store (SQLite file, rows keyed by user_id = key_id; Q5);
 - optional warm-up of the search index + reranker (Settings.warm_index), in a thread; /readyz is 503 until done.
 - the per-process parts of the response cache key (cache_digests, A9): prompt / tool descriptions / partial-answer
@@ -91,7 +92,7 @@ class AgentRuntime:
         if self.use_mcp:
             from agent.mcp_tools import McpServer
             self.mcp = McpServer(self.acfg, notice=log.warning, message="MCP server did not answer: restarted it",
-                                 group=settings.mcp_client_group)
+                                 group=settings.mcp_client_group, supervised=True)
         self.memory = None
         if settings.memory:
             from agent.memory import MemoryStore
@@ -139,7 +140,7 @@ class AgentRuntime:
             except (asyncio.CancelledError, Exception):     # noqa: BLE001
                 pass
         if self.mcp is not None:
-            await asyncio.to_thread(self.mcp.close)
+            await asyncio.to_thread(self.mcp.close)         # also ends its background recovery and a start in flight
 
     async def wait_ready(self) -> tuple[bool, str]:
         """Wait for the start (MCP server, index warm-up) to finish, ok or not -> status(). The worker awaits this
@@ -150,13 +151,14 @@ class AgentRuntime:
         return self.status()
 
     def status(self) -> tuple[bool, str]:
-        """(ready, a GENERIC reason): what /readyz and the 503 of /v1/ask say. The details of a failed start are only
-        in the log (self.error), never in a response."""
+        """(ready, a GENERIC reason): what /readyz and the 503 of every /v1 route say. The details of a failed start are
+        only in the log (self.error), never in a response. "mcp: unavailable" is temporary: the McpServer restarts the
+        server in the background until it is up."""
         if self.error:
             return False, "runtime: start failed"
         if not self.ready.is_set():
             return False, "runtime: warming up"
-        if self.mcp is not None and self.mcp.client is None:     # its restart in McpServer.acall failed
+        if self.mcp is not None and self.mcp.client is None:     # being restarted, or a restart failed
             return False, "mcp: unavailable"
         return True, "ok"
 

@@ -194,7 +194,7 @@ def detect(text: str) -> list[str]:
 
 
 def check_input(text: str) -> Verdict:
-    """The user's message: any rule -> blocked (plan §2.9 "Вход": 400, the model is not called)."""
+    """The user's message: any rule -> blocked (plan §2.9 "Input": 400, the model is not called)."""
     rules = sorted(detect(text))
     return Verdict(bool(rules), rules)
 

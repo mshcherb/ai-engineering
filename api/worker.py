@@ -13,7 +13,8 @@ Idempotent per job_id (review F12): before the turn the worker takes ae:job:{id}
 outcome there when the turn is over; a retry whose turn already ran returns that outcome (api.jobs.turn_key).
 
 startup(ctx) builds what an API process builds in its lifespan, once per worker process: the AgentRuntime (MCP
-server, index warm-up: waited for here, the worker takes no job before it is ready), the AgentService, ONE
+server, index warm-up: waited for here, the worker takes no job before it is ready; an MCP server that dies later is
+restarted as in the API, in the background too after a failed restart), the AgentService, ONE
 AsyncOpenAI client per provider behind an agent.llm.FallbackLLM (ctx["llm"]; None without a provider key -> every
 job fails model_unavailable; each job gets its own LLM_FAULTS counters: FallbackLLM.for_request) and a redis.asyncio text client (ctx["app_redis"], decode_responses=True, lazy) for sessions,
 limits and the cache; arq's own ctx["redis"] is the bytes ArqRedis pool.

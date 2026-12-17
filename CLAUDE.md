@@ -15,9 +15,12 @@ AI Engineering course project (robot_dreams): one product built in four homework
   faults, memory, feedback, CLI), `mcp_server/` (own read-only MCP server over HW1 opinions),
   `evals/agent/` (task set, runner, scorer), `tests/` (pytest). Report: `REPORT_hw3.md`.
 - **HW4 / course project** — API, guardrails, observability, cost (`api/`, `guardrails/`, `obs/`, `bench/`).
-  Report: `REPORT.md`; README sections for HW1–HW3 live in `docs/hw1..hw3.md`.
+  Report: `REPORT.md`; README sections for HW1–HW3 live in `docs/hw1..hw3.md`,
+  the API / cache / fallback / metrics / CI reference in `docs/reference.md`, the threat model and the full list of
+  limitations in `docs/limitations.md`. The README stays short (a 10-minute read): put details there.
 
-User-facing docs (README, reports) are in Ukrainian; code, comments and prompts are in English.
+User-facing docs (README, reports, `docs/`) are in Ukrainian; code, comments and prompts are in English. No Russian in
+either, except functional data: posts, eval questions and answers, regexes for Russian input, exact quotes of these.
 
 ## Running things
 

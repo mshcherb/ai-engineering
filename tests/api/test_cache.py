@@ -1,4 +1,4 @@
-"""HW4 A9 (plan §1.2, §2.2, §2.3; п.4-5, E6): the response cache of POST /v1/ask.
+"""HW4 A9 (plan §1.2, §2.2, §2.3; items 4-5, E6): the response cache of POST /v1/ask.
 
 Order in the request: auth -> schema -> [guardrails, 3b] -> rate -> budget -> CACHE -> session -> turn. A hit answers
 from Redis without calling the model and creates a NEW session from the cached snapshot (so follow-ups and the taint

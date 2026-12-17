@@ -1,10 +1,11 @@
-"""HW4 B6 (plan §2.5 "Метрики", §2.3): Prometheus metrics at GET /metrics, shared by api and worker via Redis.
+"""HW4 B6 (plan §2.5 "Metrics", §2.3): Prometheus metrics at GET /metrics, shared by api and worker via Redis.
 
 Counters live in ae:m:c:{name}, histograms in ae:m:h:{name} (hashes, no TTL); the alert window of the model calls
-in ae:m:w:{name}:{epoch_min}; ae:inflight; the gauges are read at scrape time (ZCARD arq:queue, the budgets and
+in ae:m:w:{name}:{epoch_min}; the requests in flight in a sorted set; the gauges are read at scrape time (ZCARD arq:queue, the budgets and
 rate windows of the keys). Every metric name starts with `ae_`; no label carries user text (key_id is a hash).
 The model is a fake (FakeLLM / the counting AsyncOpenAI of apifix); no network.
 """
+import asyncio
 import re
 import sys
 from pathlib import Path
@@ -217,6 +218,110 @@ async def test_worker_metrics_shared(settings, redis_fake):
     assert value(samples, "ae_requests_total", endpoint="job", status="ok") == 1
     assert value(samples, "ae_answers_total", kind="answer") == 1
     assert value(samples, "ae_tool_threads_busy", proc="worker") == 0
+
+
+class WaitingLLM(FakeLLM):
+    """One reply, given after .release is set; .called is set when the model call has started."""
+
+    def __init__(self):
+        super().__init__([text_reply("NVIDIA revenue grew.")])
+        self.called, self.release = asyncio.Event(), asyncio.Event()
+
+    async def achat(self, *args, **kwargs):
+        self.called.set()
+        await self.release.wait()
+        return await super().achat(*args, **kwargs)
+
+
+async def inflight(client) -> float:
+    return value((await scrape(client))[1], "ae_inflight_requests")
+
+
+async def killed_mid_request(settings, redis) -> None:
+    """An api process that dies (SIGKILL, OOM) during a request: the scope is entered, no `finally` ever reaches
+    Redis (simulated: from the kill on, the dying process's Redis client fails)."""
+    class Dying:
+        dead = False
+
+        def __getattr__(self, name):
+            if self.dead:
+                raise ConnectionError("this process is gone")
+            return getattr(redis, name)
+    llm, dying = WaitingLLM(), Dying()
+    async with running(make_app(settings, redis=dying, llm=llm)) as c:
+        task = asyncio.create_task(c.post("/v1/ask", json={"question": "NVDA?", "no_cache": True},
+                                          headers={"X-API-Key": API_KEY}))
+        await asyncio.wait_for(llm.called.wait(), 10)
+        assert await inflight(c) == 1                       # while it runs the request is counted
+        dying.dead = True
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+async def test_inflight_counts_running_requests(settings, redis_fake, auth):
+    llm = WaitingLLM()
+    async with running(make_app(settings, redis=redis_fake, llm=llm)) as c:
+        assert await inflight(c) == 0
+        task = asyncio.create_task(c.post("/v1/ask", json={"question": "NVDA?", "no_cache": True}, headers=auth))
+        await asyncio.wait_for(llm.called.wait(), 10)
+        assert await inflight(c) == 1
+        llm.release.set()
+        assert (await task).status_code == 200
+        assert await inflight(c) == 0
+
+
+async def test_inflight_recovers_at_startup_after_a_crash(settings, redis_fake):
+    await killed_mid_request(settings, redis_fake)
+    async with running(make_app(settings, redis=redis_fake, llm=FakeLLM([]))) as c:     # compose restarts the api
+        assert await inflight(c) == 0
+
+
+async def test_inflight_recovers_by_age_after_a_crash(settings, redis_fake, monkeypatch):
+    """Without a restart of the api (or with Redis down at that moment) the lost request ages out of the gauge."""
+    from obs import metrics
+    t = 1_796_682_615.0
+    monkeypatch.setattr(metrics, "now", lambda: t)
+    async with running(make_app(settings, redis=redis_fake, llm=FakeLLM([]))) as c:
+        await killed_mid_request(settings, redis_fake)
+        assert await inflight(c) == 1
+        longest = settings.cfg["agent"]["limits"]["max_seconds"]
+        monkeypatch.setattr(metrics, "now", lambda: t + longest + 10)
+        assert await inflight(c) == 1                       # a real request may still run
+        monkeypatch.setattr(metrics, "now", lambda: t + 600)
+        assert await inflight(c) == 0
+
+
+async def test_inflight_ignores_the_old_counter(settings, redis_fake, auth):
+    """ae:inflight was a string (INCR / DECR) and may live on in the persisted Redis: neither read nor a WRONGTYPE."""
+    await redis_fake.set("ae:inflight", "7")
+    llm = FakeLLM([text_reply("NVIDIA revenue grew.")])
+    async with running(make_app(settings, redis=redis_fake, llm=llm)) as c:
+        assert await inflight(c) == 0
+        r = await c.post("/v1/ask", json={"question": "NVDA?", "no_cache": True}, headers=auth)
+        assert r.status_code == 200, r.text
+        assert await inflight(c) == 0
+
+
+async def test_startup_without_redis(settings, auth, caplog):
+    """Redis down when the api starts: the cleanup is skipped with a warning, the process still starts."""
+    class Down:
+        def __getattr__(self, name):
+            async def refuse(*args, **kwargs):
+                raise ConnectionError("connection refused")
+            return refuse
+    async with running(make_app(settings, redis=Down(), llm=FakeLLM([]))) as c:
+        assert (await c.get("/healthz")).status_code == 200
+    assert any("redis" in r.getMessage() and r.levelname == "WARNING" for r in caplog.records)
+
+
+def test_inflight_max_age_exceeds_the_longest_request(settings):
+    from obs import metrics
+    age = metrics.inflight_max_age_s(settings)
+    limits, lock_s = settings.cfg["agent"]["limits"], settings.session.lock_ttl_ms / 1000
+    assert age > limits["max_seconds"] and age > lock_s
+    longer = settings.model_copy(update={"session": settings.session.model_copy(update={"lock_ttl_ms": 900_000})})
+    longer._cfg = settings.cfg
+    assert metrics.inflight_max_age_s(longer) > 900         # follows the config
 
 
 def test_label_values_sanitized():

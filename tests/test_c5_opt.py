@@ -416,24 +416,24 @@ def test_opt_compare_run_without_model_calls_costs_zero(tmp_path):
     out = oc.compare(tmp_path, ["opt_v7_a", "opt_v7_b"], ["opt_v8_a", "opt_v8_b"], hw2="pass", rescore=False)
     assert out["after"]["usd_real_missing"] == 1 and status(out, "cost") == "unknown"
 
-# ---------------------------------------------------------------- the v8 set as the default (C5 final)
+# ---------------------------------------------------------------- the default version set
 
-V8_SET = {"prompt_version": "agent_v8", "tools_version": "v7", "mcp_tools": "v3", "search_format": "compact"}
+DEFAULT_SET = {"prompt_version": "agent_v9", "tools_version": "v7", "mcp_tools": "v3", "search_format": "compact"}
 
 
-def test_config_defaults_are_the_v8_set():
-    """C5 accepted (user decision 2026-12-10): config agent.* defaults are the v8 set; the runner without flags,
+def test_config_defaults_are_the_accepted_set():
+    """Accepted by the user (C5 2026-12-10, agent_v9 2026-12-16): config agent.* defaults are agent_v9 + the v8 tools; the runner without flags,
     the CLI and the CI targets (no CI_SET, no version flags in the workflow) use it."""
     import evals.agent.run as run
     from rag.rewrite import load_config
     a = load_config()["agent"]
     assert (a["prompt_version"], a["tools_version"], a["mcp"]["tools_version"], a["search_format"]) == \
-        tuple(V8_SET.values())
+        tuple(DEFAULT_SET.values())
     got = run.resolve_config(load_config(), run.parse_args([]))
-    assert run.versions(got, True) == {"prompt": "agent_v8", "tools": "v7", "mcp_tools": "v3",
+    assert run.versions(got, True) == {"prompt": "agent_v9", "tools": "v7", "mcp_tools": "v3",
                                        "search_format": "compact"}
     mk = (ROOT / "Makefile").read_text(encoding="utf-8")
-    assert "\nCI_SET ?=\n" in mk                                             # empty: config = the v8 set
+    assert "\nCI_SET ?=\n" in mk                                             # empty: config = the default set
     wf = (ROOT / ".github" / "workflows" / "agent-evals.yml").read_text(encoding="utf-8")
     assert "--prompt" not in wf and "--tools" not in wf and "--search-format" not in wf
 

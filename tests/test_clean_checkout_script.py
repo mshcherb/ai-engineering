@@ -138,14 +138,13 @@ def test_makefile_target():
 
 # ---------------------------------------------------------------- exit codes with a fake docker / curl on PATH
 # The script runs for real (clone, .env, override, cleanup) against stubs: FAKE_FAIL names the step that fails
-# (pytest | build | up | readyz | none). Every failed step must end in exit 1 AFTER the cleanup ran.
+# (pytest | up | readyz | none). Every failed step must end in exit 1 AFTER the cleanup ran.
 
 FAKE_DOCKER = r"""#!/usr/bin/env bash
 { printf "docker %s" "$*" | tr "\n" " "; echo; } >> "$FAKE_LOG"   # one line per call
 case " $* " in
   *" run "*) echo "1 passed in 0.01s"; [ "$FAKE_FAIL" = pytest ] && exit 1; exit 0 ;;
-  *" build"*) [ "$FAKE_FAIL" = build ] && { echo "failed to solve" >&2; exit 1; }; exit 0 ;;
-  *" up "*) [ "$FAKE_FAIL" = up ] && exit 1; exit 0 ;;
+  *" up "*) [ "$FAKE_FAIL" = up ] && { echo "failed to solve" >&2; exit 1; }; exit 0 ;;
 esac
 exit 0
 """
@@ -185,7 +184,7 @@ def _run_faked(repo: Path, tmp_path: Path, fail: str) -> tuple[subprocess.Comple
 
 
 @needs_git
-@pytest.mark.parametrize("fail", ["pytest", "build", "up", "readyz"])
+@pytest.mark.parametrize("fail", ["pytest", "up", "readyz"])
 def test_failed_step_exits_1_after_cleanup(repo_with_env_example: Path, tmp_path: Path, fail: str):
     proc, calls = _run_faked(repo_with_env_example, tmp_path, fail)
     out = proc.stdout + proc.stderr
@@ -204,11 +203,11 @@ def test_all_steps_ok_exits_0(repo_with_env_example: Path, tmp_path: Path):
 
 
 @needs_git
-def test_image_is_built_once_then_up_without_build(repo_with_env_example: Path, tmp_path: Path):
-    """api and worker share one image tag: two parallel builds of it race ("already exists")."""
+def test_stack_is_started_with_the_readme_command(repo_with_env_example: Path, tmp_path: Path):
+    """The check runs the quick-start command of the README as is: no separate build that would hide a build race."""
+    command = "up -d --build --wait"
+    assert f"docker compose {command}" in (ROOT / "README.md").read_text(encoding="utf-8")
     _, calls = _run_faked(repo_with_env_example, tmp_path, "none")
-    builds = [c for c in calls.splitlines() if re.search(r"(?<![-\w])build\b", c) and " compose " in f" {c} "]
-    assert len(builds) == 1, calls
-    assert builds[0].rstrip().endswith("build api"), builds[0]
-    ups = [c for c in calls.splitlines() if " up " in f" {c} "]
-    assert ups and all("--no-build" in c for c in ups), ups
+    stack = [c.rstrip() for c in calls.splitlines() if " compose " in c]
+    assert [c for c in stack if " up " in c] and all(c.endswith(f" {command}") for c in stack if " up " in c), stack
+    assert not [c for c in stack if re.search(r"(?<!-)\bbuild\b", c)], stack

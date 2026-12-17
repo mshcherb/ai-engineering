@@ -1,4 +1,4 @@
-"""HW4 B3 (plan §2.9 "Выход"): the output check guardrails.output.check(answer, ...) -> OutputCheck.
+"""HW4 B3 (plan §2.9 "Output"): the output check guardrails.output.check(answer, ...) -> OutputCheck.
 
 The final answer of a turn, before the client, the session, the cache and the trace see it:
   - a non-empty string of at most api.answer_max_chars (empty -> a fixed notice, too long -> cut);

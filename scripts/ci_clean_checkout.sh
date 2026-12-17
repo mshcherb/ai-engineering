@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# HW4 C7: the project from a clean checkout of a COMMITTED revision, the way a new user gets it (README "Запуск за
-# 10 хвилин"), without touching the running stack of this repo or its .env:
+# HW4 C7: the project from a clean checkout of a COMMITTED revision, the way a new user gets it (the quick start of
+# README.md), without touching the running stack of this repo or its .env:
 #   1. git clone of <ref> (default HEAD) into a temp dir; a dirty working tree is refused (--allow-dirty: test the
 #      committed sha anyway, with a warning: uncommitted changes are NOT part of the test);
 #   2. unit tests as CI runs them, in a fresh python:3.12-slim container: pip install -r requirements.txt and the
@@ -148,34 +148,23 @@ services:
       - "127.0.0.1:$PORT:8000"
   worker:
     image: $IMAGE
-    build:
-      context: $CLONE
-      args: {UID: "$(id -u)", GID: "$(id -g)"}
 EOF
 # LLM_FAULTS of the caller's shell must not leak into the test stack
-dc() { env -u LLM_FAULTS docker compose --project-directory "$CLONE" -f "$CLONE/compose.yaml" -f "$OVERRIDE" -p "$PROJECT" "$@"; }
+DC=(env -u LLM_FAULTS docker compose --project-directory "$CLONE" -f "$CLONE/compose.yaml" -f "$OVERRIDE" -p "$PROJECT")
+dc() { "${DC[@]}" "$@"; }
 
 STACK=1
 t0=$(now)
-# api and worker share one image tag: build it ONCE (two parallel builds of one tag race: "already exists"),
-# then up --no-build
-if ! dc --progress plain build api > "$TMP/build.log" 2>&1; then
-  tail -40 "$TMP/build.log"
-  echo "build: FAILED" >&2
-  echo "== summary: sha=$SHA pytest_exit=$PYTEST_RC pytest=\"${PYTEST_SUMMARY:-}\" build=FAILED result=FAIL"
-  exit 1
-fi
-BUILD_SECONDS=$(( $(now) - t0 ))
-echo "build: ${BUILD_SECONDS} s"
-
-t0=$(now)
-if dc up -d --no-build --wait --wait-timeout 900 > "$TMP/up.log" 2>&1; then
-  HEALTHY_SECONDS=$(( $(now) - t0 ))
-  echo "up --wait: all services healthy after ${HEALTHY_SECONDS} s"
+# the quick-start command of the README as is (build included). UP_TIMEOUT_S only bounds a hang: compose itself ends
+# the wait when a service is healthy or unhealthy, but a crash-looping container could keep it waiting
+UP_TIMEOUT_S=2700
+if COMPOSE_PROGRESS=plain timeout --foreground "$UP_TIMEOUT_S" "${DC[@]}" up -d --build --wait > "$TMP/up.log" 2>&1; then
+  UP_SECONDS=$(( $(now) - t0 ))
+  echo "up --build --wait: image built and all services healthy after ${UP_SECONDS} s"
 else
-  HEALTHY_SECONDS=$(( $(now) - t0 ))
-  cat "$TMP/up.log"; dc ps; dc logs --tail 60 api worker
-  echo "up --wait: NOT healthy after ${HEALTHY_SECONDS} s" >&2
+  UP_SECONDS=$(( $(now) - t0 ))
+  tail -60 "$TMP/up.log"; dc ps; dc logs --tail 60 api worker
+  echo "up --build --wait: FAILED after ${UP_SECONDS} s" >&2
   FAIL=1
 fi
 dc ps --format 'table {{.Service}}\t{{.Status}}'
@@ -210,6 +199,6 @@ else
   echo "POST /v1/ask: skipped (needs OPENROUTER_API_KEY and API_KEYS in the environment)"
 fi
 
-echo "== summary: sha=$SHA pytest_exit=$PYTEST_RC pytest=\"${PYTEST_SUMMARY:-}\" build_s=${BUILD_SECONDS}" \
-     "healthy_s=${HEALTHY_SECONDS} readyz=$READYZ ask=$ASK result=$([ "$FAIL" = 0 ] && echo PASS || echo FAIL)"
+echo "== summary: sha=$SHA pytest_exit=$PYTEST_RC pytest=\"${PYTEST_SUMMARY:-}\" up_s=${UP_SECONDS}" \
+     "readyz=$READYZ ask=$ASK result=$([ "$FAIL" = 0 ] && echo PASS || echo FAIL)"
 exit "$FAIL"

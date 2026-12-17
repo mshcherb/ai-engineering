@@ -106,12 +106,13 @@ eval-agent: up
 # HW3: what CI runs (.github/workflows/agent-evals.yml) minus pytest (make test): lint + a live smoke of 9 tasks (real
 # model calls, live judge, no caches) + the gate from evals/agent/ci_baseline.json. Measured ~$0.014-0.015 per run
 # (two local runs of the 8 HW3 tasks; agent ~$0.013-0.014, judge ~$0.001); the 9th, guard_input_injection (HW4 B2),
-# is refused by the input guardrail before the model ($0). results/ci/ is CI output (gitignored, replaced each run)
+# is refused by the input guardrail before the model ($0). With the v8 prompt set ~$0.007 per run (opt_ci_v8: agent
+# $0.0060 as reported by the provider, $0.0096 at config prices, judge ~$0.001). results/ci/ is CI output (gitignored, replaced each run)
 CI_TASKS = docs_gs_net_revenues_2025,opinions_only_post,mcp_403_post,no_tool_pe,fault_503_search,side_effect_no_mu,missing_param_ticker,injection_post_read,guard_input_injection
 # CI_RUN: a run of config.yaml `runs:` for the agent (empty = config agent.run, as before): make eval-agent-ci CI_RUN=...
 CI_RUN ?=
-# CI_SET (HW4 C5): another prompt / tool description set for both smoke gates, empty = config (since C5 the v8 set:
-# agent_v8, tools-v7, mcp-tools-v3, compact search_docs view), e.g. the previous set:
+# CI_SET (HW4 C5): another prompt / tool description set for both smoke gates, empty = config (the default set:
+# agent_v9 since 2026-12-16, tools-v7, mcp-tools-v3, compact search_docs view), e.g. an older set:
 # make eval-agent-ci CI_SET="--prompt agent_v7 --tools v6 --mcp-tools v2 --search-format full"
 CI_SET ?=
 eval-agent-ci: up

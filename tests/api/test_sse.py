@@ -1,4 +1,4 @@
-"""HW4 A10 (plan §1.2, §2.1, §2.7, §2.11; п.1, D17): POST /v1/ask/stream, the SSE variant of POST /v1/ask.
+"""HW4 A10 (plan §1.2, §2.1, §2.7, §2.11; item 1, D17): POST /v1/ask/stream, the SSE variant of POST /v1/ask.
 
 Same body as /v1/ask (AskRequest). Everything that can refuse the request runs BEFORE the stream starts and is
 answered as plain ErrorBody JSON (content-type application/json): 401 key, 422 body (incl. max_question_chars),

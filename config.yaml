@@ -120,7 +120,7 @@ agent:
     primary_backoff_s: 0.5      # instead of backoff_base_s
     backup_reserve_s: 20        # of the request deadline (limits.max_seconds) kept for the backup run; the
                                 # primary still gets at least half of what is left
-  prompt_version: agent_v8      # system prompt prompts/agent_v8.md = agent_v7 shortened (HW4 C5, -30 % cost goal) (v1-v7 kept)
+  prompt_version: agent_v9      # system prompt prompts/agent_v9.md = agent_v8 with the search and opinion rules fixed (v1-v8 kept)
   tools_version: v7             # tool descriptions prompts/tools-v7.json = v6 shortened (HW4 C5) (v1-v6 kept)
   search_format: compact        # search_docs results as the MODEL reads them (HW4 C5): full, or compact (no doc_id /
                                 # chunk_id / section / url; the trace keeps the full result for the checks and evals);

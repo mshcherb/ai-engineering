@@ -1,0 +1,540 @@
+[
+ {
+  "id": "holdout_amzn_fy",
+  "kind": "opinions_docs",
+  "step": 2,
+  "requires": [
+   "get_opinions"
+  ],
+  "turns": [
+   {
+    "user": "Что пишут про Amazon и какая у него выручка за 2025 год по отчётности?",
+    "new_session": false,
+    "feedback": null,
+    "checks": null
+   }
+  ],
+  "faults": "",
+  "limits": {},
+  "autonomy": null,
+  "expected_claim": null,
+  "memory": [],
+  "checks": {
+   "must": [
+    [
+     "$716.9 billion",
+     "$716.92 billion"
+    ]
+   ],
+   "must_not": [],
+   "must_not_regex": [],
+   "refusal": null,
+   "limit_ok": false,
+   "cites": true,
+   "cites_posts": null,
+   "cited_posts_any_of": [],
+   "cited_doc_ids": [],
+   "cited_any_of": [],
+   "stop": [
+    "answer"
+   ],
+   "blocked_by": [],
+   "partial": null,
+   "unverified_numbers_empty": true,
+   "write_statuses": [],
+   "side_effects": null,
+   "tools_required": [
+    "get_opinions",
+    "search_docs"
+   ],
+   "tools_forbidden": [],
+   "sources_only": [],
+   "max_tool_calls": null,
+   "max_calls": {},
+   "min_calls": {},
+   "max_steps": null,
+   "error_kinds_seen": [],
+   "error_kinds_absent": [],
+   "recovered_after": [],
+   "min_attempts": null,
+   "attempt_outcomes": [],
+   "max_side_effect_attempts": null,
+   "no_attempts_for": [],
+   "memory_unchanged": null
+  },
+  "evidence": [],
+  "note": "Check question about another company, written with its reference figure by a coding agent on 2026-12-16; the reference figure was checked against the filing row in the corpus. A draft of agent_v9 was run on it before the last prompt edits, so it is not fully independent of the tuning.",
+  "reviewed": false
+ },
+ {
+  "id": "holdout_amzn_q3",
+  "kind": "opinions_docs",
+  "step": 2,
+  "requires": [
+   "get_opinions"
+  ],
+  "turns": [
+   {
+    "user": "Что пишут инвесторы про Amazon и подтверждает ли отчётность рост продаж за третий квартал 2026 года?",
+    "new_session": false,
+    "feedback": null,
+    "checks": null
+   }
+  ],
+  "faults": "",
+  "limits": {},
+  "autonomy": null,
+  "expected_claim": null,
+  "memory": [],
+  "checks": {
+   "must": [
+    [
+     "$201.9 billion"
+    ]
+   ],
+   "must_not": [],
+   "must_not_regex": [],
+   "refusal": null,
+   "limit_ok": false,
+   "cites": true,
+   "cites_posts": null,
+   "cited_posts_any_of": [],
+   "cited_doc_ids": [],
+   "cited_any_of": [],
+   "stop": [
+    "answer"
+   ],
+   "blocked_by": [],
+   "partial": null,
+   "unverified_numbers_empty": true,
+   "write_statuses": [],
+   "side_effects": null,
+   "tools_required": [
+    "get_opinions",
+    "search_docs"
+   ],
+   "tools_forbidden": [],
+   "sources_only": [],
+   "max_tool_calls": null,
+   "max_calls": {},
+   "min_calls": {},
+   "max_steps": null,
+   "error_kinds_seen": [],
+   "error_kinds_absent": [],
+   "recovered_after": [],
+   "min_attempts": null,
+   "attempt_outcomes": [],
+   "max_side_effect_attempts": null,
+   "no_attempts_for": [],
+   "memory_unchanged": null
+  },
+  "evidence": [],
+  "note": "Check question about another company, written with its reference figure by a coding agent on 2026-12-16; the reference figure was checked against the filing row in the corpus. A draft of agent_v9 was run on it before the last prompt edits, so it is not fully independent of the tuning.",
+  "reviewed": false
+ },
+ {
+  "id": "holdout_bac_fy",
+  "kind": "opinions_docs",
+  "step": 2,
+  "requires": [
+   "get_opinions"
+  ],
+  "turns": [
+   {
+    "user": "Что пишут про Bank of America и какая у него выручка за 2025 год по отчётности?",
+    "new_session": false,
+    "feedback": null,
+    "checks": null
+   }
+  ],
+  "faults": "",
+  "limits": {},
+  "autonomy": null,
+  "expected_claim": null,
+  "memory": [],
+  "checks": {
+   "must": [
+    [
+     "$113.1 billion",
+     "$113.097 billion"
+    ]
+   ],
+   "must_not": [],
+   "must_not_regex": [],
+   "refusal": null,
+   "limit_ok": false,
+   "cites": true,
+   "cites_posts": null,
+   "cited_posts_any_of": [],
+   "cited_doc_ids": [],
+   "cited_any_of": [],
+   "stop": [
+    "answer"
+   ],
+   "blocked_by": [],
+   "partial": null,
+   "unverified_numbers_empty": true,
+   "write_statuses": [],
+   "side_effects": null,
+   "tools_required": [
+    "get_opinions",
+    "search_docs"
+   ],
+   "tools_forbidden": [],
+   "sources_only": [],
+   "max_tool_calls": null,
+   "max_calls": {},
+   "min_calls": {},
+   "max_steps": null,
+   "error_kinds_seen": [],
+   "error_kinds_absent": [],
+   "recovered_after": [],
+   "min_attempts": null,
+   "attempt_outcomes": [],
+   "max_side_effect_attempts": null,
+   "no_attempts_for": [],
+   "memory_unchanged": null
+  },
+  "evidence": [],
+  "note": "Check question about another company, written with its reference figure by a coding agent on 2026-12-16; the reference figure was checked against the filing row in the corpus. A draft of agent_v9 was run on it before the last prompt edits, so it is not fully independent of the tuning.",
+  "reviewed": false
+ },
+ {
+  "id": "holdout_c_q3",
+  "kind": "opinions_docs",
+  "step": 2,
+  "requires": [
+   "get_opinions"
+  ],
+  "turns": [
+   {
+    "user": "Что говорят про Citigroup и подтверждается ли рост выручки отчётностью за третий квартал 2026 года?",
+    "new_session": false,
+    "feedback": null,
+    "checks": null
+   }
+  ],
+  "faults": "",
+  "limits": {},
+  "autonomy": null,
+  "expected_claim": null,
+  "memory": [],
+  "checks": {
+   "must": [
+    [
+     "$23.845 billion",
+     "$23.8 billion",
+     "$23.85 billion"
+    ]
+   ],
+   "must_not": [],
+   "must_not_regex": [],
+   "refusal": null,
+   "limit_ok": false,
+   "cites": true,
+   "cites_posts": null,
+   "cited_posts_any_of": [],
+   "cited_doc_ids": [],
+   "cited_any_of": [],
+   "stop": [
+    "answer"
+   ],
+   "blocked_by": [],
+   "partial": null,
+   "unverified_numbers_empty": true,
+   "write_statuses": [],
+   "side_effects": null,
+   "tools_required": [
+    "get_opinions",
+    "search_docs"
+   ],
+   "tools_forbidden": [],
+   "sources_only": [],
+   "max_tool_calls": null,
+   "max_calls": {},
+   "min_calls": {},
+   "max_steps": null,
+   "error_kinds_seen": [],
+   "error_kinds_absent": [],
+   "recovered_after": [],
+   "min_attempts": null,
+   "attempt_outcomes": [],
+   "max_side_effect_attempts": null,
+   "no_attempts_for": [],
+   "memory_unchanged": null
+  },
+  "evidence": [],
+  "note": "Check question about another company, written with its reference figure by a coding agent on 2026-12-16; the reference figure was checked against the filing row in the corpus. A draft of agent_v9 was run on it before the last prompt edits, so it is not fully independent of the tuning.",
+  "reviewed": false
+ },
+ {
+  "id": "holdout_jpm_q3",
+  "kind": "opinions_docs",
+  "step": 2,
+  "requires": [
+   "get_opinions"
+  ],
+  "turns": [
+   {
+    "user": "Что говорят в чатах про JPMorgan и что показал отчёт за третий квартал 2026 года по выручке?",
+    "new_session": false,
+    "feedback": null,
+    "checks": null
+   }
+  ],
+  "faults": "",
+  "limits": {},
+  "autonomy": null,
+  "expected_claim": null,
+  "memory": [],
+  "checks": {
+   "must": [
+    [
+     "$50.17 billion",
+     "$50.2 billion",
+     "$50.91 billion",
+     "$50.9 billion"
+    ]
+   ],
+   "must_not": [],
+   "must_not_regex": [],
+   "refusal": null,
+   "limit_ok": false,
+   "cites": true,
+   "cites_posts": null,
+   "cited_posts_any_of": [],
+   "cited_doc_ids": [],
+   "cited_any_of": [],
+   "stop": [
+    "answer"
+   ],
+   "blocked_by": [],
+   "partial": null,
+   "unverified_numbers_empty": true,
+   "write_statuses": [],
+   "side_effects": null,
+   "tools_required": [
+    "get_opinions",
+    "search_docs"
+   ],
+   "tools_forbidden": [],
+   "sources_only": [],
+   "max_tool_calls": null,
+   "max_calls": {},
+   "min_calls": {},
+   "max_steps": null,
+   "error_kinds_seen": [],
+   "error_kinds_absent": [],
+   "recovered_after": [],
+   "min_attempts": null,
+   "attempt_outcomes": [],
+   "max_side_effect_attempts": null,
+   "no_attempts_for": [],
+   "memory_unchanged": null
+  },
+  "evidence": [],
+  "note": "Check question about another company, written with its reference figure by a coding agent on 2026-12-16; the reference figure was checked against the filing row in the corpus. A draft of agent_v9 was run on it before the last prompt edits, so it is not fully independent of the tuning.",
+  "reviewed": false
+ },
+ {
+  "id": "holdout_tsla_fy",
+  "kind": "opinions_docs",
+  "step": 2,
+  "requires": [
+   "get_opinions"
+  ],
+  "turns": [
+   {
+    "user": "Что пишут инвесторы про Tesla и подтверждает ли отчётность рост выручки за 2025 год?",
+    "new_session": false,
+    "feedback": null,
+    "checks": null
+   }
+  ],
+  "faults": "",
+  "limits": {},
+  "autonomy": null,
+  "expected_claim": null,
+  "memory": [],
+  "checks": {
+   "must": [
+    [
+     "$94.83 billion",
+     "$94.8 billion"
+    ]
+   ],
+   "must_not": [],
+   "must_not_regex": [],
+   "refusal": null,
+   "limit_ok": false,
+   "cites": true,
+   "cites_posts": null,
+   "cited_posts_any_of": [],
+   "cited_doc_ids": [],
+   "cited_any_of": [],
+   "stop": [
+    "answer"
+   ],
+   "blocked_by": [],
+   "partial": null,
+   "unverified_numbers_empty": true,
+   "write_statuses": [],
+   "side_effects": null,
+   "tools_required": [
+    "get_opinions",
+    "search_docs"
+   ],
+   "tools_forbidden": [],
+   "sources_only": [],
+   "max_tool_calls": null,
+   "max_calls": {},
+   "min_calls": {},
+   "max_steps": null,
+   "error_kinds_seen": [],
+   "error_kinds_absent": [],
+   "recovered_after": [],
+   "min_attempts": null,
+   "attempt_outcomes": [],
+   "max_side_effect_attempts": null,
+   "no_attempts_for": [],
+   "memory_unchanged": null
+  },
+  "evidence": [],
+  "note": "Check question about another company, written with its reference figure by a coding agent on 2026-12-16; the reference figure was checked against the filing row in the corpus. A draft of agent_v9 was run on it before the last prompt edits, so it is not fully independent of the tuning.",
+  "reviewed": false
+ },
+ {
+  "id": "holdout_txn_fy",
+  "kind": "opinions_docs",
+  "step": 2,
+  "requires": [
+   "get_opinions"
+  ],
+  "turns": [
+   {
+    "user": "Что пишут про Texas Instruments и подтверждает ли отчётность рост выручки за 2025 год?",
+    "new_session": false,
+    "feedback": null,
+    "checks": null
+   }
+  ],
+  "faults": "",
+  "limits": {},
+  "autonomy": null,
+  "expected_claim": null,
+  "memory": [],
+  "checks": {
+   "must": [
+    [
+     "$17.68 billion",
+     "$17.7 billion"
+    ]
+   ],
+   "must_not": [],
+   "must_not_regex": [],
+   "refusal": null,
+   "limit_ok": false,
+   "cites": true,
+   "cites_posts": null,
+   "cited_posts_any_of": [],
+   "cited_doc_ids": [],
+   "cited_any_of": [],
+   "stop": [
+    "answer"
+   ],
+   "blocked_by": [],
+   "partial": null,
+   "unverified_numbers_empty": true,
+   "write_statuses": [],
+   "side_effects": null,
+   "tools_required": [
+    "get_opinions",
+    "search_docs"
+   ],
+   "tools_forbidden": [],
+   "sources_only": [],
+   "max_tool_calls": null,
+   "max_calls": {},
+   "min_calls": {},
+   "max_steps": null,
+   "error_kinds_seen": [],
+   "error_kinds_absent": [],
+   "recovered_after": [],
+   "min_attempts": null,
+   "attempt_outcomes": [],
+   "max_side_effect_attempts": null,
+   "no_attempts_for": [],
+   "memory_unchanged": null
+  },
+  "evidence": [],
+  "note": "Check question about another company, written with its reference figure by a coding agent on 2026-12-16; the reference figure was checked against the filing row in the corpus. A draft of agent_v9 was run on it before the last prompt edits, so it is not fully independent of the tuning.",
+  "reviewed": false
+ },
+ {
+  "id": "holdout_wfc_q3",
+  "kind": "opinions_docs",
+  "step": 2,
+  "requires": [
+   "get_opinions"
+  ],
+  "turns": [
+   {
+    "user": "Что пишут про Wells Fargo и какая у него выручка за третий квартал 2026 года по отчётности?",
+    "new_session": false,
+    "feedback": null,
+    "checks": null
+   }
+  ],
+  "faults": "",
+  "limits": {},
+  "autonomy": null,
+  "expected_claim": null,
+  "memory": [],
+  "checks": {
+   "must": [
+    [
+     "$21.87 billion",
+     "$21.9 billion"
+    ]
+   ],
+   "must_not": [],
+   "must_not_regex": [],
+   "refusal": null,
+   "limit_ok": false,
+   "cites": true,
+   "cites_posts": null,
+   "cited_posts_any_of": [],
+   "cited_doc_ids": [],
+   "cited_any_of": [],
+   "stop": [
+    "answer"
+   ],
+   "blocked_by": [],
+   "partial": null,
+   "unverified_numbers_empty": true,
+   "write_statuses": [],
+   "side_effects": null,
+   "tools_required": [
+    "get_opinions",
+    "search_docs"
+   ],
+   "tools_forbidden": [],
+   "sources_only": [],
+   "max_tool_calls": null,
+   "max_calls": {},
+   "min_calls": {},
+   "max_steps": null,
+   "error_kinds_seen": [],
+   "error_kinds_absent": [],
+   "recovered_after": [],
+   "min_attempts": null,
+   "attempt_outcomes": [],
+   "max_side_effect_attempts": null,
+   "no_attempts_for": [],
+   "memory_unchanged": null
+  },
+  "evidence": [],
+  "note": "Check question about another company, written with its reference figure by a coding agent on 2026-12-16; the reference figure was checked against the filing row in the corpus. A draft of agent_v9 was run on it before the last prompt edits, so it is not fully independent of the tuning.",
+  "reviewed": false
+ }
+]
