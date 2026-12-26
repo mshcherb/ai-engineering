@@ -171,4 +171,4 @@ Sources used: `obs/trace.py` (format, default path), `docs/reference.md` (line 1
 | NFR-01, NFR-02, NFR-03, NFR-04 | NFR-01, NFR-02, NFR-03, NFR-04 | manual, integration |
 
 ## Open questions
-None. No `[NEEDS CLARIFICATION]` marker is left.
+None. No open clarification markers are left.
