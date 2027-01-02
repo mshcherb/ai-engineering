@@ -1,5 +1,9 @@
 {
   "permissions": {
+    "allow": [
+      "Bash(git status:*)",
+      "Bash(git diff:*)"
+    ],
     "deny": [
       "Read(./.env)",
       "Read(./.env.*)",
@@ -27,13 +31,23 @@
       "mcp__7713e425-19a5-462c-a581-4225246eaf7e__slack_get_file_upload_url",
       "mcp__7713e425-19a5-462c-a581-4225246eaf7e__slack_complete_file_upload"
     ],
-    "allow": [
-      "Bash(git status:*)",
-      "Bash(git diff:*)"
-    ],
     "ask": [
       "Bash(git push:*)",
       "Bash(git stash drop:*)"
     ]
+  },
+  "enabledPlugins": {
+    "sdd-engineering@dev-digest-ai-marketplace": true,
+    "engineering-paved-path@dev-digest-ai-marketplace": true,
+    "research-tools@dev-digest-ai-marketplace": true,
+    "architecture-review@dev-digest-ai-marketplace": true
+  },
+  "extraKnownMarketplaces": {
+    "dev-digest-ai-marketplace": {
+      "source": {
+        "source": "github",
+        "repo": "mshcherb/dev-digest-ai-marketplace"
+      }
+    }
   }
 }
