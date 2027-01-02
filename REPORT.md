@@ -1,6 +1,6 @@
 # Звіт курсового проєкту: API, захист, спостережуваність, вартість
 
-Попередні звіти: [`REPORT_hw1.md`](REPORT_hw1.md) (витяг думок), [`REPORT_hw2.md`](REPORT_hw2.md) (RAG + evals), [`REPORT_hw3.md`](REPORT_hw3.md) (агент). Як влаштований і як запускається сервіс — [`README.md`](README.md).
+Попередні звіти: [`REPORT_hw1.md`](REPORT_hw1.md) (витяг думок), [`REPORT_hw2.md`](REPORT_hw2.md) (RAG + evals), [`REPORT_hw3.md`](REPORT_hw3.md) (агент). Як влаштований і як запускається сервіс — [`README.md`](README.uk.md).
 
 Усі числа нижче взято з файлів репозиторію: `bench/results/<tag>/summary.{json,md}`, `evals/agent/results/<tag>/summary.{json,md}`, `evals/agent/results/opt_compare/summary.{json,md}`, `evals/baseline.json`; поруч із числом — n, дата і тег прогону. Якщо число пораховане окремо (з сирих даних, які не комітяться, або за формулою), це сказано поруч. **Оцінки** (не виміри) позначено словом «оцінка» і наведено з формулою.
 
@@ -356,7 +356,7 @@
 level=ALERT rule=llm_provider_degraded run=gpt4o_mini_t0 window=5m calls=24 failed=24 ratio=1.00 threshold=0.20 min_calls=10 trace_id=9a99b3f01fae493cac99a208d36dd648 runbook="README.md, 'Runbook: llm_provider_degraded': ..."
 ```
 
-(24 виклики = 12 запитів × 2 спроби основної моделі.) Що робити — [`README.md`, «Runbook: llm_provider_degraded»](README.md#runbook-llm_provider_degraded).
+(24 виклики = 12 запитів × 2 спроби основної моделі.) Що робити — [`README.md`, «Runbook: llm_provider_degraded»](README.uk.md#runbook-llm_provider_degraded).
 
 ## 12. Відмовостійкість
 

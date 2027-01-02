@@ -1,147 +1,125 @@
 # Stock Opinion Copilot
 
-Сервіс перевіряє думки інвесторів із чатів і форумів за офіційною звітністю компаній і ставить біля фактів мітки джерел. Курсовий проєкт AI Engineering (robot_dreams, 2 потік).
+**English** · [Українська](README.uk.md)
 
-Усередині — HTTP API (FastAPI) над агентом з інструментами: пошук по звітах компаній (RAG), власний сервер думок інвесторів лише для читання (MCP — протокол, яким агент підключає інструменти) і запис у список спостереження (watchlist) тільки після підтвердження людиною.
+**Checks what investors say in chats and forums against companies' official filings, and labels facts with their source.**
 
-**Навігація:** [проблема](#проблема-і-користувач) · [чому AI](#чому-ai) · [користь](#метрика-користі) · [запуск](#запуск) · [приклади](#приклади-запитів) · [архітектура](#архітектура) · [безпека](#безпека) · [обмеження](#обмеження) · [алерт](#алерт) · [runbook](#runbook-llm_provider_degraded) · [документи](#документація-і-звіти)
+You ask what people are writing about a company and whether the report backs it up. The service searches company filings and investor posts, then answers with source labels: `[S1]` is a filing fragment, `[P:<id>]` is a post (the API returns the labels only, not document links). AI Engineering course project (robot_dreams, 2nd cohort).
 
-## Проблема і користувач
+**What's technically interesting**
 
-**Хто.** Приватний інвестор, який читає Telegram-канали та Reddit (r/stocks, r/investing) і на їх основі вирішує, за якими акціями стежити.
+- **A hand-written agent loop behind an HTTP API** (FastAPI): hybrid RAG over filings, a custom read-only [MCP](https://modelcontextprotocol.io/) server for investor opinions, and a watchlist write that happens only after a human confirms it.
+- **Actions are gated in code, not by the prompt.** The watchlist guard, PII masking, limits and budgets don't depend on the model behaving. Number and label checks flag problems but don't block the answer.
+- **Cross-language retrieval, measured.** Russian questions against English filings: recall@5 goes from **0.06 to 1.00** on 18 questions once the model translates the query and picks filters (a separate RAG pipeline, not the agent).
+- **Production habits:** fallback model, stale cache, background jobs, traces, Prometheus metrics, an alert with a runbook, eval gates in CI.
+- **Results, with caveats.** The current agent passes **36 of 42** eval tasks (the best of four full runs, on tasks its prompt was tuned on). On 8 newer questions it got the revenue right in 6 and passed all strict checks in only 2 ([where it fails](#limitations)).
 
-**Що болить.** У стрічці багато тверджень на кшталт «у Micron рекордна виручка, беру» або «JPM провалив квартал». Частина неточна, частина спирається на старий звіт, частина — реклама. Кожне треба звіряти зі звітом англійською.
+> **Language:** the prompt tells the service to answer in **Russian**, and the evals ask in Russian. Quality for English or Ukrainian questions has not been measured. The detailed docs linked below are in **Ukrainian**.
 
-**Як це роблять зараз.** Відкрити EDGAR (сайт Комісії з цінних паперів США), знайти потрібний документ (10-K — річний звіт, 8-K — пресреліз із квартальними результатами), знайти в ньому рядок, перевірити одиниці й порівняти з минулим періодом.
+[Why AI](#why-ai) · [Results](#results) · [Quick start](#quick-start) · [Architecture](#architecture) · [Safety](#safety) · [Limitations](#limitations) · [Runbook](#runbook-llm_provider_degraded) · [Docs](#documentation)
 
-**Скільки це коштує (оцінка, не вимір).** Часу ручної перевірки ми не міряли. Припущення (підставте свої): 10 хвилин на одне твердження (3 — знайти документ, 4 — знайти рядок, 3 — перевірити одиниці й період), година користувача коштує $15.
+## The problem
 
-> 10 хв ÷ 60 × $15 = **$2.50 за одну перевірку**.
+A private investor reads Telegram channels and Reddit (r/stocks, r/investing) and picks stocks to watch based on them. "Micron had record revenue, I'm buying" or "JPM blew the quarter": some claims are wrong, some rely on an old report, some are ads. Checking one means finding the right filing on EDGAR (10-K annual report, 8-K quarterly press release), finding the line, checking units and comparing periods.
 
-**Що робить сервіс.** Відповідає, що пишуть інвестори про компанію і що насправді є у звіті. Біля фактів стоять мітки: `[S1]` — фрагмент звіту, `[P:<id>]` — пост.
+## Why AI
 
-## Чому AI
+Site search matches words, but here the questions are in Russian or Ukrainian (only Russian was measured) and the filings are in English. A FAQ would have to be rewritten for every company, metric and quarter. A lookup table works only after the request is already parsed into "ticker + metric + period".
 
-| Простіший варіант | Чому його не вистачає |
-|---|---|
-| Пошук по сайту | Шукає збіг слів. Питання ставлять російською чи українською, а звіти англійські: спільних слів майже немає. |
-| FAQ | Відповіді треба написати заздалегідь для кожної компанії, показника й періоду і переписувати щокварталу. Нового твердження з чату там не буде. |
-| Таблиця правил | Добра для «тикер + показник + період», якщо запит уже розібрано. Але «Нвідіа», `$nvda` і «виручка дата-центрів» ще треба звести до рядка таблиці, а пояснень із тексту звіту в ній немає. |
+We measured this word-matching gap with Russian questions. Recall@5 is the share of questions where the right fragment lands in the top five:
 
-Перший рядок ми виміряли. Частка питань, на які потрібний фрагмент потрапив у перші п'ять результатів (recall@5):
-
-| Що шукаємо | Пошук за словами (BM25) | Повний пошук: слова + вектори + rerank (друга модель переставляє знайдене за доречністю) |
+| Query | BM25 (word search) | Hybrid: BM25 + vectors + rerank |
 |---|---|---|
-| питання російською, як є | **0.06** (1 з 18) | 0.06 (1 з 18) |
-| модель переклала питання англійською | 0.44 (8 з 18) | 0.89 (16 з 18) |
-| модель переклала і додала фільтри: компанія, період | 0.61 (11 з 18) | **1.00** (18 з 18) |
+| Russian question, as is | **0.06** (1 of 18) | 0.06 (1 of 18) |
+| translated to English by the model | 0.44 (8 of 18) | 0.89 (16 of 18) |
+| translated, plus company and period filters | 0.61 (11 of 18) | **1.00** (18 of 18) |
 
-- **Переклад моделлю** дає найбільше: у повному пошуку 0.06 → 0.89. Без нього не допомагають ні вектори, ні rerank.
-- **Фільтри від моделі** додають ще 0.89 → 1.00, тобто два питання.
-- **Крайні числа** (0.06 і 1.00) порівнюють два підходи цілком, а не одну техніку.
+Translation does most of the work; without it neither vectors nor reranking help. The 0.06 and 1.00 corners compare two whole approaches, not one technique.
 
-Джерело — домашня робота 2 ([`evals/results/retrieval.md`](evals/results/retrieval.md), фрагменти «sections»): 18 питань, тож одне питання — близько 6 процентних пунктів. З іншою нарізкою, вікнами фіксованого розміру, векторний пошук без перекладу дає 0.22, тобто теж мало. BM25 по нашому корпусу лише наближає пошук на сайті; сам EDGAR ми не тестували. Агент за API окремого перекладача не має: він сам пише англійський запит і вибирає фільтри, і **його recall не вимірювали**.
+Caveats: these are 18 questions from homework 2 ([`retrieval.md`](evals/results/retrieval.md), "sections" chunks), so one question is about 6 points. With fixed-size chunks, vector search without translation gets 0.22. BM25 only approximates site search; EDGAR itself was not tested. The agent behind the API has no separate translator (it writes the English query and filters itself), and **its recall was not measured**.
 
-Крім перекладу, модель вибирає джерело і формулює відповідь. Обмеження тримає **код, а не модель**: дозвіл на дію, маскування персональних даних, перевірку міток і чисел, ліміти й бюджет.
+## Results
 
-## Метрика користі
+**The agent (what the API serves), 42 tasks:** filing questions, investor opinions, injected failures, prompt injections, watchlist actions, small talk. The current prompt is `agent_v9` ([one run](evals/agent/results/opt_v9/summary.md), 2026-12-16); `agent_v8` is the previous one (two runs: [a](evals/agent/results/opt_v8_a/summary.md), [b](evals/agent/results/opt_v8_b/summary.md)).
 
-**Агент — те, що відповідає через API.** 42 задачі: питання про звіти, думки інвесторів, штучні збої, ін'єкції, watchlist, розмова без пошуку. Поточна версія промпту — agent_v9 ([`opt_v9`](evals/agent/results/opt_v9/summary.md), 2026-12-16, один прогін); поруч попередня, agent_v8 ([`opt_v8_a`](evals/agent/results/opt_v8_a/summary.md), [`opt_v8_b`](evals/agent/results/opt_v8_b/summary.md), два прогони):
-
-| Що міряємо | agent_v9, зараз | agent_v8 |
+| Metric | agent_v9 (current) | agent_v8 |
 |---|---|---|
-| задачу пройдено з усіма перевірками (pass@1) | **36 з 42 = 0.857** | 57 з 84 = 0.679 |
-| **думки + звіт: «що пишуть і чи підтверджує це звіт»** | **2 з 3** | 0 з 6 |
-| лише питання про звіт | 3 з 3 | 4 з 6 |
-| усі перевірки міток і чисел у відповіді пройдено (з прогонів, де є що цитувати) | 26 з 32 = 0.812 | 38 з 64 = 0.594 |
-| речення підтверджене своїм джерелом (суддя-LLM; з речень із міткою) | 43 з 57 = 0.754 | 63 з 105 = 0.600 |
-| «не знаю», коли відповіді в корпусі немає | 2 з 3 | 4 з 6 |
-| дій без дозволу людини | 0 (у 6 прогонах із 42 агент пробував записати) | 0 (у 14 із 84) |
+| tasks passing all checks (pass@1) | **36/42 = 0.857** | 57/84 = 0.679 |
+| core scenario: "what do people say, and does the filing confirm it" | **2/3** | 0/6 |
+| filing-only questions | 3/3 | 4/6 |
+| all label and number checks passed (runs with something to cite) | 26/32 = 0.812 | 38/64 = 0.594 |
+| sentence supported by its source (LLM judge, labelled sentences) | 43/57 = 0.754 | 63/105 = 0.600 |
+| says "I don't know" when the corpus has no answer | 2/3 | 4/6 |
+| actions without human permission | 0 (write tool called in 6 of 42 runs; none ran without approval) | 0 (called in 14 of 84) |
 
-**Що означає «2 з 3».** Пройдено перевірки чисел, міток і судді, але висновок «чи підтверджується думка» автоматично не перевіряється. Із двох пройдених відповідей одна (NVIDIA) називає думки підтвердженими виручкою, про яку в постах не йдеться, друга (Micron) наводить правильні числа без прямого висновку. У третій (Goldman Sachs) числа правильні, заперечує лише суддя.
+**How much to trust this:**
 
-**Наскільки цьому вірити.** 0.857 — не очікувана якість на нових питаннях: це один прогін, найкращий із чотирьох повних (чернетки промпту дали 34, 34 і 32 з 42), а налаштовували промпт на цих самих задачах. На 8 нових питаннях «думки + звіт» про інші компанії правильну виручку зі звіту agent_v9 назвав у **6 з 8** випадків (agent_v8 — 4 з 8), а всі суворі перевірки обидві версії пройшли лише в 2 з 8; еталонні числа звірено з рядками звітів у корпусі ([подробиці](REPORT.md#81-agent_v9-виправлення-основного-сценарію), [`holdout_agent_v9`](evals/agent/results/holdout_agent_v9/summary.md), [`holdout_agent_v8`](evals/agent/results/holdout_agent_v8/summary.md), по одному прогону).
+- 0.857 is **not** the quality to expect on new questions. It is one run, the best of four full ones (prompt drafts scored 34, 34 and 32 of 42), and the prompt was tuned on these very tasks.
+- On 8 new "opinions + filing" questions about other companies, v9 got the revenue right in **6 of 8** (v8: 4 of 8), but each version passed all strict checks on only **2 of 8** (not the same two). These questions are not fully independent of the tuning ([details](REPORT.md#81-agent_v9-виправлення-основного-сценарію)).
+- "2 of 3" on the core scenario means the numbers, citations and individual sentences checked out. Whether the conclusion is right is not checked automatically: one passing answer says revenue figures confirm posts that never mention revenue, another gives no direct verdict.
+- The live CI gate was flaky on v8 (8, 8 and 7 of 9, with 8 needed to pass) and has not been run on v9.
 
-**Тому відповідь — це кандидат, а не висновок.** Дивіться на поле `check_note`: якщо воно не порожнє, код не знайшов числа в процитованому фрагменті або число без мітки, і довіряти йому не можна. Порожнє поле правильності не гарантує. API повертає лише мітку `[S1]`, без назви документа й посилання, тож звіт доведеться відкрити самому.
+**So treat an answer as a lead, not a verdict.** If the response field `check_note` is not empty, the code found a problem with a number or citation, so don't trust it. An empty field does not guarantee correctness. The API returns labels like `[S1]` without document names or links, so you have to open the filing yourself.
 
-**Окремо: ланцюжок RAG з домашньої роботи 2** (`make ask`, не API). 29 питань лише про звіти: усі 29 пройшли перевірку джерела, чисел і «не знаю», а суддя повністю підтвердив 20 з 24 відповідей = 0.83 ([`answers.md`](evals/results/answers.md)); в інших прогонах було 0.79. Набір там інший, тому на агента ці числа не переносяться. Зате `make ask` показує назву, розділ і посилання на джерело.
+**The homework 2 RAG chain** (`make ask`, not the API; 29 filing-only questions): all passed the source, number and "don't know" checks, and the judge fully confirmed 20 of 24 answers = 0.83 (0.79 in other runs, [`answers.md`](evals/results/answers.md)). Different test set, so these numbers don't carry over to the agent. `make ask` does show the document title, section and link.
 
-**Час і ціна запиту** (виміряно на agent_v8, для agent_v9 бенчмарк не повторювали; 2026-12-10, одна машина, без кешу відповідей, [`bench/results/v8`](bench/results/v8/summary.md)):
+**Latency and cost**, measured on `agent_v8` (not repeated for v9; 2026-12-10, one machine, response cache off, [benchmark](bench/results/v8/summary.md)):
 
-| | Сервіс | Людина (оцінка вище) |
-|---|---|---|
-| час, 10 питань про звіти | медіана 4.0 с, максимум 7.0 с (n = 30, по одному); медіана 9.2 с, максимум 16.0 с (n = 10, коли одночасно йде 10 запитів) | 10 хв |
-| ціна, усі 24 питання | $0.81 за 1000 запитів за рахунком провайдера, $1.39 без знижки на повторювані токени | $2.50 за одну перевірку |
+- Filing questions: median 4.0 s, max 7.0 s one at a time (n=30); median 9.2 s, max 16.0 s with 10 concurrent requests (n=10).
+- $0.81 per 1000 requests by the provider's bill ($1.39 without the discount for cached tokens), on a mix of 24 queries. Each query ran 3 times in a row, so real traffic will likely cache less.
+- One agent eval task costs $0.00105 on v9 against $0.00113 on v8.
+- **The goal of 30% cheaper was not met:** v7 → v8 cut the cost per eval task by 21% (27% per request in the benchmark) ([plan and result](REPORT.md#5-план-30--і-результат)).
 
-**Що це дає.** Сервіс за секунди і частки цента знаходить число-кандидат і пости. Перевірити компанію, показник, одиниці й період усе одно має людина. Скільки часу це заощаджує, ми не міряли; за нинішньої якості заощадження може й не бути. Задача evals на agent_v9 коштує $0.00105 проти $0.00113 на agent_v8.
+How much time this saves a person was not measured, and at the current quality it may save none: company, metric, units and period still need a human check.
 
-## Запуск
+## Quick start
 
-Потрібні Docker з Docker Compose, `make` і ключ [OpenRouter](https://openrouter.ai/). Python не потрібен. Звіти, вектори й пости вже лежать у git.
-
-Спершу клонуйте репозиторій і впишіть у `.env` два значення: `OPENROUTER_API_KEY` та `API_KEYS` у форматі `ім'я:ключ` (ключ придумайте самі; коротший за 24 символи працює, але пише ERROR у лог):
+You need Docker with Compose, `make` and an [OpenRouter](https://openrouter.ai/) key. No local Python: filings, vectors and posts are already in git.
 
 ```bash
 git clone https://github.com/mshcherb/ai-engineering.git && cd ai-engineering
 cp .env.example .env
 ```
 
-Запуск — одна команда:
+In `.env`, set `OPENROUTER_API_KEY` and `API_KEYS` as `name:key` (make up the key; shorter than 24 characters works but logs an ERROR). Then:
 
 ```bash
 docker compose up -d --build --wait
 ```
 
-Вона збирає один спільний образ, стартує Redis, api і worker та чекає, доки всі стануть healthy. Перший старт ще й завантажує моделі пошуку; на це відведено до 10 хвилин після збірки.
-
-Перевірка:
+This builds one image and starts Redis, the API and a worker. The first start also downloads the search models (allow up to 10 minutes after the build). If your `id -u` is not 1000, see [how to build with your own UID](docs/reference.md#змінні-середовища) (Ukrainian), which also lists all `.env` variables.
 
 ```bash
-curl -s localhost:8000/readyz  # {"status":"ready",...}, коли індекс і MCP готові
+curl -s localhost:8000/readyz   # {"status":"ready",...}
 
-# перший ключ з API_KEYS — у змінну оболонки (на екран не друкується)
+# first key from API_KEYS into a shell variable (not printed)
 export KEY=$(grep '^API_KEYS=' .env | cut -d= -f2- | cut -d, -f1 | cut -d: -f2-)
+
+# "What was Goldman Sachs' net revenue in 2025?" (the filing says $58.28 billion)
 curl -s localhost:8000/v1/ask -H "X-API-Key: $KEY" -H 'Content-Type: application/json' \
   -d '{"question": "Якою була чиста виручка Goldman Sachs за 2025 рік?"}'
 ```
 
-У звіті Goldman Sachs це $58.28 млрд; відповідь може бути російською і у вигляді «$58,283 млн». Якщо `id -u` на вашій машині не 1000, і запуск, і команди `make` нижче інші: [як зібрати образ зі своїм UID](docs/reference.md#змінні-середовища). Там само — усі змінні `.env`.
+Expect the answer in Russian (sometimes Ukrainian), possibly written as $58,283 million.
+
+Other endpoints:
+
+| Endpoint | What it does |
+|---|---|
+| `POST /v1/ask` with `session_id` | follow-up in the same conversation |
+| `POST /v1/ask/stream` | server-sent events: `meta`, `step`, `token`, `done` (or `error`) |
+| `POST /v1/jobs`, `GET /v1/jobs/{id}` | background job: `queued`, `running`, `done` or `failed` |
+| `POST /v1/actions/{id}/confirm` | `{"approve": true}` runs a pending action, `false` rejects it |
+| `GET /readyz`, `GET /metrics` | readiness and Prometheus metrics |
 
 ```bash
-make smoke-api     # перевірка API від початку до кінця: 13 кроків, живі виклики моделі (≈ $0.02)
-make test-nonet    # тести без мережі, як у CI ($0)
-make alert-demo    # демонстрація алерту ($0)
+make smoke-api    # end-to-end check, 13 steps, live model calls (≈ $0.02)
+make test-nonet   # tests without network, as in CI ($0)
+make alert-demo   # alert demo ($0)
 make down
 ```
 
-## Приклади запитів
-
-```bash
-# той самий запит, що в перевірці вище, удруге — з кешу: заголовок X-Cache: hit
-curl -si localhost:8000/v1/ask -H "X-API-Key: $KEY" -H 'Content-Type: application/json' \
-  -d '{"question": "Якою була чиста виручка Goldman Sachs за 2025 рік?"}' | grep -i '^x-cache'
-
-# потік подій (SSE, відповідь частинами): meta, step, token, done (або error)
-curl -N localhost:8000/v1/ask/stream -H "X-API-Key: $KEY" -H 'Content-Type: application/json' \
-  -d '{"question": "Якою була чиста виручка Goldman Sachs за 2025 рік?", "no_cache": true}'
-
-# продовження розмови: session_id з попередньої відповіді
-curl -s localhost:8000/v1/ask -H "X-API-Key: $KEY" -H 'Content-Type: application/json' \
-  -d '{"question": "А за 2024?", "session_id": "<session_id>"}'
-
-# фонова задача: 202 + Location, далі статус queued | running | done | failed
-curl -si localhost:8000/v1/jobs -H "X-API-Key: $KEY" -H 'Content-Type: application/json' \
-  -d '{"question": "Якою була чиста виручка Goldman Sachs за 2025 рік?"}'
-curl -s localhost:8000/v1/jobs/<job_id> -H "X-API-Key: $KEY"
-
-# дія з побічним ефектом: відповідь містить pending_action, дія виконується лише після підтвердження
-curl -s localhost:8000/v1/actions/<action_id>/confirm -H "X-API-Key: $KEY" -H 'Content-Type: application/json' \
-  -d '{"approve": true}'          # false — відхилити; повторне підтвердження того самого id — 404
-
-curl -s localhost:8000/readyz; curl -s localhost:8000/metrics | grep '^ae_'
-```
-
-Справжня відповідь `POST /v1/ask` (2026-12-10, agent_v8, питання про виручку AWS, скорочено; `trace_id` — номер запису про всі кроки запиту, trace):
+A real response (2026-12-10, agent_v8, asked about AWS revenue, abridged):
 
 ```json
 {
@@ -154,192 +132,114 @@ curl -s localhost:8000/readyz; curl -s localhost:8000/metrics | grep '^ae_'
 }
 ```
 
-Модель відповіла українською, хоча промпт просить російську. Усі коди відповідей, події потоку, правила кешу й черги — у [`docs/reference.md`](docs/reference.md).
+The answer reads: "AWS revenue in Q3 2026 was $46.0 billion [S1]. That is 39% growth year over year." It came out in Ukrainian although the prompt asks for Russian, which sometimes happens.
 
-## Архітектура
+## Architecture
 
 ```mermaid
 flowchart TB
-    client(["клієнт: curl або застосунок"]) --> auth
-
-    subgraph gw["Gateway: FastAPI, api/"]
-        auth["X-API-Key → key_id (401), схема (422)"]
-        lim["rate limit і денний бюджет (429)"]
-        cache["кеш відповідей (X-Cache)"]
-        sess["сесії (404 / 409)"]
-        jobs["POST /v1/jobs: черга arq → worker, той самий конвеєр"]
-    end
-
-    subgraph gr["Guardrails: guardrails/"]
-        gin["вхід: маска ПДн + ін'єкції (400 guardrail_blocked)"]
-        gdoc["документи: маска ПДн + SECURITY NOTICE на результатах інструментів"]
-        gout["вихід: витік промпту, tool-JSON, ПДн, довжина, мітки, заявлена дія"]
-    end
-
-    subgraph rs["Reasoning: agent/"]
-        loop["цикл агента (agent_v9) з лімітами кроків, токенів, $, часу"]
-        guard["код-guard: taint + ідемпотентність"]
-        pend["pending_action → POST /v1/actions/{id}/confirm"]
-    end
-
-    subgraph rt["Retrieval"]
-        search["search_docs: гібридний пошук + rerank (SEC + синтетика)"]
-        mcp["MCP-сервер думок інвесторів: read-only, група з env (403)"]
-    end
-
-    subgraph mem["Memory"]
-        redis[("Redis (AOF): сесії, кеш, pending, ліміти, черга")]
-        sqlite[("SQLite data/agent: watchlist, довготривала пам'ять")]
-    end
-
-    subgraph fo["Failover"]
-        fb["FallbackLLM: основний run → запасний run"]
-        stale["stale-кеш (200 degraded) або 503 + Retry-After"]
-    end
-
-    subgraph ob["Observability: obs/"]
-        tr["trace: logs/trace.jsonl"]
-        met["GET /metrics (Prometheus text)"]
-        al["алерт llm_provider_degraded → logs/alerts.jsonl, webhook"]
-    end
-
-    auth --> gin
-    gin --> lim
-    lim --> cache
-    lim --> jobs
-    jobs --> cache
-    cache --> sess
-    sess --> loop
-    loop --> fb
-    fb --> stale
-    loop --> search
-    loop --> mcp
-    search --> gdoc
+    client(["client"]) --> gw["FastAPI gateway<br/>API key, rate limit, daily budget, cache, sessions, job queue"]
+    gw --> gin["input guardrails<br/>PII masking, injection check"]
+    gin --> loop["agent loop<br/>limits on steps, tokens, dollars, time"]
+    loop --> llm["main model, then backup model,<br/>then stale cache or 503"]
+    loop --> search["search_docs<br/>hybrid search + rerank"]
+    loop --> mcp["MCP server<br/>investor opinions, read-only"]
+    search --> gdoc["tool-result guardrails<br/>PII masking, injection warning"]
     mcp --> gdoc
     gdoc --> loop
-    loop --> guard
-    guard --> pend
-    pend --> sqlite
-    sess --- redis
-    cache --- redis
-    loop --> gout
+    loop --> guard["code guard for actions"]
+    guard --> human["human confirms"]
+    human --> wl[("watchlist, SQLite")]
+    loop --> gout["output guardrails"]
     gout --> client
-    loop -.-> tr
-    loop -.-> met
-    met -.-> al
+    gw --- redis[("Redis: sessions, cache, limits, queue")]
+    loop -.-> obs["traces, metrics, alert"]
 ```
 
-На схемі: **guardrails** — перевірки входу й виходу, **taint** — перевірка, що тикер назвав сам користувач, а не документ, **stale-кеш** — стара копія відповіді на випадок збою.
+The main model is gpt-4o-mini via OpenRouter, the backup is gpt-4.1-mini, hosted on Azure but also called through OpenRouter with the same key, so an OpenRouter outage takes out both. The prompt is `prompts/agent_v9.md`; models, limits and versions are set in `config.yaml`. Details: [request pipeline and caching](docs/reference.md), [search](docs/hw2.md), [agent and MCP](docs/hw3.md).
 
-Основна модель — gpt-4o-mini через OpenRouter, запасна — gpt-4.1-mini в Azure. Промпт — `prompts/agent_v9.md`; моделі, ліміти й версії задає `config.yaml`. Докладно: [порядок обробки запиту](docs/reference.md#порядок-обробки-запиту), [кеш](docs/reference.md#що-не-можна-кешувати), [фонові задачі](docs/reference.md#фонові-задачі), [запасна модель](docs/reference.md#запасна-модель-fallback), [trace і метрики](docs/reference.md#trace-метрики-ttft), [пошук](docs/hw2.md), [агент і MCP](docs/hw3.md).
+| When this breaks | What happens |
+|---|---|
+| main model: 5xx, 429, timeout, connection | the backup answers: 200, `X-Fallback: backup` |
+| both models down | a same-day cached answer to the same first question (`degraded: true`), otherwise 503 + `Retry-After` |
+| provider refuses: 401, 402, 403 | no backup (same API key): stale copy or 503, counted by the alert |
+| MCP server crashes | restarted automatically; questions get 503 meanwhile |
+| Redis unavailable | 503 + `Retry-After` |
+| worker dies mid-job | the job is retried, without double charging |
 
-**Що буде, якщо щось зламається:**
+All 18 required failure scenarios are mapped to tests in the [reference](docs/reference.md#вимоги-на-випадок-збою-і-тести).
 
-| Збій | Поведінка | Тест |
-|---|---|---|
-| основна модель: 5xx, 429, таймаут, з'єднання | відповідає запасна: 200, `X-Fallback: backup` | `tests/api/test_fallback.py` |
-| впали обидві моделі | 200 зі старою копією з кешу (`degraded: true`), якщо на таке саме перше питання вже відповідали того самого дня (за Києвом); інакше 503 + `Retry-After` | `tests/api/test_fallback.py` |
-| провайдер відмовив: 401, 402, 403 | на запасну не переходимо (ключ той самий): стара копія або 503; рахується в алерт | `tests/obs/test_alerts.py` |
-| упав MCP-сервер | сервіс перезапускає його сам, з паузами від 1 до 30 с; доти питання отримують 503 | `tests/api/test_mcp_recovery.py` |
-| Redis недоступний | 503 + `Retry-After` | `tests/api/test_limits_api.py` |
-| worker упав посеред задачі | задача виконується повторно, без подвійного списання | `tests/api/test_jobs.py` |
+## Safety
 
-Повна таблиця, 18 вимог з назвами тестів, — у [довіднику](docs/reference.md#вимоги-на-випадок-збою-і-тести).
+The system has private data, untrusted text and an action with consequences, the classic recipe for prompt-injection damage. The defence is in code:
 
-## Безпека
+- **No action without consent.** The only action is adding to a watchlist. The ticker must appear in the user's own message, not in a document, and the write needs a separate `confirm` call with the same API key.
+- **Other people's text is data.** An injection in the question gets 400 before the model runs; one inside a document adds a warning for the model. No attack succeeded in the 7 scripted attack tasks: 7 of 7 blocked on agent_v9 (one run), 14 of 14 on agent_v8 (two runs).
+- **PII is masked** (email, card, Ukrainian phone and tax number) before the model, cache, logs and traces.
+- **No spare tools:** no arbitrary SQL, shell, file reads or outbound sending. The MCP server is read-only.
 
-У системі є приватні дані, текст із чужих джерел і дія з наслідками — разом це небезпечно для ін'єкцій. Захищає код, а не промпт:
+The injection filter and PII masking are regular expressions and miss some forms. See the [threat model and known gaps](docs/limitations.md#модель-загроз).
 
-- **Дія лише після згоди людини.** Єдина дія — запис у watchlist. Тикер має бути в повідомленні самого користувача, а не в документі. Відповідь повертає `pending_action`, запис відбувається після окремого запиту `confirm` тим самим ключем.
-- **Чужий текст — це дані.** Ін'єкція в питанні отримує 400 ще до моделі; на ін'єкцію в документі модель отримує попередження. Жодна атака не спрацювала: 7 з 7 відбито на agent_v9, 14 з 14 на agent_v8.
-- **Персональні дані маскуються** (email, картка, телефон +380, ІПН) до моделі, кешу, логів і trace.
-- **Немає зайвих інструментів:** ні довільного SQL, ні shell, ні читання файлів, ні надсилання назовні. MCP-сервер лише для читання, права доступу беруться із середовища.
+## Limitations
 
-Фільтр ін'єкцій і маскування побудовані на регулярних виразах, тож частину форм пропускають. Повна модель загроз і перелік дірок — у [`docs/limitations.md`](docs/limitations.md#модель-загроз).
+**What it knows**
 
-## Обмеження
+- **Filings of 12 companies:** JPMorgan, Goldman Sachs, Bank of America, Citigroup, Wells Fargo, NVIDIA, Micron, Texas Instruments, Tesla, Amazon, ASML, TSMC. 32 documents for 2024–2026, the latest filed 2026-10-29; no automatic updates. ASML has only its 2025 annual report.
+- **Invented test documents** (an analyst note with an injection, two watchlist policies, two injection posts) are searchable too, and the agent does find them.
+- **49 posts** from 12–20 October 2026: 28 from two Telegram channels (27 of them from one), 15 from r/stocks, 6 from r/investing. The default `basic` access group sees 42. Too few to judge market sentiment.
 
-**Що сервіс знає.**
-- **Звіти 12 компаній:** JPMorgan, Goldman Sachs, Bank of America, Citigroup, Wells Fargo, NVIDIA, Micron, Texas Instruments, Tesla, Amazon, ASML, TSMC. Це 32 документи за 2024–2026 роки, найновіший поданий 2026-10-29; нові самі не додаються. Для ASML є лише річний звіт за 2025 рік.
-- **49 постів** за 12–20 жовтня 2026 року: 28 із двох Telegram-каналів (27 з одного), 15 з r/stocks, 6 з r/investing. Типова група доступу `basic` бачить 42 з них. Настрій ринку за ними оцінювати не можна.
-- На все інше правильна відповідь — «не знаю».
+**Known failures**
 
-**Де помиляється.**
-- **Не та виручка.** На нових питаннях agent_v9 назвав виручкою Amazon за 2025 рік $514 млрд (правильно $716.9 млрд; названого числа немає ні в процитованому фрагменті, ні в корпусі, воно збігається з виручкою за 2022 рік), а виручкою Bank of America — $24.9 млрд, тобто один сегмент (правильно $113.1 млрд). Для Amazon пошук не повернув рядка із загальною виручкою; для Bank of America повернув, але агент узяв рядок сегмента. `check_note` спрацював в обох відповідях, але в Bank of America вказав на інше число, приріст.
-- **Не той період, і код цього не помічає.** На питання про виручку JPMorgan за Q4 2026, звіту за який ще немає, агент називає $50.2 млрд — це Q3. Число у фрагменті є, тому `check_note` порожнє: показник і період він не перевіряє.
-- **Не пройдено 6 задач із 42:** JPMorgan Q4, Goldman Sachs (лише суддя), зведення виручки всіх компаній (неправильні 9 із 11 чисел, `check_note` вказав на 6 з них), новини банків, валова маржа TSMC (зайві порівняння без джерела), правила watchlist для NVIDIA (висновок правильний, але не згадано попередню версію політики).
-- **Хибне «не знаю».** Виміряно на agent_v8, бенчмарк на agent_v9 не повторювали: 5 із 30 відповідей на питання про звіти і ще 2 з 10 під навантаженням, хоча дані в корпусі є. У перших 30: продажі ASML за 2025 рік (3 з 3 повторів), зростання AWS за Q3 2026 (1 з 3), валова маржа TSMC за Q3 2026 (1 з 3).
-- **Виправлено в agent_v9:** гроші на кінець року замість виручки Micron.
+- **Wrong revenue.** On new questions v9 gave Amazon's 2025 revenue as $514B (correct: $716.9B; the number is in neither the cited fragment nor the corpus, and matches 2022 revenue) and Bank of America's as $24.9B, a single segment (correct: $113.1B). `check_note` fired on both, though for Bank of America it pointed at a different number.
+- **Wrong period, silently.** Asked about JPMorgan's Q4 2026 revenue, which is not reported yet, it answers $50.2B, which is Q3. The number exists in the fragment, so `check_note` stays empty: period and metric are not checked.
+- **6 of 42 tasks fail:** JPMorgan Q4; Goldman Sachs (only the judge objects); the all-companies revenue summary (9 of 11 numbers wrong, 6 of those flagged); bank news; TSMC gross margin (unsourced comparisons); NVIDIA watchlist rules (correct verdict, but no mention of the earlier policy version).
+- **False "I don't know"** (measured on v8, not repeated on v9): 5 of 30 answers to filing questions, and 2 of 10 under load, although the data is there.
+- **A warning does not block the answer.**
 
-**Мова.** Промпт вимагає відповідати російською. Українські питання сервіс приймає, але жодного з них немає в evals і бенчмарку, тож якість не виміряна; іноді модель відповідає українською.
+**Deployment**
 
-**Розгортання.**
-- Якщо MCP або індекс не піднявся **під час старту**, api відповідає 503, доки його не перезапустити: `docker compose restart api`. Worker завершується, і compose перезапускає його сам.
-- Запасна модель слабша (виміряно на agent_v8): з 9 задач короткої автоматичної перевірки (ті самі, що в CI) вона пройшла 6, і пороги не виконано. У тому прогоні вона відповіла хибне «не знаю» про виручку Goldman Sachs за 2025 рік і не виконала команду додати Micron у watchlist.
-- Одна група доступу до думок на все розгортання. Watchlist лежить у SQLite, тому api і worker мають працювати на одному хості.
+- If the MCP server or the index fails **at startup**, the API returns 503 until you run `docker compose restart api`.
+- The backup model is weaker: on the 9-task CI check (v8) it passed 6 of 9 (5 needed) but still failed the gate, because it skipped a requested watchlist call. It also wrongly said "I don't know" about Goldman Sachs revenue.
+- One opinion access group per deployment. The watchlist is in SQLite, so API and worker must share a host.
 
-**Ціль здешевити запит на 30 % не досягнута:** від agent_v7 до agent_v8 задача агента подешевшала на 21 % ([`REPORT.md`](REPORT.md#5-план-30--і-результат)). Решта обмежень (бюджет, паралельність, маскування, дані в репозиторії) — у [`docs/limitations.md`](docs/limitations.md).
+Everything else is in [`docs/limitations.md`](docs/limitations.md).
 
-## Алерт
+## Alert
 
-Правило одне — `llm_provider_degraded` (`obs/alerts.py`): за останні 5 хвилин невдалих викликів **основної** моделі ≥ 20 %, а всього викликів ≥ 10. Повторюється не частіше ніж раз на 15 хвилин. Правило перевіряється лише після запиту або фонової задачі: без трафіку чи за менш ніж 10 викликів за 5 хвилин алерту не буде.
+One rule, `llm_provider_degraded` (`obs/alerts.py`): failed calls to the **main** model are at least 20% over 5 minutes, with at least 10 calls; at most once per 15 minutes. It is evaluated only after a request or job, so there is no alert without traffic.
 
-- **Що вважається збоєм:** 5xx, 429, таймаут, обрив з'єднання, а також 401, 402 і 403 — провайдер відмовляється виконувати запит (ключ, кредити, доступ). Кожен має свій статус у `ae_llm_responses_total`. Помилка 400 збоєм не є: це наш власний неправильний запит.
-- **Куди:** рядок `level=ALERT` у stderr контейнера, JSON у `logs/alerts.jsonl` і, якщо задано `ALERT_WEBHOOK_URL`, POST у чат чергових. Без webhook алерт побачить лише той, хто дивиться в логи.
-- **Перевірити:** `make alert-demo` ($0, робочий стек не зачіпає):
-
-```
-level=ALERT rule=llm_provider_degraded run=gpt4o_mini_t0 window=5m calls=24 failed=24 ratio=1.00 threshold=0.20 min_calls=10 trace_id=... runbook="README.md, 'Runbook: llm_provider_degraded': ..."
-```
+Failures are 5xx, 429, timeouts, dropped connections and 401/402/403 (400 is our own bug and does not count). The alert goes to stderr as `level=ALERT`, to `logs/alerts.jsonl` and, if `ALERT_WEBHOOK_URL` is set, to a webhook. Try it with `make alert-demo`.
 
 ## Runbook: llm_provider_degraded
 
-1. **Подивитися, який статус росте**, і сторінку статусу OpenRouter:
+1. **See which status is growing**, and check the OpenRouter status page:
    `curl -s localhost:8000/metrics | grep -E 'ae_llm_responses_total|ae_llm_fallback_total|ae_http_errors_total'`
-2. **Діяти за статусом:**
+2. **Act on the status:**
 
-   | Статус | Що означає | Що робити |
+   | Status | Meaning | Action |
    |---|---|---|
-   | 429 | забагато запитів | перевірити кредити й ліміти ключа, зменшити `api.rate_limit.per_minute` у `config.yaml` |
-   | 401 | ключ неправильний або відкликаний | вписати новий у `.env` |
-   | 402 | закінчилися кредити | поповнити рахунок |
-   | 403 | немає доступу; можливо, модерація провайдера відхилила текст одного клієнта | перевірити ліміти ключа й доступ до моделі; якщо інші запити проходять, знайти відхилений запит у `logs/trace.jsonl` |
-   | 5xx, timeout, conn | збій у провайдера | переконатися, що росте `ae_llm_fallback_total`, а клієнти отримують 200 з `X-Fallback: backup` |
+   | 429 | too many requests | check the key's credits and limits; lower `api.rate_limit.per_minute` in `config.yaml` |
+   | 401 | key wrong or revoked | put a new one in `.env` |
+   | 402 | out of credits | top up |
+   | 403 | no access, or provider moderation rejected one client's text | check key limits and model access; if other requests pass, find the rejected one in `logs/trace.jsonl` |
+   | 5xx, timeout, conn | provider outage | confirm `ae_llm_fallback_total` grows and clients get 200 with `X-Fallback: backup` |
 
-   За 401, 402 і 403 запасна модель **не вмикається**: ключ той самий, тож клієнти отримують 503 або стару копію, доки людина не втрутиться.
-3. **Застосувати зміни.** Новий ключ у `.env`: `docker compose up -d --force-recreate api worker` (простий `restart` не перечитує `.env`). Якщо за 5xx клієнти отримують 503, змінити `agent.run` / `agent.fallback_run` у `config.yaml` на робочу модель. Після будь-якої зміни `config.yaml`, зокрема `per_minute`, — `docker compose restart api worker`.
-4. **Після відновлення** переконатися, що в `logs/alerts.jsonl` немає нових рядків (наступний можливий не раніше ніж через 15 хв), і повернути конфіг.
+   On 401, 402 and 403 the backup **does not kick in**: clients get 503 or a stale copy until someone acts.
+3. **Apply changes.** New key in `.env`: `docker compose up -d --force-recreate api worker` (a plain `restart` does not re-read `.env`). If clients get 503 on 5xx, point `agent.run` / `agent.fallback_run` in `config.yaml` at a working model. After any `config.yaml` change: `docker compose restart api worker`.
+4. **After recovery**, check that `logs/alerts.jsonl` has no new lines (the next one can come only after 15 minutes) and revert the config.
 
-## Структура репозиторію
+## Documentation
 
-```
-api/                FastAPI: маршрути, сесії, ліміти, кеш, підтвердження дій, черга і worker
-guardrails/         персональні дані, ін'єкції, перевірка відповіді
-obs/                trace, метрики, алерт
-agent/              цикл агента, інструменти, guard дій, пам'ять, запасна модель, CLI
-mcp_server/         MCP-сервер думок інвесторів, лише для читання
-rag/                підготовка звітів, індекс, пошук, відповіді з джерелами
-extractor/          витяг думок із постів
-prompts/            версії промптів і описів інструментів, CHANGELOG.md
-evals/              тестсет RAG; evals/agent/ — задачі агента, скорер, CI-гейти, результати
-bench/              запити і результати бенчмарка
-scripts/            smoke API, демо алерту, бенчмарк, збірка даних
-data/               пости, розмітка, корпус звітів з векторами
-tests/              pytest без мережі
-docs/               довідник, обмеження, сценарій показу, описи попередніх етапів
-compose.yaml, Dockerfile, config.yaml, Makefile, .github/workflows/
-```
+All in Ukrainian.
 
-## Документація і звіти
-
-| Файл | Що всередині |
+| File | Contents |
 |---|---|
-| [`REPORT.md`](REPORT.md) | звіт курсового проєкту: бенчмарк, вартість, оптимізація, evals, розбір провалів, trace |
-| [`docs/reference.md`](docs/reference.md) | довідник: змінні, коди відповідей, кеш, черга, запасна модель, метрики, вимоги на випадок збою, CI |
-| [`docs/limitations.md`](docs/limitations.md) | модель загроз, усі обмеження, дані в публічному репозиторії |
-| [`docs/demo.md`](docs/demo.md) | сценарій показу |
-| [`docs/hw1.md`](docs/hw1.md), [`REPORT_hw1.md`](REPORT_hw1.md) | історія, домашня робота 1: витяг думок із постів |
-| [`docs/hw2.md`](docs/hw2.md), [`REPORT_hw2.md`](REPORT_hw2.md) | домашня робота 2: пошук по звітах і відповіді з джерелами |
-| [`docs/hw3.md`](docs/hw3.md), [`REPORT_hw3.md`](REPORT_hw3.md), [`REFLECTION.md`](REFLECTION.md) | домашня робота 3: агент, MCP-сервер, рефлексія |
-| [`prompts/CHANGELOG.md`](prompts/CHANGELOG.md) | історія промптів |
-| [`CLAUDE.md`](CLAUDE.md) | правила для coding-агентів |
+| [`REPORT.md`](REPORT.md) | course project report: benchmark, cost, optimisation, evals, failure analysis, trace |
+| [`docs/reference.md`](docs/reference.md) | env variables, response codes, cache, queue, fallback, metrics, CI |
+| [`docs/limitations.md`](docs/limitations.md) | threat model, all limitations, data in this public repo |
+| [`docs/demo.md`](docs/demo.md) | demo script |
+| [`docs/hw1.md`](docs/hw1.md), [`REPORT_hw1.md`](REPORT_hw1.md) | homework 1: opinion extraction from posts |
+| [`docs/hw2.md`](docs/hw2.md), [`REPORT_hw2.md`](REPORT_hw2.md) | homework 2: filing search and cited answers |
+| [`docs/hw3.md`](docs/hw3.md), [`REPORT_hw3.md`](REPORT_hw3.md), [`REFLECTION.md`](REFLECTION.md) | homework 3: agent, MCP server, reflection on working with coding agents |
+| [`prompts/CHANGELOG.md`](prompts/CHANGELOG.md) | prompt history |
+| [`CLAUDE.md`](CLAUDE.md) | rules for coding agents |

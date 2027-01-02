@@ -1,6 +1,6 @@
 # Звіт ДЗ3: агентна система (tool calling, MCP, agentic RAG, пам'ять)
 
-Попередні звіти: [`REPORT_hw1.md`](REPORT_hw1.md) (вилучення думок), [`REPORT_hw2.md`](REPORT_hw2.md) (RAG + evals). Як влаштований агент і як його запускати — у [`docs/hw3.md`](docs/hw3.md); API і запуск усього сервісу — у [`README.md`](README.md), звіт курсового проєкту — [`REPORT.md`](REPORT.md).
+Попередні звіти: [`REPORT_hw1.md`](REPORT_hw1.md) (вилучення думок), [`REPORT_hw2.md`](REPORT_hw2.md) (RAG + evals). Як влаштований агент і як його запускати — у [`docs/hw3.md`](docs/hw3.md); API і запуск усього сервісу — у [`README.md`](README.uk.md), звіт курсового проєкту — [`REPORT.md`](REPORT.md).
 
 Агент: російське питання → цикл tool calling на gpt-4o-mini (OpenRouter, temperature 0) з інструментами `search_docs` (RAG з ДЗ2), `add_to_watchlist` (єдиний запис, за guard у коді), `remember_fact` (довга пам'ять) і трьома інструментами власного read-only MCP-сервера (`list_sources`, `get_opinions`, `get_post` над думками з ДЗ1). Фінальна версія: **agent_v7 + tools-v6 + mcp-tools-v2 + agent_partial_v2** (до 2026-12-01 — agent_v6 + tools-v5) (`config.yaml`, історія — `prompts/CHANGELOG.md`).
 
